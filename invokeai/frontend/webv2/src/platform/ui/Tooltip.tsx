@@ -8,7 +8,10 @@ import {
   useId,
   useMemo,
   useReducer,
+  useRef,
   type ComponentProps,
+  type PointerEvent,
+  type SyntheticEvent,
   type ReactElement,
   type ReactNode,
   type Ref,
@@ -32,7 +35,6 @@ const ROOT_PROP_NAMES = new Set([
   'onOpenChange',
   'open',
   'openDelay',
-  'positioning',
   'present',
   'unmountOnExit',
 ]);
@@ -73,7 +75,58 @@ const composeRefs =
 
 type TooltipChildProps = Record<string, unknown> & { ref?: Ref<HTMLButtonElement> };
 
-type TooltipPlacement = NonNullable<NonNullable<ChakraTooltip.RootProps['positioning']>['placement']>;
+type GatedEvent = 'onFocus' | 'onPointerMove' | 'onPointerOver';
+type GatedHandlers = Partial<Record<GatedEvent, (event: SyntheticEvent) => void>>;
+
+/**
+ * Zag skips trigger events whose default is prevented; this keeps a tip shut where `disabled` or `open` fail:
+ * Zag opens a hovered trigger at once while another tip shows, and `disabled` swallows the pointer leave.
+ */
+const gateTriggerEvents = (
+  own: readonly (GatedHandlers | undefined)[],
+  isHidden: (event: SyntheticEvent) => boolean,
+  events: readonly GatedEvent[]
+): GatedHandlers => {
+  const handlers: GatedHandlers = {};
+  for (const name of events) {
+    handlers[name] = (event) => {
+      for (const props of own) {
+        props?.[name]?.(event);
+      }
+      if (isHidden(event)) {
+        event.preventDefault();
+      }
+    };
+  }
+  return handlers;
+};
+
+const POINTER_EVENTS = ['onPointerMove', 'onPointerOver'] as const;
+const ARRIVAL_EVENTS = ['onFocus', 'onPointerMove', 'onPointerOver'] as const;
+const alwaysHidden = () => true;
+
+type TooltipPositioning = NonNullable<ChakraTooltip.RootProps['positioning']>;
+type TooltipPlacement = NonNullable<TooltipPositioning['placement']>;
+type UpdatePosition = NonNullable<TooltipPositioning['updatePosition']>;
+
+/**
+ * A tip takes the z-index of the overlay holding its trigger (the recipe's page value otherwise), plus one when it
+ * precedes that overlay in the DOM. A placement can run before Zag assigns the overlay's layer index; autoUpdate's
+ * first observer callback, a frame later, places it again with the final value.
+ */
+const stackInTriggerLayer = (tip: HTMLElement | null, tooltipId: string): void => {
+  // Zag marks the trigger with its tooltip's id, ref or not; a shared menu or popover trigger lists both owners and may
+  // carry the other's data-scope, so only the owner word is matched.
+  const owned = `[data-ownedby~="${CSS.escape(tooltipId)}"]`;
+  const layer = tip && (tip.getRootNode() as ParentNode).querySelector(owned)?.closest('[data-part="positioner"]');
+  const layerContent = layer?.firstElementChild;
+  const zIndex = layerContent ? Number(getComputedStyle(layerContent).zIndex) : Number.NaN;
+  if (tip && layer && Number.isFinite(zIndex)) {
+    const precedesLayer = layer.compareDocumentPosition(tip) & Node.DOCUMENT_POSITION_PRECEDING;
+    // An inline value of its own keeps Zag from copying the content's.
+    tip.style.zIndex = String(precedesLayer ? zIndex + 1 : zIndex);
+  }
+};
 
 export interface TooltipProps extends ChakraTooltip.RootProps {
   showArrow?: boolean;
@@ -82,10 +135,11 @@ export interface TooltipProps extends ChakraTooltip.RootProps {
   content: ReactNode;
   contentRef?: Ref<HTMLDivElement>;
   contentProps?: ChakraTooltip.ContentProps;
-  /** Shorthand for positioning.placement; an explicit positioning.placement wins. */
   placement?: TooltipPlacement;
   ref?: Ref<HTMLButtonElement>;
   triggerProps?: TooltipTriggerProps;
+  /** Keeps the tooltip mounted and shut instead of unmounting, which would drop the trigger's focus or capture. */
+  keepsRootWhenDisabled?: boolean;
 }
 
 /** Pass the same ids to Menu/Popover and Tooltip; competing trigger IDs leave the popup without an anchor. */
@@ -100,39 +154,66 @@ export const Tooltip = (props: TooltipProps) => {
     showArrow = true,
     children,
     disabled,
+    keepsRootWhenDisabled = false,
     portalled = true,
     content,
     contentProps,
     contentRef,
     placement,
     portalRef,
+    positioning: callerPositioning,
     ref,
     triggerProps,
     ...rest
   } = props;
   const { rootProps, triggerProps: triggerPassthroughProps } = splitTooltipProps(rest);
-
-  if (placement) {
-    rootProps.positioning = { placement, ...(rootProps.positioning as object | undefined) };
-  }
+  const tooltipId = useId();
+  const updatePosition = useCallback<UpdatePosition>(
+    (details) => {
+      stackInTriggerLayer(details.floatingElement, tooltipId);
+      return callerPositioning?.updatePosition ? callerPositioning.updatePosition(details) : details.updatePosition();
+    },
+    [callerPositioning, tooltipId]
+  );
+  const positioning = useMemo(
+    () => ({ ...(placement ? { placement } : {}), ...callerPositioning, updatePosition }),
+    [callerPositioning, placement, updatePosition]
+  );
   const { ref: explicitTriggerRef, ...explicitTriggerProps } = triggerProps ?? {};
   const mergedTriggerProps = { ...triggerPassthroughProps, ...explicitTriggerProps };
   const hasTriggerPassthrough = ref || explicitTriggerRef || Object.keys(mergedTriggerProps).length > 0;
+  const childRef = isValidElement<TooltipChildProps>(children) ? children.props.ref : undefined;
+  // Stable while the refs are, so the child's ref is not detached and attached again on every commit.
+  const composedRef = useMemo(
+    // eslint-disable-next-line react/refs -- composes the refs, never reads them
+    () => composeRefs(childRef, explicitTriggerRef, ref),
+    [childRef, explicitTriggerRef, ref]
+  );
+  const isKeptShut = !!disabled && keepsRootWhenDisabled;
+  const childProps = isValidElement<TooltipChildProps>(children) ? (children.props as GatedHandlers) : undefined;
   const triggerChild =
-    hasTriggerPassthrough && isValidElement<TooltipChildProps>(children)
+    (hasTriggerPassthrough || isKeptShut) && isValidElement<TooltipChildProps>(children)
       ? cloneElement(children as ReactElement<TooltipChildProps>, {
           ...mergedTriggerProps,
-          // eslint-disable-next-line react/refs
-          ref: composeRefs(children.props.ref, explicitTriggerRef, ref),
+          ...(isKeptShut
+            ? gateTriggerEvents([childProps, mergedTriggerProps as GatedHandlers], alwaysHidden, POINTER_EVENTS)
+            : {}),
+          ref: composedRef,
         })
       : children;
 
-  if (disabled) {
+  if (disabled && !keepsRootWhenDisabled) {
     return triggerChild;
   }
 
+  // Shut through the controlled prop; the gate above keeps the pointer from opening around it.
   return (
-    <ChakraTooltip.Root {...(rootProps as ChakraTooltip.RootProps)}>
+    <ChakraTooltip.Root
+      {...(rootProps as ChakraTooltip.RootProps)}
+      id={tooltipId}
+      positioning={positioning}
+      {...(isKeptShut ? { open: false } : {})}
+    >
       <ChakraTooltip.Trigger asChild>{triggerChild}</ChakraTooltip.Trigger>
       <Portal disabled={!portalled} container={portalRef}>
         <ChakraTooltip.Positioner>
@@ -150,24 +231,64 @@ export const Tooltip = (props: TooltipProps) => {
   );
 };
 
+export interface ClippedTooltipProps extends Omit<
+  TooltipProps,
+  'defaultOpen' | 'disabled' | 'keepsRootWhenDisabled' | 'onOpenChange' | 'open'
+> {
+  isClipped: () => boolean;
+}
+
+/** Measured as the pointer or focus arrives, so a resize costs no render. */
+export const ClippedTooltip = ({ children, isClipped, triggerProps, ...props }: ClippedTooltipProps) => {
+  const isClippedRef = useRef(false);
+  const childProps = isValidElement(children) ? (children.props as GatedHandlers) : undefined;
+  const childOnFocus = childProps?.onFocus;
+  const childOnPointerMove = childProps?.onPointerMove;
+  const childOnPointerOver = childProps?.onPointerOver;
+  // Pointer moves follow the pointerover that measured; focus and pointerover arrive, so they measure.
+  const isHidden = useCallback(
+    (event: SyntheticEvent) => {
+      if (event.type !== 'pointermove') {
+        isClippedRef.current = isClipped();
+      }
+      return !isClippedRef.current;
+    },
+    [isClipped]
+  );
+  const gatedTriggerProps = useMemo<TooltipTriggerProps>(() => {
+    const own: GatedHandlers = {
+      onFocus: childOnFocus,
+      onPointerMove: childOnPointerMove,
+      onPointerOver: childOnPointerOver,
+    };
+
+    return {
+      ...triggerProps,
+      // eslint-disable-next-line react/refs -- isHidden reads the ref only when an event arrives
+      ...gateTriggerEvents([own, triggerProps as GatedHandlers | undefined], isHidden, ARRIVAL_EVENTS),
+    } as TooltipTriggerProps;
+  }, [childOnFocus, childOnPointerMove, childOnPointerOver, isHidden, triggerProps]);
+
+  return (
+    <Tooltip {...props} triggerProps={gatedTriggerProps}>
+      {children}
+    </Tooltip>
+  );
+};
+
 interface TooltipGroupProps {
   children: ReactNode;
   closeOnScroll?: boolean;
   content: ReactNode;
   /** Each trigger keeps its own element id (a tab's, say); the group anchors to that id rather than replacing it. */
   getTriggerId: (value: string) => string;
-  /**
-   * Whether the tip shows for the trigger with this value. A trigger that is not enabled when focus or the pointer
-   * arrives shows nothing until they arrive again, and one that stops being enabled closes the tip.
-   */
+  /** A trigger not enabled on arrival shows nothing until the next one; one that stops being enabled closes the tip. */
   isEnabled: (value: string) => boolean;
   showArrow?: boolean;
 }
 
 interface TooltipGroupState {
-  /** The trigger focus or the pointer is on, as the tooltip reports it. */
   value: string | null;
-  /** The tooltip asked to show and has not asked to hide since. */
   isRequested: boolean;
 }
 
@@ -184,17 +305,16 @@ const reduceTooltipGroup = (state: TooltipGroupState, action: TooltipGroupAction
   }
 };
 
-const TooltipGroupContext = createContext<string | null>(null);
+interface TooltipGroupContextValue {
+  describedValue: string | null;
+  isEnabled: (value: string) => boolean;
+}
+
+const TooltipGroupContext = createContext<TooltipGroupContextValue>({ describedValue: null, isEnabled: () => false });
 
 /**
- * One tooltip shared by a group of triggers, such as the tabs of a strip, so moving focus or the pointer between them
- * hands the tip over. Separate tooltips close and open through deferred events, and a focus move made inside a key
- * handler (roving tab focus) can deliver the closing one's release after the arriving one opened, closing it again.
- *
- * The tip is controlled: the tooltip only asks to open and close, reporting the trigger and the open in an order that
- * depends on how it got there. A request on a trigger that is not enabled ends at the next render, and so does one
- * whose trigger stops being enabled: the tooltip then stays closed and ignores the blur or pointer leave that would
- * otherwise end the request, and a request left standing would open the tip later on a trigger nobody is on.
+ * One tooltip shared across triggers: separate ones close via deferred events, and roving focus can close the new one.
+ * A disabled trigger keeps the pointer from Zag entirely (see TooltipGroupTrigger).
  */
 const TooltipGroupRoot = ({
   children,
@@ -208,13 +328,23 @@ const TooltipGroupRoot = ({
   const isOnDisabledTrigger = state.value !== null && !isEnabled(state.value);
   const isShown = state.isRequested && state.value !== null && !isOnDisabledTrigger;
 
-  // Adjusted during render (React's pattern for state derived from changing input). A request with no trigger yet is
-  // left alone: the trigger may be reported just after the open.
+  // Derived state adjusted during render; a request with no trigger yet is left alone.
   if (state.isRequested && isOnDisabledTrigger) {
     dispatch({ type: 'close' });
   }
 
   const ids = useMemo(() => ({ trigger: (triggerValue?: string) => getTriggerId(triggerValue ?? '') }), [getTriggerId]);
+  const tooltipId = useId();
+  // All triggers share one layer, so whichever the lookup finds places the tip.
+  const positioning = useMemo<TooltipPositioning>(
+    () => ({
+      updatePosition: (details) => {
+        stackInTriggerLayer(details.floatingElement, tooltipId);
+        return details.updatePosition();
+      },
+    }),
+    [tooltipId]
+  );
   const handleOpenChange = useCallback(
     (details: { open: boolean }) => dispatch({ type: details.open ? 'open' : 'close' }),
     []
@@ -223,16 +353,20 @@ const TooltipGroupRoot = ({
     (details: { value: string | null }) => dispatch({ type: 'trigger', value: details.value }),
     []
   );
+  const describedValue = isShown ? state.value : null;
+  const contextValue = useMemo(() => ({ describedValue, isEnabled }), [describedValue, isEnabled]);
 
   return (
     <ChakraTooltip.Root
       closeOnScroll={closeOnScroll}
+      id={tooltipId}
       ids={ids}
       open={isShown}
+      positioning={positioning}
       onOpenChange={handleOpenChange}
       onTriggerValueChange={handleTriggerValueChange}
     >
-      <TooltipGroupContext value={isShown ? state.value : null}>{children}</TooltipGroupContext>
+      <TooltipGroupContext value={contextValue}>{children}</TooltipGroupContext>
       <Portal>
         <ChakraTooltip.Positioner>
           <ChakraTooltip.Content>
@@ -252,12 +386,23 @@ const TooltipGroupRoot = ({
 // zag's prop merge keeps a value over `undefined`, so `null` is what removes the description (React renders nothing).
 const NOT_DESCRIBED = { 'aria-describedby': null } as unknown as { 'aria-describedby'?: string };
 
-/** The tooltip describes every trigger in a group while open; only the one it shows on keeps the description. */
+// Zag's trigger handlers skip an event whose default is prevented; pointerover and pointermove have no default action.
+const HIDE_POINTER_FROM_TOOLTIP = {
+  onPointerMoveCapture: (event: PointerEvent) => event.preventDefault(),
+  onPointerOverCapture: (event: PointerEvent) => event.preventDefault(),
+};
+
+/** Only the shown trigger keeps the description; a disabled trigger hides the pointer, while focus needs no guard. */
 const TooltipGroupTrigger = ({ children, value }: { children: ReactElement; value: string }) => {
-  const describedValue = use(TooltipGroupContext);
+  const { describedValue, isEnabled } = use(TooltipGroupContext);
 
   return (
-    <ChakraTooltip.Trigger {...(describedValue === value ? {} : NOT_DESCRIBED)} asChild value={value}>
+    <ChakraTooltip.Trigger
+      {...(describedValue === value ? {} : NOT_DESCRIBED)}
+      {...(isEnabled(value) ? {} : HIDE_POINTER_FROM_TOOLTIP)}
+      asChild
+      value={value}
+    >
       {children}
     </ChakraTooltip.Trigger>
   );

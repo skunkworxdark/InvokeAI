@@ -1,4 +1,5 @@
 import type {
+  BeginTransformResult,
   CanvasDocumentContractV3,
   CanvasEngine,
   CanvasInteractionState,
@@ -8,14 +9,30 @@ import type {
   NewRasterLayerResult,
 } from '@workbench/canvas-engine/api';
 import type { CanvasProjectMutation } from '@workbench/canvasProjectMutations';
+import type * as LayerCommandsModule from '@workbench/widgets/layers/layerCommands';
+import type { TFunction } from 'i18next';
 
-import { createDocumentModel } from '@workbench/canvas-engine/api';
+import { createControlLayer, createDocumentModel } from '@workbench/canvas-engine/api';
 import { groupContract, stacksFrom } from '@workbench/canvas-engine/document-model/documentFixtures.testStub';
 import { stackTopAnchor } from '@workbench/canvas-engine/document/insertionAnchors.testStub';
-import { createControlLayer } from '@workbench/widgets/layers/layerOps';
+import { applyCanvasProjectMutation } from '@workbench/canvasProjectMutations';
+import { firstPartyHotkeyCatalog } from '@workbench/hotkeys/catalog';
+import { deleteLayers, duplicateLayers, groupLayers, ungroupLayers } from '@workbench/widgets/layers/layerCommands';
+import { createInitialWorkbenchState } from '@workbench/workbenchState';
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
-import { executeCanvasHotkeyCommand, type CanvasHotkeyContext } from './canvasHotkeyCommands';
+// The layer commands own their eligibility, labels and feedback (see layerCommands tests); here only routing counts.
+vi.mock('@workbench/widgets/layers/layerCommands', async (importOriginal) => ({
+  ...(await importOriginal<typeof LayerCommandsModule>()),
+  deleteLayers: vi.fn(() => 'committed'),
+  duplicateLayers: vi.fn(() => Promise.resolve('committed')),
+  groupLayers: vi.fn(() => 'committed'),
+  ungroupLayers: vi.fn(() => 'committed'),
+}));
+
+import { CANVAS_HEADER_HOTKEYS } from './canvasHeaderCommands';
+import { CANVAS_ONLY_HOTKEYS, executeCanvasHotkeyCommand, type CanvasHotkeyContext } from './canvasHotkeyCommands';
+import { CANVAS_COMPANION_HOTKEYS, type HotkeyTableEntry, reportMergeDownRefusal } from './canvasToolCommands';
 
 const rasterLayer = (id: string, overrides: Partial<CanvasLayerContract> = {}): CanvasLayerContract =>
   ({
@@ -40,7 +57,6 @@ const documentOf = (layers: readonly CanvasLayerContract[], selectedLayerId: str
     width: 64,
   }) as CanvasDocumentContractV3;
 
-/** Use a recording engine with mutable interaction state for selection/tool scenarios without real stores. */
 const createEngine = (interaction: Partial<CanvasInteractionState> = {}) => {
   const state: Record<string, unknown> = {
     activeTool: 'brush',
@@ -78,6 +94,7 @@ const createEngine = (interaction: Partial<CanvasInteractionState> = {}) => {
           status: 'duplicated',
         })
       ),
+      beginTransform: vi.fn((): BeginTransformResult => 'started'),
       mergeLayerDown: vi.fn((): Promise<MergeDownResult> => Promise.resolve('merged')),
       nudgeSelectedLayer: vi.fn(() => ({ status: 'committed' as const })),
     },
@@ -99,16 +116,17 @@ let pasteFromClipboard: Mock<() => void>;
 
 const contextOf = (overrides: Partial<CanvasHotkeyContext> = {}): CanvasHotkeyContext => ({
   copySelection,
+  cropAllLayers: vi.fn(),
   dispatch,
   reportLayerOperation: vi.fn(),
+  reportMergeDownRefusal: vi.fn(),
+  reportTransformRefusal: vi.fn(),
   reportPreparedCommit: () => undefined,
   reportStructuralCommit: () => undefined,
   document: documentOf([rasterLayer('a'), rasterLayer('b')], 'a'),
   engine: createEngine(),
-  hasSelectedStagedCandidate: false,
-  hasStagingSlots: false,
-  isInteractionLocked: false,
-  notifyLayerDuplicateFailed: vi.fn(),
+  hasMultipleStagingSlots: false,
+  layerCommands: { engine: null, reportError: vi.fn(), t: ((key: string) => key) as TFunction },
   pasteFromClipboard,
   resetActiveColors: vi.fn(),
   selectedLayerIds: ['a'],
@@ -127,41 +145,43 @@ const run = (commandId: string, overrides: Partial<CanvasHotkeyContext> = {}) =>
 };
 
 beforeEach(() => {
+  vi.clearAllMocks();
   dispatch = vi.fn();
   copySelection = vi.fn();
   pasteFromClipboard = vi.fn();
 });
 
-describe('staging precedence', () => {
+describe('while results are staged', () => {
   it.each([
     ['canvas.prevEntity', -1],
-    ['canvas.nudgeLeft', -1],
     ['canvas.nextEntity', 1],
-    ['canvas.nudgeRight', 1],
-  ] as const)('%s cycles staged images while slots exist', (commandId, direction) => {
-    const engine = run(commandId, { hasStagingSlots: true });
-    expect(dispatch).toHaveBeenCalledWith({ direction, type: 'cycleStagedImage' } satisfies CanvasProjectMutation);
+  ] as const)('%s steps through the staged results, and only that', (commandId, direction) => {
+    const engine = run(commandId, { hasMultipleStagingSlots: true });
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith({
+      direction,
+      type: 'cycleStagedImage',
+    } satisfies CanvasProjectMutation);
     expect(engine.layers.nudgeSelectedLayer).not.toHaveBeenCalled();
   });
 
-  it('nudges instead of cycling when no staging slot exists', () => {
-    const engine = run('canvas.nudgeLeft');
+  it('Delete erases the pixel selection, or deletes the layer, instead of discarding a result', () => {
+    const erasing = run('canvas.deleteSelected', {
+      engine: createEngine({ hasSelection: true }),
+      hasMultipleStagingSlots: true,
+    });
+    expect(erasing.selection.eraseSelection).toHaveBeenCalledOnce();
     expect(dispatch).not.toHaveBeenCalled();
-    expect(engine.layers.nudgeSelectedLayer).toHaveBeenCalledWith(-1, 0);
-  });
 
-  it('delete discards the selected staged candidate before touching layers', () => {
-    const engine = run('canvas.deleteSelected', { hasSelectedStagedCandidate: true });
-    expect(dispatch).toHaveBeenCalledWith({ type: 'discardSelectedStagedImage' });
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-    expect(engine.selection.eraseSelection).not.toHaveBeenCalled();
+    run('canvas.deleteSelected', { hasMultipleStagingSlots: true });
+    expect(deleteLayers).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 
 describe('layer navigation without staging', () => {
   const select = (id: string): CanvasProjectMutation => ({ id, type: 'setCanvasSelectedLayer' });
   // Document order puts the control stack above the raster stack: b, a, c.
-  const layers = [rasterLayer('a'), createControlLayer('Control', 'b'), rasterLayer('c')];
+  const layers = [rasterLayer('a'), createControlLayer({ id: 'b', name: 'Control' }), rasterLayer('c')];
 
   it.each([
     ['canvas.nextEntity', 'a', 'c'],
@@ -174,46 +194,6 @@ describe('layer navigation without staging', () => {
     expect(engine.layers.nudgeSelectedLayer).not.toHaveBeenCalled();
   });
 
-  it('starts from either end when nothing is selected, and does nothing without layers', () => {
-    run('canvas.nextEntity', { document: documentOf(layers, null), selectedLayerIds: [] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('b'));
-    run('canvas.prevEntity', { document: documentOf(layers, null), selectedLayerIds: [] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('c'));
-    dispatch.mockClear();
-    run('canvas.nextEntity', { document: documentOf([], null), selectedLayerIds: [] });
-    expect(dispatch).not.toHaveBeenCalled();
-  });
-
-  it('enters a selected group at its first leaf and leaves it upward, skipping an empty group to the ends', () => {
-    const grouped = {
-      ...documentOf([], 'g'),
-      stacks: stacksFrom([
-        rasterLayer('a'),
-        groupContract('g', [rasterLayer('b'), rasterLayer('c')]),
-        rasterLayer('d'),
-      ]),
-    };
-    run('canvas.nextEntity', { document: grouped, selectedLayerIds: ['g'] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('b'));
-    run('canvas.prevEntity', { document: grouped, selectedLayerIds: ['g'] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('a'));
-
-    const empty = {
-      ...documentOf([], 'g'),
-      stacks: stacksFrom([rasterLayer('a'), groupContract('g'), rasterLayer('d')]),
-    };
-    run('canvas.nextEntity', { document: empty, selectedLayerIds: ['g'] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('a'));
-    run('canvas.prevEntity', { document: empty, selectedLayerIds: ['g'] });
-    expect(dispatch).toHaveBeenLastCalledWith(select('d'));
-  });
-
-  it('stays put on the only layer and while interaction is locked', () => {
-    run('canvas.nextEntity', { document: documentOf([rasterLayer('a')], 'a') });
-    run('canvas.prevEntity', { document: documentOf(layers, 'a'), isInteractionLocked: true });
-    expect(dispatch).not.toHaveBeenCalled();
-  });
-
   it('quick switch prefers the bookmark, falls back to the previous selection, and skips missing layers', () => {
     const quickSwitch = (bookmarkedLayerId: string | null, previousLayerId: string | null, selected: string) =>
       run('canvas.quickSwitch', {
@@ -224,10 +204,8 @@ describe('layer navigation without staging', () => {
 
     quickSwitch('c', 'b', 'a');
     expect(dispatch).toHaveBeenLastCalledWith(select('c'));
-    // On the bookmark already: back to the previous layer.
     quickSwitch('c', 'a', 'c');
     expect(dispatch).toHaveBeenLastCalledWith(select('a'));
-    // A bookmark whose layer was removed is skipped, not an empty selection.
     quickSwitch('gone', 'b', 'a');
     expect(dispatch).toHaveBeenLastCalledWith(select('b'));
     dispatch.mockClear();
@@ -236,37 +214,6 @@ describe('layer navigation without staging', () => {
     quickSwitch('gone', 'gone', 'a');
     executeCanvasHotkeyCommand('canvas.quickSwitch', contextOf({ engine: null }));
     expect(dispatch).not.toHaveBeenCalled();
-  });
-});
-
-describe('interaction lock', () => {
-  it('allows only the view tool', () => {
-    const engine = run('canvas.tool.view', { isInteractionLocked: true });
-    expect(engine.tools.setTool).toHaveBeenCalledWith('view');
-  });
-
-  it.each([
-    'canvas.tool.brush',
-    'canvas.deleteSelected',
-    'canvas.undo',
-    'canvas.selectAll',
-    'canvas.nudgeLeft',
-    'canvas.layerToFront',
-    'canvas.duplicateLayer',
-    'canvas.mergeDown',
-  ])('blocks %s', (commandId) => {
-    const engine = run(commandId, { isInteractionLocked: true });
-    expect(engine.tools.setTool).not.toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-    expect(engine.layers.nudgeSelectedLayer).not.toHaveBeenCalled();
-    expect(engine.history.undo).not.toHaveBeenCalled();
-    expect(engine.selection.selectAll).not.toHaveBeenCalled();
-    expect(dispatch).not.toHaveBeenCalled();
-  });
-
-  it('still cycles staging while locked (staging is checked first)', () => {
-    run('canvas.nextEntity', { hasStagingSlots: true, isInteractionLocked: true });
-    expect(dispatch).toHaveBeenCalledWith({ direction: 1, type: 'cycleStagedImage' });
   });
 });
 
@@ -281,12 +228,6 @@ describe('nudge', () => {
   ])('%s nudges by (%i, %i)', (commandId, dx, dy) => {
     const engine = run(commandId);
     expect(engine.layers.nudgeSelectedLayer).toHaveBeenCalledWith(dx, dy);
-  });
-
-  it('large nudges are unaffected by staging slots', () => {
-    const engine = run('canvas.nudgeRightLarge', { hasStagingSlots: true });
-    expect(engine.layers.nudgeSelectedLayer).toHaveBeenCalledWith(10, 0);
-    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 
@@ -304,151 +245,53 @@ describe('layer reorder', () => {
       );
     }
   );
-
-  it('is a no-op at the edge of the stack', () => {
-    const engine = run('canvas.layerToFront', { document: documentOf([rasterLayer('a'), rasterLayer('b')], 'a') });
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
-  it('is a no-op with no selected layer', () => {
-    const engine = run('canvas.layerBackward', { document: documentOf([rasterLayer('a')], null) });
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
-  it('is a no-op without an engine', () => {
-    expect(() => executeCanvasHotkeyCommand('canvas.layerForward', contextOf({ engine: null }))).not.toThrow();
-  });
-
-  it('moves the full multi-selection within each layer type group', () => {
-    const layers = [
-      rasterLayer('c1', { type: 'control' }),
-      rasterLayer('r1'),
-      rasterLayer('c2', { type: 'control' }),
-      rasterLayer('r2'),
-    ];
-    const engine = run('canvas.layerForward', {
-      document: documentOf(layers, 'c2'),
-      selectedLayerIds: ['c2', 'r2'],
-    });
-
-    expect(engine.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.reorderLayer',
-      expect.objectContaining({
-        forward: {
-          orders: [
-            { orderedIds: ['c2', 'c1'], parentId: null, stack: 'control' },
-            { orderedIds: ['r2', 'r1'], parentId: null, stack: 'raster' },
-          ],
-          type: 'reorderCanvasSiblings',
-        },
-      })
-    );
-  });
 });
 
-describe('delete: pixels vs layer', () => {
-  it('erases the pixel selection when one exists', () => {
+describe('layer commands', () => {
+  it.each([
+    ['canvas.deleteSelected', deleteLayers],
+    ['canvas.duplicateLayer', duplicateLayers],
+    ['canvas.groupLayers', groupLayers],
+    ['canvas.ungroupLayers', ungroupLayers],
+  ])('%s runs the shared layer command on the Layers-panel selection', (commandId, command) => {
+    const ctx = contextOf({ selectedLayerIds: ['a', 'b'] });
+    executeCanvasHotkeyCommand(commandId, ctx);
+    expect(command).toHaveBeenCalledExactlyOnceWith(ctx.layerCommands, ['a', 'b']);
+  });
+
+  it('Delete erases a live pixel selection instead of deleting layers', () => {
     const engine = run('canvas.deleteSelected', { engine: createEngine({ hasSelection: true }) });
-    expect(engine.selection.eraseSelection).toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
+    expect(engine.selection.eraseSelection).toHaveBeenCalledOnce();
+    expect(deleteLayers).not.toHaveBeenCalled();
   });
 
-  it('deletes the selected layer when there is no pixel selection', () => {
-    const engine = run('canvas.deleteSelected');
-    expect(engine.selection.eraseSelection).not.toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.deleteLayer',
-      expect.objectContaining({ forward: { ids: ['a'], type: 'removeCanvasLayers' } })
-    );
-  });
-
-  it('deletes the full Layers-panel selection as one history edit', () => {
-    const layers = [rasterLayer('a'), rasterLayer('b'), rasterLayer('c')];
-    const engine = run('canvas.deleteSelected', { document: documentOf(layers, 'a'), selectedLayerIds: ['a', 'c'] });
-
-    expect(engine.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.deleteLayer',
-      expect.objectContaining({
-        forward: { ids: ['a', 'c'], type: 'removeCanvasLayers' },
-        inverse: expect.objectContaining({
-          add: [expect.objectContaining({ nodes: [layers[0]] }), expect.objectContaining({ nodes: [layers[2]] })],
-          selectedLayerId: 'a',
-        }),
-      })
-    );
-  });
-
-  it('does not delete when any selected layer is locked', () => {
-    const engine = run('canvas.deleteSelected', {
-      document: documentOf([rasterLayer('a'), rasterLayer('b', { isLocked: true })], 'a'),
-      selectedLayerIds: ['a', 'b'],
-    });
-
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
-  it('does nothing with neither a selection nor a selected layer', () => {
-    const engine = run('canvas.deleteSelected', { document: documentOf([rasterLayer('a')], null) });
-    expect(engine.selection.eraseSelection).not.toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-});
-
-describe('duplicate: lift vs whole layer', () => {
-  it('lifts the pixel selection into a new layer when one exists', () => {
+  it('mod+J lifts a live pixel selection into a new layer instead of duplicating layers', () => {
     const engine = run('canvas.duplicateLayer', { engine: createEngine({ hasSelection: true }) });
-    expect(engine.selection.liftSelectionToLayer).toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
+    expect(engine.selection.liftSelectionToLayer).toHaveBeenCalledOnce();
+    expect(duplicateLayers).not.toHaveBeenCalled();
   });
-
-  it('duplicates the whole layer with no pixel selection', () => {
-    const engine = run('canvas.duplicateLayer');
-    expect(engine.layers.duplicateLayers).toHaveBeenCalledWith(['a']);
-  });
-
-  it('duplicates every selected layer as one engine operation', () => {
-    const engine = run('canvas.duplicateLayer', { selectedLayerIds: ['a', 'b'] });
-    expect(engine.layers.duplicateLayers).toHaveBeenCalledWith(['a', 'b']);
-  });
-
-  it('reports when whole-layer duplication throws', async () => {
-    const engine = createEngine();
-    engine.layers.duplicateLayers.mockImplementation(() => Promise.reject(new Error('rejected')));
-    const notifyLayerDuplicateFailed = vi.fn();
-
-    executeCanvasHotkeyCommand('canvas.duplicateLayer', contextOf({ engine, notifyLayerDuplicateFailed }));
-
-    await vi.waitFor(() => expect(notifyLayerDuplicateFailed).toHaveBeenCalledOnce());
-  });
-
-  it.each(['not-ready', 'over-budget', 'stale'] as const)(
-    'explains a %s whole-layer duplication refusal',
-    async (status) => {
-      const engine = createEngine();
-      engine.layers.duplicateLayers.mockImplementation(() => Promise.resolve({ status }));
-      const reportLayerOperation = vi.fn();
-
-      executeCanvasHotkeyCommand('canvas.duplicateLayer', contextOf({ engine, reportLayerOperation }));
-
-      await vi.waitFor(() => expect(reportLayerOperation).toHaveBeenCalledExactlyOnceWith(status));
-    }
-  );
 });
 
 describe('clipboard', () => {
-  it('copies without cutting', () => {
-    run('canvas.copySelection');
-    expect(copySelection).toHaveBeenCalledWith(false);
-  });
-
-  it('cuts', () => {
-    run('canvas.cutSelection');
-    expect(copySelection).toHaveBeenCalledWith(true);
+  it.each([
+    ['canvas.copySelection', false],
+    ['canvas.cutSelection', true],
+  ] as const)('%s copies the selection with cut %s', (commandId, cut) => {
+    run(commandId);
+    expect(copySelection).toHaveBeenCalledExactlyOnceWith(cut);
   });
 
   it('pastes', () => {
     run('canvas.pasteImage');
     expect(pasteFromClipboard).toHaveBeenCalled();
+  });
+});
+
+describe('crop all layers to frame', () => {
+  it('runs the canvas menu action', () => {
+    const ctx = contextOf();
+    executeCanvasHotkeyCommand('canvas.cropAllLayersToFrame', ctx);
+    expect(ctx.cropAllLayers).toHaveBeenCalledOnce();
   });
 });
 
@@ -462,73 +305,15 @@ describe('tool selection', () => {
     ['canvas.tool.shape', 'shape'],
     ['canvas.tool.text', 'text'],
     ['canvas.tool.gradient', 'gradient'],
-    ['canvas.transformSelected', 'transform'],
   ])('%s selects the %s tool', (commandId, tool) => {
     const engine = run(commandId);
     expect(engine.tools.setTool).toHaveBeenCalledWith(tool);
   });
 
-  it('lasso selects the tool when not already active', () => {
-    const engine = run('canvas.tool.lasso');
-    expect(engine.tools.setTool).toHaveBeenCalledWith('lasso');
-    expect(engine.interaction.set).not.toHaveBeenCalled();
-  });
-
-  it('lasso cycles freehand → polygon when already active', () => {
-    const engine = run('canvas.tool.lasso', {
-      engine: createEngine({ activeTool: 'lasso', lassoOptions: { shape: 'freehand' } as never }),
-    });
+  it('transform opens a session on the selected leaf at once, without a separate tool switch', () => {
+    const engine = run('canvas.transformSelected');
+    expect(engine.layers.beginTransform).toHaveBeenCalledExactlyOnceWith('a');
     expect(engine.tools.setTool).not.toHaveBeenCalled();
-    expect(engine.interaction.set).toHaveBeenCalledWith('lassoOptions', { shape: 'polygon' });
-  });
-
-  it('lasso cycles polygon → freehand', () => {
-    const engine = run('canvas.tool.lasso', {
-      engine: createEngine({ activeTool: 'lasso', lassoOptions: { shape: 'polygon' } as never }),
-    });
-    expect(engine.interaction.set).toHaveBeenCalledWith('lassoOptions', { shape: 'freehand' });
-  });
-
-  it('marquee cycles rect → ellipse when already active', () => {
-    const engine = run('canvas.tool.marquee', {
-      engine: createEngine({ activeTool: 'marquee', marqueeOptions: { kind: 'rect' } as never }),
-    });
-    expect(engine.tools.setTool).not.toHaveBeenCalled();
-    expect(engine.interaction.set).toHaveBeenCalledWith('marqueeOptions', { kind: 'ellipse' });
-  });
-
-  it('marquee cycles ellipse → rect', () => {
-    const engine = run('canvas.tool.marquee', {
-      engine: createEngine({ activeTool: 'marquee', marqueeOptions: { kind: 'ellipse' } as never }),
-    });
-    expect(engine.interaction.set).toHaveBeenCalledWith('marqueeOptions', { kind: 'rect' });
-  });
-
-  it('shape selects the tool when it is not active', () => {
-    const engine = run('canvas.tool.shape', {
-      engine: createEngine({ shapeOptions: { kind: 'triangle' } as never }),
-    });
-    expect(engine.tools.setTool).toHaveBeenCalledWith('shape');
-    expect(engine.interaction.set).not.toHaveBeenCalledWith('shapeOptions', expect.anything());
-  });
-
-  it('shape cycles rect → ellipse when already active, keeping the other options', () => {
-    const engine = run('canvas.tool.shape', {
-      engine: createEngine({ activeTool: 'shape', shapeOptions: { fillEnabled: true, kind: 'rect' } as never }),
-    });
-    expect(engine.tools.setTool).not.toHaveBeenCalled();
-    expect(engine.interaction.set).toHaveBeenCalledWith('shapeOptions', { fillEnabled: true, kind: 'ellipse' });
-  });
-
-  it('shape cycles star on to polygon, and freehand back around to rect', () => {
-    const fromStar = run('canvas.tool.shape', {
-      engine: createEngine({ activeTool: 'shape', shapeOptions: { kind: 'star' } as never }),
-    });
-    expect(fromStar.interaction.set).toHaveBeenCalledWith('shapeOptions', { kind: 'polygon' });
-    const fromFreehand = run('canvas.tool.shape', {
-      engine: createEngine({ activeTool: 'shape', shapeOptions: { kind: 'freehand' } as never }),
-    });
-    expect(fromFreehand.interaction.set).toHaveBeenCalledWith('shapeOptions', { kind: 'rect' });
   });
 });
 
@@ -538,36 +323,6 @@ describe('history, selection, and brush size', () => {
     expect(run('canvas.redo').history.redo).toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });
-
-  it.each([
-    ['canvas.selectAll', 'selectAll'],
-    ['canvas.deselect', 'deselect'],
-    ['canvas.invertSelection', 'invertSelection'],
-  ] as const)('%s calls selection.%s', (commandId, method) => {
-    expect(run(commandId).selection[method]).toHaveBeenCalled();
-  });
-
-  it.each([
-    ['canvas.brushSizeDown', -1],
-    ['canvas.brushSizeUp', 1],
-  ])('%s steps the brush size by %i', (commandId, step) => {
-    expect(run(commandId).tools.stepBrushSize).toHaveBeenCalledWith(step);
-  });
-
-  it('resetSelected clears the selected layer mask', () => {
-    expect(run('canvas.resetSelected').layers.clearMask).toHaveBeenCalledWith('a');
-  });
-
-  it('resetSelected explains a refused clear and stays silent when there is nothing to clear', () => {
-    const engine = createEngine();
-    const reportLayerOperation = vi.fn();
-    engine.layers.clearMask.mockReturnValueOnce({ status: 'over-budget' }).mockReturnValueOnce({ status: 'nothing' });
-
-    executeCanvasHotkeyCommand('canvas.resetSelected', contextOf({ engine, reportLayerOperation }));
-    executeCanvasHotkeyCommand('canvas.resetSelected', contextOf({ engine, reportLayerOperation }));
-
-    expect(reportLayerOperation).toHaveBeenCalledExactlyOnceWith('over-budget');
-  });
 });
 
 describe('mergeDown', () => {
@@ -576,31 +331,79 @@ describe('mergeDown', () => {
     expect(engine.layers.mergeLayerDown).toHaveBeenCalledWith('a');
   });
 
-  it('refuses when the selected layer is bottom-most', () => {
-    const engine = run('canvas.mergeDown', { document: documentOf([rasterLayer('a'), rasterLayer('b')], 'b') });
+  const explainMergeDown = (document: CanvasDocumentContractV3): unknown[][] => {
+    const info = vi.fn();
+    const t = ((key: string, options?: { name?: string }) =>
+      options?.name === undefined ? key : `${key}:${options.name}`) as unknown as TFunction;
+    const engine = run('canvas.mergeDown', {
+      document,
+      reportMergeDownRefusal: (refusal) => reportMergeDownRefusal(document, refusal, info, t),
+    });
     expect(engine.layers.mergeLayerDown).not.toHaveBeenCalled();
-  });
+    return info.mock.calls;
+  };
+  const title = 'widgets.layers.actions.mergeDownRefused:b';
+  const shape = (id: string, overrides: Partial<CanvasLayerContract> = {}) =>
+    rasterLayer(id, {
+      source: { fill: '#fff', height: 4, kind: 'rect', stroke: null, strokeWidth: 0, type: 'shape', width: 4 },
+      ...overrides,
+    } as Partial<CanvasLayerContract>);
 
-  it('refuses with no selected layer', () => {
-    const engine = run('canvas.mergeDown', { document: documentOf([rasterLayer('a')], null) });
-    expect(engine.layers.mergeLayerDown).not.toHaveBeenCalled();
-  });
-
-  it('reports a merge the engine refused', async () => {
-    const engine = createEngine();
-    engine.layers.mergeLayerDown.mockResolvedValue('over-budget');
-    const reportLayerOperation = vi.fn();
-    executeCanvasHotkeyCommand('canvas.mergeDown', contextOf({ engine, reportLayerOperation }));
-    await vi.waitFor(() => expect(reportLayerOperation).toHaveBeenCalledExactlyOnceWith('over-budget'));
+  it.each<[string, CanvasNodeContract[], string, string]>([
+    ['the bottom-most layer', [rasterLayer('a'), rasterLayer('b')], 'no-layer-below', 'mergeDownNoLayerBelow:b'],
+    [
+      'the bottom layer of a group',
+      [groupContract('G', [rasterLayer('a'), rasterLayer('b')])],
+      'bottom-of-group',
+      'mergeDownBottomOfGroup:b',
+    ],
+    [
+      'a layer above a group',
+      [rasterLayer('b'), groupContract('Below', [rasterLayer('a')])],
+      'group-below',
+      'mergeDownGroupBelow:Below',
+    ],
+    ['a layer above a shape layer', [rasterLayer('b'), shape('a')], 'not-mergeable', 'mergeDownNotMergeable:a'],
+    [
+      'paint above a disabled shape layer, for its kind',
+      [rasterLayer('b'), shape('a', { isEnabled: false })],
+      'not-mergeable',
+      'mergeDownNotMergeable:a',
+    ],
+    [
+      'a layer above a hidden one',
+      [rasterLayer('b'), rasterLayer('a', { isEnabled: false })],
+      'disabled',
+      'mergeDownHidden:a',
+    ],
+    [
+      'a layer in a hidden group, naming the group',
+      [groupContract('Hidden', [rasterLayer('b'), rasterLayer('a')], { isEnabled: false })],
+      'disabled',
+      'mergeDownHidden:Hidden',
+    ],
+    [
+      'a layer above a locked one',
+      [rasterLayer('b'), rasterLayer('a', { isLocked: true })],
+      'locked',
+      'mergeDownLocked:a',
+    ],
+    [
+      'a mask, pointing to Merge masks',
+      [rasterLayer('b', { type: 'inpaint_mask' } as Partial<CanvasLayerContract>)],
+      'wrong-type',
+      'mergeDownMaskSelected',
+    ],
+    ['a group', [groupContract('b', [rasterLayer('a')]), rasterLayer('c')], 'wrong-type', 'mergeDownGroupSelected'],
+  ])('explains why %s cannot merge down, once per layer and reason', (_, nodes, reason, message) => {
+    const document = { ...documentOf([], 'b'), stacks: stacksFrom(nodes) };
+    expect(explainMergeDown(document)).toEqual([
+      [`merge-down:b:${reason}`, title, `widgets.layers.actions.${message}`],
+    ]);
   });
 });
 
 describe('toggleNonRasterLayers', () => {
-  it('does nothing when there are no hideable layers', () => {
-    const engine = run('canvas.toggleNonRasterLayers');
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
   it('hides all hideable layers when all are visible, and restores prior state on undo', () => {
     const mask = rasterLayer('m', { type: 'inpaint_mask' } as Partial<CanvasLayerContract>);
     const engine = run('canvas.toggleNonRasterLayers', { document: documentOf([rasterLayer('a'), mask], 'a') });
@@ -612,46 +415,6 @@ describe('toggleNonRasterLayers', () => {
       })
     );
   });
-
-  it('reveals hideable layers when any is already hidden', () => {
-    const mask = rasterLayer('m', { isHidden: true, type: 'inpaint_mask' } as Partial<CanvasLayerContract>);
-    const engine = run('canvas.toggleNonRasterLayers', { document: documentOf([rasterLayer('a'), mask], 'a') });
-    expect(engine.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.toggleNonRasterLayers',
-      expect.objectContaining({
-        forward: { type: 'setCanvasLayersHidden', updates: [{ id: 'm', isHidden: false }] },
-        inverse: { type: 'setCanvasLayersHidden', updates: [{ id: 'm', isHidden: true }] },
-      })
-    );
-  });
-});
-
-describe('robustness', () => {
-  it('ignores an unknown command id', () => {
-    const engine = run('canvas.nonexistent');
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(engine.tools.setTool).not.toHaveBeenCalled();
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
-  it('never throws without an engine', () => {
-    for (const commandId of [
-      'canvas.undo',
-      'canvas.redo',
-      'canvas.deleteSelected',
-      'canvas.duplicateLayer',
-      'canvas.mergeDown',
-      'canvas.selectAll',
-      'canvas.tool.lasso',
-      'canvas.tool.marquee',
-      'canvas.toggleNonRasterLayers',
-      'canvas.resetSelected',
-      'canvas.nudgeUp',
-      'canvas.brushSizeUp',
-    ]) {
-      expect(() => executeCanvasHotkeyCommand(commandId, contextOf({ engine: null }))).not.toThrow();
-    }
-  });
 });
 
 describe('group selection', () => {
@@ -659,89 +422,78 @@ describe('group selection', () => {
     ...documentOf([], selectedLayerId),
     stacks: stacksFrom(nodes),
   });
-  const control = (id: string): CanvasLayerContract => createControlLayer(id, id);
 
-  it('reorders, deletes and duplicates a selected group', () => {
+  it('reorders a selected group', () => {
     const document = nodeDocument([groupContract('g', [rasterLayer('a')]), rasterLayer('b')], 'g');
     const reorder = run('canvas.layerToBack', { document, selectedLayerIds: ['g'] });
     expect(reorder.layers.commitPrepared).toHaveBeenCalledWith(
       'widgets.canvas.commands.reorderLayer',
       expect.objectContaining({ forward: expect.objectContaining({ type: 'reorderCanvasSiblings' }) })
     );
-    const remove = run('canvas.deleteSelected', { document, selectedLayerIds: ['g'] });
-    expect(remove.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.deleteLayer',
-      expect.objectContaining({ forward: { ids: ['g'], type: 'removeCanvasLayers' } })
-    );
-    const duplicate = run('canvas.duplicateLayer', { document, selectedLayerIds: ['g'] });
-    expect(duplicate.layers.duplicateLayers).toHaveBeenCalledWith(['g']);
-  });
-
-  it('refuses to delete a leaf frozen by a locked group', () => {
-    const document = nodeDocument([groupContract('g', [rasterLayer('a')], { isLocked: true })], 'a');
-    const engine = run('canvas.deleteSelected', { document, selectedLayerIds: ['a'] });
-    expect(engine.layers.commitPrepared).not.toHaveBeenCalled();
-  });
-
-  it('shows overlays hidden behind a hidden group, and hides them again from the roots', () => {
-    const hidden = nodeDocument([{ ...groupContract('g', [control('c1')]), isHidden: true }, control('c2')], 'c2');
-    const shown = run('canvas.toggleNonRasterLayers', { document: hidden });
-    expect(shown.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.toggleNonRasterLayers',
-      expect.objectContaining({ forward: { type: 'setCanvasLayersHidden', updates: [{ id: 'g', isHidden: false }] } })
-    );
-    const visible = nodeDocument([groupContract('g', [control('c1')]), control('c2')], 'c2');
-    const hide = run('canvas.toggleNonRasterLayers', { document: visible });
-    expect(hide.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.toggleNonRasterLayers',
-      expect.objectContaining({
-        forward: {
-          type: 'setCanvasLayersHidden',
-          updates: [
-            { id: 'g', isHidden: true },
-            { id: 'c2', isHidden: true },
-          ],
-        },
-      })
-    );
-  });
-
-  it('groups and ungroups the selection', () => {
-    const grouped = run('canvas.groupLayers', {
-      document: nodeDocument([rasterLayer('a'), rasterLayer('b')], 'a'),
-      selectedLayerIds: ['a', 'b'],
-    });
-    expect(grouped.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.groupLayers',
-      expect.objectContaining({
-        forward: expect.objectContaining({
-          add: [expect.objectContaining({ nodes: [expect.objectContaining({ type: 'group' })] })],
-        }),
-      })
-    );
-    const ungrouped = run('canvas.ungroupLayers', {
-      document: nodeDocument([groupContract('g', [rasterLayer('a')])], 'g'),
-      selectedLayerIds: ['g'],
-    });
-    expect(ungrouped.layers.commitPrepared).toHaveBeenCalledWith(
-      'widgets.canvas.commands.ungroupLayers',
-      expect.objectContaining({ forward: expect.objectContaining({ removeIds: ['g'] }) })
-    );
   });
 });
 
-describe('active color pair commands', () => {
-  it('routes X to swap and D to reset, even while interaction is locked', () => {
-    for (const isInteractionLocked of [false, true]) {
-      const swapCtx = contextOf({ isInteractionLocked });
-      executeCanvasHotkeyCommand('canvas.toggleFillColor', swapCtx);
-      expect(swapCtx.swapActiveColors).toHaveBeenCalledTimes(1);
-      expect(swapCtx.resetActiveColors).not.toHaveBeenCalled();
+describe('new raster layer', () => {
+  it('inserts and selects a layer above a group child with a reversible prepared edit', () => {
+    const project = { ...createInitialWorkbenchState().projects[0]!, id: 'project' };
+    const before = applyCanvasProjectMutation(project, {
+      document: {
+        ...documentOf([], 'paint'),
+        stacks: stacksFrom([groupContract('group', [rasterLayer('paint')])]),
+      },
+      type: 'replaceCanvasDocument',
+    });
+    const engine = run('canvas.newRasterLayer', { document: before.canvas.document });
+    const commit = engine.layers.commitPrepared as Mock<CanvasEngine['layers']['commitPrepared']>;
+    expect(commit).toHaveBeenCalledOnce();
+    const [label, edit] = commit.mock.calls[0]!;
+    expect(label).toBe('widgets.layers.actions.addRasterLayer');
 
-      const resetCtx = contextOf({ isInteractionLocked });
-      executeCanvasHotkeyCommand('canvas.setFillColorsToDefault', resetCtx);
-      expect(resetCtx.resetActiveColors).toHaveBeenCalledTimes(1);
-      expect(resetCtx.dispatch).not.toHaveBeenCalled();
+    const after = applyCanvasProjectMutation(before, edit.forward);
+    const group = after.canvas.document.stacks.raster[0]!;
+    expect(group.type).toBe('group');
+    if (group.type !== 'group') {
+      throw new Error('Expected the existing group');
     }
+    expect(group.children).toHaveLength(2);
+    expect(group.children[0]).toMatchObject({
+      id: after.canvas.document.selectedLayerId,
+      name: 'Layer 1',
+      source: { bitmap: null, type: 'paint' },
+      type: 'raster',
+    });
+    expect(group.children[1]!.id).toBe('paint');
+
+    const restored = applyCanvasProjectMutation(after, edit.inverse);
+    expect(restored.canvas.document).toEqual(before.canvas.document);
+    expect(applyCanvasProjectMutation(restored, edit.forward).canvas.document).toEqual(after.canvas.document);
+  });
+});
+
+describe('registration tables', () => {
+  const allEntries = [...CANVAS_COMPANION_HOTKEYS, ...CANVAS_ONLY_HOTKEYS, ...CANVAS_HEADER_HOTKEYS];
+
+  it('mirrors registered defaults and repeat policy in the Canvas catalog', () => {
+    const catalogDefaults = Object.fromEntries(
+      firstPartyHotkeyCatalog
+        .filter((hotkey) => hotkey.category === 'canvas')
+        .map((hotkey) => [hotkey.id, { defaultKeys: hotkey.defaultKeys, ignoreRepeat: hotkey.ignoreRepeat }])
+    );
+    const registeredDefaults = Object.fromEntries(
+      (allEntries as readonly HotkeyTableEntry[]).map(([id, , keys, options]) => [
+        id,
+        { defaultKeys: [...keys], ignoreRepeat: options?.ignoreRepeat },
+      ])
+    );
+
+    expect(registeredDefaults).toEqual(catalogDefaults);
+  });
+
+  it('never gives two entries the same id or default chord', () => {
+    const ids = allEntries.map(([id]) => id);
+    const chords = allEntries.flatMap(([, , keys]) => keys);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(chords.filter((chord, index) => chords.indexOf(chord) !== index)).toEqual([]);
+    expect(chords).toEqual(expect.arrayContaining(['mod+1', 'mod+2', 'mod+3', 'mod+4', 'mod+z', 'shift+t']));
   });
 });

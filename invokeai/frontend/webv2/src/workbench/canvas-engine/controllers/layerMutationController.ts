@@ -3,13 +3,14 @@ import type { CanvasDocumentContractV3, CanvasLayerContract } from '@workbench/c
 import type { CanvasCommandRefusal } from '@workbench/canvas-engine/document/commandRefusal';
 import type { CanvasNodeInsertionAnchor } from '@workbench/canvas-engine/document/insertionAnchors';
 import type { SubsetOf } from '@workbench/canvas-engine/editConcurrency';
+import type { LayerUnreadable } from '@workbench/canvas-engine/layerExportGuards';
 import type { CanvasProjectMutation } from '@workbench/canvas-engine/mutationContracts';
 import type { AdjustmentRefusal } from '@workbench/canvas-engine/render/exactAdjustments';
 import type { PreparedLayerCacheReplacement } from '@workbench/canvas-engine/render/layerCache';
 import type { RasterBackend, RasterSurface } from '@workbench/canvas-engine/render/raster';
 import type { Rect } from '@workbench/canvas-engine/types';
 
-import { lookupDocumentLeaf } from '@workbench/canvas-engine/document-model/documentModel';
+import { createDocumentModel, lookupDocumentLeaf } from '@workbench/canvas-engine/document-model/documentModel';
 import {
   getDocumentIndex,
   getDocumentLayer,
@@ -43,11 +44,13 @@ export type ConvertLayerToControlResult =
   | SubsetOf<CanvasCommandRefusal, 'missing' | 'locked' | 'unsupported'>
   | LayerEditRefusal
   | 'failed'
+  | LayerUnreadable
   | AdjustmentRefusal;
 
 type BakedExportResult =
   | { status: 'ok'; surface: RasterSurface; rect: Rect; guard: LayerExportGuard; release(): void }
   | { status: 'missing' | 'disabled' | 'unsupported' | 'empty' | 'not-ready' | 'over-budget' }
+  | LayerUnreadable
   | AdjustmentRefusal;
 
 export type DuplicateLayerRasterPlan =
@@ -64,7 +67,8 @@ export type DuplicateLayerRasterPlan =
 
 type DuplicateRasterPreparationResult =
   | { readonly status: 'ready'; readonly layer: CanvasLayerContract }
-  | { readonly status: 'not-ready' | 'over-budget' };
+  | { readonly status: 'not-ready' | 'over-budget' }
+  | LayerUnreadable;
 
 export interface LayerMutationControllerOptions {
   readonly ctx: Pick<
@@ -83,13 +87,14 @@ export interface LayerMutationControllerOptions {
     | 'isGestureActive'
     | 'isPermitCurrent'
     | 'preparePixels'
+    | 'projectId'
     | 'reserveRaster'
   >;
   readonly backend: RasterBackend;
   /** A layer's pixels with its own adjustments and transform baked in, disabled layers included. */
   readonly exportBaked: (layerId: string) => Promise<BakedExportResult>;
-  /** The main model's base and its default control model, for a converted control layer's adapter. */
-  readonly getControlModel: () => { readonly base: string | null; readonly model: string | null };
+  /** The main model's base, for a converted control layer's adapter kind and defaults. */
+  readonly getMainModelBase: () => string | null;
   readonly isGuardCurrent: (guard: LayerExportGuard) => boolean;
   /** Copies a layer's live cache; `admit` accounts its bytes first and refuses the copy as `over-budget`. */
   readonly captureCache: (
@@ -140,7 +145,7 @@ export class LayerMutationController {
 
   constructor(private readonly options: LayerMutationControllerOptions) {}
 
-  async duplicate(layerIds: readonly string[]): Promise<DuplicateLayersResult> {
+  async duplicate(label: string, layerIds: readonly string[]): Promise<DuplicateLayersResult> {
     const { ctx, ...o } = this.options;
     const permit = ctx.capturePermit();
     if (this.duplicateInFlight || !permit || ctx.isGestureActive()) {
@@ -158,7 +163,7 @@ export class LayerMutationController {
     const plans = sources.map((source) => o.getDuplicateRasterPlan(source, document));
     const notReadySources = sources.filter((_source, index) => plans[index]?.type === 'not-ready');
     if (notReadySources.length === 0) {
-      return this.commitDuplicate(layerIds);
+      return this.commitDuplicate(label, layerIds);
     }
 
     this.duplicateInFlight = true;
@@ -169,6 +174,9 @@ export class LayerMutationController {
           return { status: 'not-ready' };
         }
         const prepared = await o.prepareDuplicateRasterSource(source.id);
+        if (prepared.status === 'unreadable') {
+          return prepared;
+        }
         if (prepared.status !== 'ready') {
           return { status: prepared.status };
         }
@@ -189,14 +197,14 @@ export class LayerMutationController {
       ) {
         return { status: 'stale' };
       }
-      return this.commitDuplicate(layerIds);
+      return this.commitDuplicate(label, layerIds);
     } finally {
       pinLease.release();
       this.duplicateInFlight = false;
     }
   }
 
-  private commitDuplicate(layerIds: readonly string[]): DuplicateLayersResult {
+  private commitDuplicate(label: string, layerIds: readonly string[]): DuplicateLayersResult {
     const { ctx, ...o } = this.options;
     const document = ctx.getDocument();
     if (!document) {
@@ -205,6 +213,15 @@ export class LayerMutationController {
     const roots = duplicateRoots(document, layerIds);
     if (!roots) {
       return { status: 'nothing' };
+    }
+    // Asked of the document being committed: callers check first, so a refusal here means a group was locked or the
+    // tree outgrew its limits while source pixels were prepared.
+    const refusal = createDocumentModel(document, {
+      editRevision: ctx.getEditRevision(),
+      projectId: ctx.projectId,
+    }).refusalFor({ createId: ctx.createLayerId, ids: layerIds, type: 'duplicate' });
+    if (refusal) {
+      return { status: 'stale' };
     }
     const sources = roots.flatMap((entry) => collectSubtreeLeaves(entry.node));
     const plans = sources.map((source) => o.getDuplicateRasterPlan(source, document));
@@ -227,8 +244,8 @@ export class LayerMutationController {
       return { status: layerEditRefusal(txn.status) };
     }
     try {
-      // Immutable durable sources rebuild caches on redo, needing one insertion copy. Unpersisted paint/mask
-      // pixels need separate history and live copies; both remain within the raster reservation.
+      // Immutable durable sources rebuild caches on redo, needing one insertion copy. Unpersisted paint/mask pixels
+      // need separate history and live copies; both remain within the raster reservation.
       if (!txn.reserveRaster(reserveBytes)) {
         return { status: 'over-budget' };
       }
@@ -247,8 +264,8 @@ export class LayerMutationController {
       const cloneLeaves = new Map(
         clones.flatMap((clone) => collectSubtreeLeaves(clone)).map((leaf) => [leaf.id, leaf])
       );
-      // The cloned leaf for each pixel source, in source order; clones are fresh objects, so an
-      // empty plan can strip their durable pixel reference in place before they enter the document.
+      // The cloned leaf for each pixel source, in source order; clones are fresh objects, so an empty plan can strip
+      // their durable pixel reference in place before they enter the document.
       const duplicates = sources.map((source, index) => {
         const duplicate = cloneLeaves.get(idMap.get(source.id)!)!;
         if (plans[index]?.type === 'empty') {
@@ -256,7 +273,7 @@ export class LayerMutationController {
             if (duplicate.source.type === 'paint') {
               duplicate.source = { bitmap: null, type: 'paint' };
             }
-          } else {
+          } else if (duplicate.type === 'inpaint_mask' || duplicate.type === 'regional_guidance') {
             duplicate.mask = { ...duplicate.mask, bitmap: null, offset: { x: 0, y: 0 } };
           }
         }
@@ -358,22 +375,18 @@ export class LayerMutationController {
           )
         );
       };
-      const result = txn.publish(
-        duplicates.length === 1 ? 'Duplicate layer' : 'Duplicate layers',
-        added(initialPrepared),
-        {
-          bytes: historyBytes,
-          dispose: () => detachedLease?.release(),
-          heldAssetRefs: collectHistoryMediaRefs(duplicates),
-          redo,
-          undo: () =>
-            ctx.applyStep(
-              stackStep(removeDuplicates, hasOriginals, addDuplicates, hasDuplicates, {
-                notify: () => o.publishSelectedLayerIds(previousSelectedLayerId, previousSelectedIds),
-              })
-            ),
-        }
-      );
+      const result = txn.publish(label, added(initialPrepared), {
+        bytes: historyBytes,
+        dispose: () => detachedLease?.release(),
+        heldAssetRefs: collectHistoryMediaRefs(duplicates),
+        redo,
+        undo: () =>
+          ctx.applyStep(
+            stackStep(removeDuplicates, hasOriginals, addDuplicates, hasDuplicates, {
+              notify: () => o.publishSelectedLayerIds(previousSelectedLayerId, previousSelectedIds),
+            })
+          ),
+      });
       if (result.status !== 'committed') {
         return { status: guardedResultRefusal(result) };
       }
@@ -471,8 +484,8 @@ export class LayerMutationController {
    * Converts a raster image or paint layer into a control layer in place, as one undo step. Control layers carry no
    * adjustments, so the layer's pixels as displayed — its own stack evaluated exactly (spatial entries included, or
    * refused) and its transform — become the control layer's paint pixels at an identity transform. Undo restores the
-   * raster layer with its stack and original pixels; redo reinstalls the baked pixels. An empty layer has no pixels
-   * to bake, so it converts as a plain clone of its source and transform, without the stack.
+   * raster layer with its stack and original pixels; redo reinstalls the baked pixels. An empty layer has no pixels to
+   * bake, so it converts as a plain clone of its source and transform, without the stack.
    */
   async convertToControl(label: string, expected: CanvasLayerContract): Promise<ConvertLayerToControlResult> {
     const { ctx, ...o } = this.options;
@@ -495,12 +508,12 @@ export class LayerMutationController {
       return 'locked';
     }
     const baked = await o.exportBaked(current.id);
-    if (baked.status === 'adjustment-refused') {
+    if (baked.status === 'adjustment-refused' || baked.status === 'unreadable') {
       return baked;
     }
     if (baked.status === 'empty') {
       const plain = createControlLayerFrom(current, {
-        ...o.getControlModel(),
+        base: o.getMainModelBase(),
         content: { source: current.source },
         id: current.id,
         name: current.name,
@@ -543,7 +556,7 @@ export class LayerMutationController {
         const pixels = o.backend.createSurface(baked.rect.width, baked.rect.height);
         pixels.ctx.drawImage(baked.surface.canvas, 0, 0);
         const after = createControlLayerFrom(current, {
-          ...o.getControlModel(),
+          base: o.getMainModelBase(),
           content: { rect: baked.rect },
           id: current.id,
           name: current.name,

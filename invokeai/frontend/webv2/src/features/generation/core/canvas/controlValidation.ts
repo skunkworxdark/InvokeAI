@@ -1,7 +1,4 @@
-import {
-  getArchitectureFeatures,
-  hasArchitectureCapabilities,
-} from '@features/generation/core/architectureCapabilities';
+import { getArchitectureFeatures, hasArchitectureCapabilities, isFluxFillModel } from '@features/models/architectures';
 
 /** Every adapter kind a control layer can carry, in the order pickers list them. */
 export const CONTROL_ADAPTER_KINDS = [
@@ -19,6 +16,11 @@ export type ControlAdapterKind = (typeof CONTROL_ADAPTER_KINDS)[number];
 export const CONTROL_VALIDATION_REASONS = [
   'capabilities_unavailable',
   'missing_model',
+  'missing_type',
+  'choose_model',
+  'no_model_for_type',
+  'no_control_models',
+  'models_unavailable',
   'switch_adapter_kind',
   'unsupported_adapter',
   'incompatible_base',
@@ -64,8 +66,8 @@ export const isControlKindSupportedForBase = (base: string, kind: ControlAdapter
   getArchitectureFeatures(base)?.control_kinds.includes(kind) ?? false;
 
 /**
- * The kind to offer a layer whose kind `base` does not support: ControlNet where it is supported, otherwise the
- * base's one kind. Null when the base supports no control layers at all.
+ * The kind to offer a layer whose kind `base` does not support: ControlNet where it is supported, otherwise the base's
+ * one kind. Null when the base supports no control layers at all.
  */
 export const getSuggestedControlKind = (base: string): ControlAdapterKind | null => {
   const supported = CONTROL_ADAPTER_KINDS.filter((kind) => isControlKindSupportedForBase(base, kind));
@@ -73,8 +75,8 @@ export const getSuggestedControlKind = (base: string): ControlAdapterKind | null
 };
 
 /**
- * Whether a model can drive a control layer of `kind`, judged from the model alone. Model pickers filter with this
- * so they never offer what validation would reject.
+ * Whether a model can drive a control layer of `kind`, judged from the model alone. Model pickers filter with this so
+ * they never offer what validation would reject.
  */
 export const isControlModelUsableForKind = (model: ControlAdapterModelFacts, kind: ControlAdapterKind): boolean =>
   getControlModelUnusableReason(model, kind) === null;
@@ -88,19 +90,19 @@ export const getControlModelUnusableReason = (
     return 'incompatible_adapter';
   }
   if (kind === 'anima_lllite' && model.cond_in_channels !== 3) {
-    // A control layer supplies only a control image; `anima_denoise` rejects a 4-channel (inpainting) adapter
-    // without a mask, and an install that predates `cond_in_channels` may be either.
+    // A control layer supplies only a control image; `anima_denoise` rejects a 4-channel (inpainting) adapter without a
+    // mask, and an install that predates `cond_in_channels` may be either.
     return typeof model.cond_in_channels === 'number' ? 'lllite_inpaint_adapter' : 'lllite_channels_unknown';
   }
   return null;
 };
 
 /**
- * Whether an Anima ControlNet-LLLite model is the inpainting adapter the canvas inpaint/outpaint graphs feed with
- * the raster image and mask. The 4-channel (RGB + mask) variants are inpaint adapters; an install that predates
+ * Whether an Anima ControlNet-LLLite model is the inpainting adapter the canvas inpaint/outpaint graphs feed with the
+ * raster image and mask. The 4-channel (RGB + mask) variants are inpaint adapters; an install that predates
  * `cond_in_channels` reads null, and only the inpaint variant predates the field, so it counts too (legacy
- * `isAnimaInpaintControlNetModelConfig`). Control layers reject the same models through
- * {@link getControlModelUnusableReason}.
+ * `isAnimaInpaintControlNetModelConfig`). Control layers reject the same models through {@link
+ * getControlModelUnusableReason}.
  */
 export const isAnimaInpaintAdapterModel = (model: ControlAdapterModelFacts): boolean =>
   model.type === 'controlnet' && model.base === 'anima' && model.cond_in_channels !== 3;
@@ -118,6 +120,8 @@ export const getControlValidationReason = (params: {
   flux2ControlIndex?: number;
   /** An earlier contributing Anima LLLite layer already applies this model; the denoiser applies each once. */
   lliteModelInUse?: boolean;
+  /** Why model resolution found no model, reported in place of `missing_model`. */
+  unresolvedModel?: ControlValidationReason | null;
 }): ControlValidationReason | null => {
   const {
     adapterModel,
@@ -129,6 +133,7 @@ export const getControlValidationReason = (params: {
     mainBase,
     mainVariant,
     qwenImageControlIndex = 0,
+    unresolvedModel,
     weight,
     zImageControlIndex = 0,
   } = params;
@@ -147,7 +152,7 @@ export const getControlValidationReason = (params: {
     return 'invalid_adapter_values';
   }
   if (!adapterModel) {
-    return 'missing_model';
+    return unresolvedModel ?? 'missing_model';
   }
   // Unavailable capability data is distinct from unsupported adapters.
   if (!capabilitiesLoaded) {
@@ -175,12 +180,12 @@ export const getControlValidationReason = (params: {
   if (kind === 'anima_lllite' && lliteModelInUse) {
     return 'duplicate_lllite_model';
   }
-  if (kind === 'control_lora' && mainBase === 'flux' && mainVariant === 'dev_fill') {
+  if (kind === 'control_lora' && isFluxFillModel({ base: mainBase, variant: mainVariant })) {
     return 'flux_fill_control_lora';
   }
   if (kind === 'qwen_image_control' && mainBase === 'qwen-image' && mainVariant === 'edit') {
-    // The Fun-ControlNet branch was trained beside the generation transformer; `qwen_image_denoise` refuses it on
-    // an Edit transformer.
+    // Both ControlNet designs were trained beside the generation transformer; `qwen_image_denoise` refuses either on an
+    // Edit transformer.
     return 'qwen_image_edit_control';
   }
   return null;
@@ -203,6 +208,7 @@ export const createControlValidationSequence = (main: { base: string; variant?: 
     beginEndStepPct: [number, number];
     kind: ControlAdapterKind;
     weight: number;
+    unresolvedModel?: ControlValidationReason | null;
   }): ControlValidationReason | null => {
     const { adapterModel, kind } = layer;
     const reason = getControlValidationReason({
@@ -215,6 +221,7 @@ export const createControlValidationSequence = (main: { base: string; variant?: 
       mainBase: main.base,
       mainVariant: main.variant ?? undefined,
       qwenImageControlIndex: kind === 'qwen_image_control' ? qwenImageControlCount : 0,
+      unresolvedModel: layer.unresolvedModel,
       weight: layer.weight,
       zImageControlIndex: kind === 'z_image_control' ? zImageControlCount : 0,
     });

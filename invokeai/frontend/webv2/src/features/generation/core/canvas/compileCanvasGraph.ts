@@ -1,24 +1,26 @@
-/**
- * Pure canvas compiler over uploaded inputs. Resize through the processing grid and restore the bbox; hosted
- * providers are asked for one of their own sizes, take the bbox composite for edits, and have their result restored
- * to the bbox; reject unsupported modes.
- */
+/** Pure canvas compiler over uploaded inputs: resize through the processing grid, then restore the bbox. */
 
 import type { SupportedGenerateBase } from '@features/generation/core/baseGenerationPolicies';
 import type { BackendGraphContract, BackendInvocationContract } from '@features/generation/core/contracts';
+import type { FamilyGraph, FamilyLatentSpace } from '@features/generation/core/familyGraph';
 import type { ComponentModelConfig, GenerateModelConfig, GenerateSettings } from '@features/generation/core/types';
 
-import { getGenerationValidationReasons } from '@features/generation/core/baseGenerationPolicies';
+import {
+  getDenoisingStartClipping,
+  getGenerationUiPolicy,
+  getGenerationValidationReasons,
+  hasEnabledKrea2EditReferences,
+} from '@features/generation/core/baseGenerationPolicies';
 import {
   describeExternalCanvasRefusal,
-  isExternalGenerationMode,
   isExternalTextOnlyCanvasModel,
 } from '@features/generation/core/externalProvider';
-import { buildExternalGraph, findVaeSource, GRAPH_BUILDERS } from '@features/generation/core/graph';
+import { buildExternalGraph, getFamilyGraphBuilder } from '@features/generation/core/graph';
 import {
   addEdge,
   addNode,
   addOutputPostprocessors,
+  getRecordedVaePrecision,
   renameNode,
   replaceCanvasOutput,
   toGraphContract,
@@ -26,8 +28,10 @@ import {
 import { addKrea2ConditioningEnhancers } from '@features/generation/core/krea2Conditioning';
 import { getIsPidActive } from '@features/generation/core/pid';
 import { shouldUsePidDecode } from '@features/generation/core/pidGraph';
+import { getEffectivePrompts } from '@features/generation/core/promptTemplates';
 import { getBaseDenoisingRange } from '@features/generation/core/sdxlRefiner';
 import { MAX_ANIMA_INPAINT_ADAPTER_WEIGHT, MIN_ANIMA_INPAINT_ADAPTER_WEIGHT } from '@features/generation/core/settings';
+import { isFluxFillModel } from '@features/models/architectures';
 
 import type { CanvasInpaintSources } from './addControlLayers';
 import type {
@@ -35,38 +39,31 @@ import type {
   CanvasInfillMethod,
   CompileCanvasGraphInput,
   CompiledCanvasGraph,
+  Rect,
 } from './types';
 
 import { addControlLayers, getOrAddLliteCollector } from './addControlLayers';
-import { addRegionalGuidance, isRegionalGuidanceSupportedForBase } from './addRegionalGuidance';
+import {
+  addRegionalGuidance,
+  getEffectiveLayoutKind,
+  getLayoutPromptRejectionReason,
+  getLayoutRegionIssue,
+  getRegionalGuidanceSupport,
+  isLayoutRegionalGuidanceBase,
+  isRegionalGuidanceSupportedForBase,
+  type LayoutRegionalGuidanceBase,
+  type RegionalGuidanceInput,
+  type RegionalLayoutKind,
+} from './addRegionalGuidance';
 import { type CanvasSize, resolveCanvasProcessingSize } from './canvasProcessingSize';
 import { isAnimaInpaintAdapterModel } from './controlValidation';
 
-/** Map bases to encode nodes; SD families share i2l. */
-const CANVAS_I2L_NODE_TYPES: Partial<Record<SupportedGenerateBase, string>> = {
-  'sd-1': 'i2l',
-  'sd-2': 'i2l',
-  sdxl: 'i2l',
-  'sd-3': 'sd3_i2l',
-  flux: 'flux_vae_encode',
-  flux2: 'flux2_vae_encode',
-  cogview4: 'cogview4_i2l',
-  'qwen-image': 'qwen_image_i2l',
-  'z-image': 'z_image_i2l',
-  // Krea-2 shares the Qwen-Image VAE, so it encodes with that family's node too.
-  'krea-2': 'qwen_image_i2l',
-  'qwen-image-2-1': 'qwen_image_2_1_i2l',
-  anima: 'anima_i2l',
-  wan: 'wan_i2l',
-  // Ideogram lacks an encode node; reject these modes with an actionable error.
-};
-
-/** SD-3, FLUX, and FLUX.2 use start = 1 - strength^0.2. FLUX Fill always starts at 0; other bases use 1 - strength. */
+/** Sigma-clipping families start at 1 - strength^0.2; FLUX Fill at 0; others at 1 - strength. */
 const canvasDenoisingStart = (model: GenerateModelConfig, strength: number): number => {
-  if (model.base === 'flux' && model.variant === 'dev_fill') {
+  if (isFluxFillModel(model)) {
     return 0;
   }
-  const usesOptimizedCurve = model.base === 'sd-3' || model.base === 'flux' || model.base === 'flux2';
+  const usesOptimizedCurve = getDenoisingStartClipping(model)?.kind === 'sigma';
   return 1 - strength ** (usesOptimizedCurve ? 0.2 : 1);
 };
 
@@ -80,21 +77,15 @@ const setCanvasDenoisingRange = (
   Object.assign(denoise, getBaseDenoisingRange(settings, model, canvasDenoisingStart(model, strength)));
 };
 
-/** True for the image-referencing modes (everything but pure txt2img). */
 const isImageMode = (mode: CompileCanvasGraphInput['mode']): boolean => mode !== 'txt2img';
 
 const sizesMatch = (left: CanvasSize, right: CanvasSize): boolean =>
   left.width === right.width && left.height === right.height;
 
-/** Whether an Anima inpaint/outpaint graph gets the adapter: it is switched on and picked, and the base is Anima. */
 const hasAnimaInpaintAdapter = (model: GenerateModelConfig, settings: GenerateSettings): boolean =>
   model.base === 'anima' && settings.animaInpaintAdapterEnabled && settings.animaInpaintAdapterModel !== null;
 
-/**
- * The legacy PiD guards (`buildSDXLGraph.ts:192–205`, repeated in the other builders): only the txt2img and img2img
- * graphs decode through PiD, and Scale Before Processing must leave the bbox alone because PiD already decodes at
- * 4× the generation size.
- */
+/** Legacy PiD guards: only txt2img/img2img decode through PiD, and Scale Before Processing must leave the bbox. */
 const getCanvasPidValidationReasons = (input: CompileCanvasGraphInput, processingSize: CanvasSize): string[] => {
   const { bbox, mode, model, settings } = input;
   const reasons: string[] = [];
@@ -114,7 +105,7 @@ const getCanvasPidValidationReasons = (input: CompileCanvasGraphInput, processin
 };
 
 /** Canvas-specific validation reasons layered on top of the shared generate ones. */
-const getCanvasValidationReasons = (input: CompileCanvasGraphInput, processingSize: CanvasSize): string[] => {
+export const getCanvasValidationReasons = (input: CompileCanvasGraphInput, processingSize: CanvasSize): string[] => {
   const { bbox, compositeImageName, maskImageName, mode, model, settings, strength } = input;
   const reasons: string[] = [];
 
@@ -156,10 +147,21 @@ const getCanvasValidationReasons = (input: CompileCanvasGraphInput, processingSi
     }
   }
 
+  // A regional mask covers the prompt and target tokens only; edit references add image tokens it cannot place.
+  if (
+    model.base === 'krea-2' &&
+    (input.regionalGuidance?.length ?? 0) > 0 &&
+    hasEnabledKrea2EditReferences(settings.referenceImages)
+  ) {
+    reasons.push(
+      'Krea-2 edit references cannot be combined with regional guidance. Turn off the edit references or disable the regional guidance layers.'
+    );
+  }
+
   if (!Number.isFinite(bbox.width) || !Number.isFinite(bbox.height) || bbox.width <= 0 || bbox.height <= 0) {
-    reasons.push('Canvas bounding box must have a positive area.');
+    reasons.push('Canvas frame must have a positive area.');
   } else if (!Number.isInteger(bbox.width) || !Number.isInteger(bbox.height)) {
-    reasons.push('Canvas bounding box dimensions must be whole pixels.');
+    reasons.push('Canvas frame dimensions must be whole pixels.');
   }
 
   if (isImageMode(mode)) {
@@ -167,16 +169,31 @@ const getCanvasValidationReasons = (input: CompileCanvasGraphInput, processingSi
       reasons.push('Canvas generation requires a composited source image.');
     }
 
-    // A provider edits at its own strength; only the local denoise reads this one.
-    if (model.type !== 'external_image_generator' && (!Number.isFinite(strength) || strength <= 0 || strength > 1)) {
+    // A provider edits at its own strength and FLUX Fill always denoises fully; only other local denoises read this.
+    if (
+      model.type !== 'external_image_generator' &&
+      !isFluxFillModel(model) &&
+      (!Number.isFinite(strength) || strength <= 0 || strength > 1)
+    ) {
       reasons.push('Canvas denoising strength must be greater than 0 and at most 1.');
     }
   }
 
-  // Inpaint always needs a mask (an active inpaint mask defines the region);
-  // outpaint derives its mask from the raster alpha, so its mask is optional.
+  // Outpaint derives its mask from raster alpha, so only inpaint requires one.
   if (mode === 'inpaint' && !maskImageName) {
     reasons.push('Canvas inpainting requires an inpaint mask.');
+  }
+
+  // A layout is built around the global prompt, so regions around a blank one are refused.
+  const layoutPromptReason = getLayoutPromptRejectionReason({
+    base: model.base,
+    prompt: getEffectivePrompts(settings).positivePrompt,
+    regions: (input.regionalGuidance ?? []).filter(
+      (region) => region.maskBounds.width > 0 && region.maskBounds.height > 0
+    ),
+  });
+  if (layoutPromptReason) {
+    reasons.push(layoutPromptReason);
   }
 
   return reasons;
@@ -189,41 +206,9 @@ const withProcessingDimensions = (settings: GenerateSettings, processingSize: Ca
   width: processingSize.width,
 });
 
-/** Locates the node + field feeding a decode/denoise input edge (e.g. `canvas_output.vae`). */
-const findEdgeSource = (
-  graph: BackendGraphContract,
-  destNodeId: string,
-  destField: string
-): { node: BackendInvocationContract; field: string } | null => {
-  const edge = graph.edges.find(
-    (candidate) => candidate.destination.node_id === destNodeId && candidate.destination.field === destField
-  );
-  const node = edge ? graph.nodes[edge.source.node_id] : undefined;
-  return edge && node ? { field: edge.source.field, node } : null;
-};
-
-/** Resolves the VAE source the base graph decodes with, for the encode side (throws if absent). */
-const requireVaeSource = (graph: BackendGraphContract): { node: BackendInvocationContract; field: string } => {
-  const source = findVaeSource(graph);
-  if (!source) {
-    throw new Error('Canvas generation could not resolve a VAE source in the base graph.');
-  }
-  return source;
-};
-
-/** The size the base graph denoises at: the `noise` node carries it for SD families, the denoise node elsewhere. */
-const getDenoiseSize = (graph: BackendGraphContract, denoise: BackendInvocationContract): CanvasSize => {
-  const { height, width } = graph.nodes.noise ?? denoise;
-  if (typeof width !== 'number' || typeof height !== 'number') {
-    throw new TypeError('Canvas generation could not read the denoise size from the base graph.');
-  }
-  return { height, width };
-};
-
 const findMetadataNode = (graph: BackendGraphContract): BackendInvocationContract | undefined =>
   Object.values(graph.nodes).find((node) => node.type === 'core_metadata');
 
-/** Resizes a model-grid processing output back to the bbox's exact final footprint. */
 const resizeCanvasOutputToBbox = (
   graph: BackendGraphContract,
   bbox: CompileCanvasGraphInput['bbox'],
@@ -236,8 +221,7 @@ const resizeCanvasOutputToBbox = (
     return;
   }
 
-  // Retarget PiD Fit's resize so the output is resampled once, straight to the bbox (legacy parity), rather
-  // than through the processing size.
+  // Retarget PiD Fit's resize straight to the bbox so the output is resampled once (legacy parity).
   const terminalResize = graph.nodes.canvas_output;
   if (isPidFit && terminalResize?.type === 'img_resize') {
     terminalResize.width = bbox.width;
@@ -255,12 +239,7 @@ const resizeCanvasOutputToBbox = (
   addEdge(graph, retired, 'image', output, 'image');
 };
 
-/**
- * Hosted nodes return an image collection; restore each image to the bbox with its own provider metadata. A
- * text-to-image result at another aspect ratio is scaled to cover the bbox and center-cropped, never stretched.
- * Scaling before cropping keeps the crop centered when a provider answers at another scale of the requested shape
- * (named sizes such as Gemini's `2K`). An edit result is resized plainly, undoing its init image's resize.
- */
+/** Results at another aspect ratio are cover-scaled and center-cropped, never stretched; edits resize plainly. */
 const restoreExternalCanvasOutputToBbox = (
   graph: BackendGraphContract,
   input: Pick<CompileCanvasGraphInput, 'bbox' | 'destination'> & { mode: 'txt2img' | 'img2img' },
@@ -318,12 +297,67 @@ const resizeExternalInitImage = (graph: BackendGraphContract, imageName: string,
   );
 };
 
-/** Keeps saved-image metadata aligned to the bbox footprint, not the internal processing size. */
 const setCanvasMetadataDimensions = (graph: BackendGraphContract, bbox: CompileCanvasGraphInput['bbox']): void => {
   const metadata = findMetadataNode(graph);
   if (metadata) {
     metadata.width = bbox.width;
     metadata.height = bbox.height;
+  }
+};
+
+/** Record only the resolved inputs handed to the graph, beside the independently versioned authored document. */
+const recordCanvasInputs = (graph: BackendGraphContract, input: CompileCanvasGraphInput): void => {
+  const metadata = findMetadataNode(graph);
+  if (!metadata) {
+    return;
+  }
+  if (input.canvasMetadata) {
+    metadata.canvas_v3_metadata = input.canvasMetadata;
+  }
+  const controls = input.controlLayers ?? [];
+  const recordedControls = controls.map((control) => ({
+    begin_step_percent: control.beginEndStepPct[0],
+    end_step_percent: control.beginEndStepPct[1],
+    control_mode: control.controlMode,
+    image: { image_name: control.imageName, width: input.bbox.width, height: input.bbox.height },
+    position: { x: input.bbox.x, y: input.bbox.y },
+    layer_id: control.id,
+    model: control.model,
+    type: control.kind,
+    weight: control.weight,
+    ...(control.instantxControlMode === null || control.instantxControlMode === undefined
+      ? {}
+      : { instantx_control_mode: control.instantxControlMode }),
+  }));
+  metadata.control_layers = recordedControls;
+  metadata.controlnets = recordedControls
+    .filter((control) => control.type === 'controlnet')
+    .map((control) => ({
+      image: control.image,
+      control_model: control.model,
+      control_weight: control.weight,
+      begin_step_percent: control.begin_step_percent,
+      end_step_percent: control.end_step_percent,
+      control_mode: control.control_mode ?? 'balanced',
+    }));
+  metadata.t2iAdapters = recordedControls
+    .filter((control) => control.type === 't2i_adapter')
+    .map((control) => ({
+      image: control.image,
+      t2i_adapter_model: control.model,
+      weight: control.weight,
+      begin_step_percent: control.begin_step_percent,
+      end_step_percent: control.end_step_percent,
+    }));
+  const layoutRegions =
+    graph.nodes.layout_prompt?.regions ?? graph.nodes.prompt_upsampler?.regions ?? graph.nodes.caption_builder?.regions;
+  if (Array.isArray(layoutRegions) && layoutRegions.length > 0) {
+    metadata.regions = layoutRegions;
+  } else if (!['moss-image', 'ideogram-4', 'flux3'].includes(input.model.base)) {
+    const regions = (input.regionalGuidance ?? []).filter((region) => graph.nodes[`rg_mask_to_tensor_${region.id}`]);
+    if (regions.length) {
+      metadata.regions = regions.map(({ layout: _layout, ...region }) => region);
+    }
   }
 };
 
@@ -338,22 +372,46 @@ const setMetadataMode = (graph: BackendGraphContract, mode: string, strength: nu
   }
 };
 
-/** The SD `i2l` node carries fp32; every other family's encode node does not. */
-const isSdI2l = (i2lType: string): boolean => i2lType === 'i2l';
-
-/** Adds the base-appropriate image-to-latents encode node fed by `imageName`. */
+/**
+ * Adds the family's image-to-latents encode node fed by `imageName`. Colour compensation reaches the encode, and the
+ * record, only where the panel shows the switch, so a setting left over from another model does not.
+ */
 const addEncodeNode = (
   graph: BackendGraphContract,
-  i2lType: string,
+  latents: FamilyLatentSpace,
+  model: GenerateModelConfig,
   settings: GenerateSettings,
   imageName: string | null
-): BackendInvocationContract =>
-  addNode(graph, {
+): BackendInvocationContract => {
+  const hasColorCompensation = latents.encodeType === 'i2l' && getGenerationUiPolicy(model).colorCompensationVisible;
+  const metadata = findMetadataNode(graph);
+
+  if (hasColorCompensation && metadata) {
+    metadata.color_compensation = settings.colorCompensation;
+  }
+
+  const encode = addNode(graph, {
     id: 'canvas_i2l',
     ...(imageName ? { image: { image_name: imageName } } : {}),
-    type: i2lType,
-    ...(isSdI2l(i2lType) ? { fp32: settings.vaePrecision === 'fp32' } : {}),
+    type: latents.encodeType,
+    ...(latents.fp32 === undefined ? {} : { fp32: latents.fp32 }),
+    ...(latents.encodeType === 'i2l'
+      ? { color_compensation: hasColorCompensation && settings.colorCompensation ? 'SDXL' : 'None' }
+      : {}),
   });
+
+  // The encode takes the precision even where the decode (PiD) does not.
+  if (metadata) {
+    Object.assign(metadata, getRecordedVaePrecision(graph));
+  }
+
+  return encode;
+};
+
+const connectEncode = (family: FamilyGraph, latents: FamilyLatentSpace, encode: BackendInvocationContract): void => {
+  addEdge(family.graph, latents.vae.node, latents.vae.field, encode, 'vae');
+  addEdge(family.graph, encode, 'latents', family.denoise, 'latents');
+};
 
 const addInputResizeNode = (
   graph: BackendGraphContract,
@@ -370,50 +428,35 @@ const addInputResizeNode = (
     width: processingSize.width,
   });
 
-/** Resolves the encode node type for a supported base (throws otherwise). */
-const requireI2lType = (model: GenerateModelConfig): string => {
-  const i2lType = CANVAS_I2L_NODE_TYPES[model.base as SupportedGenerateBase];
-  if (!i2lType) {
+const requireLatents = (family: FamilyGraph, model: GenerateModelConfig): FamilyLatentSpace => {
+  if (!family.latents) {
     throw new Error(`Canvas generation is not supported for ${model.name}.`);
   }
-  return i2lType;
+  return family.latents;
 };
 
-/** Resolves the base graph's denoise node (throws if absent). */
-const requireDenoise = (graph: BackendGraphContract): BackendInvocationContract => {
-  const denoise = graph.nodes.denoise_latents;
-  if (!denoise) {
-    throw new Error('Canvas generation could not find the denoise node in the base graph.');
-  }
-  return denoise;
-};
-
-/** Grafts the image-to-latents encode path onto a freshly built base graph (img2img). */
 const graftImageToImage = (
-  graph: BackendGraphContract,
+  family: FamilyGraph,
   model: GenerateModelConfig,
   settings: GenerateSettings,
   compositeImageName: string,
   strength: number,
   bbox: CompileCanvasGraphInput['bbox']
 ): void => {
-  const i2lType = requireI2lType(model);
-  const denoise = requireDenoise(graph);
-  const vaeSource = requireVaeSource(graph);
-  // The source image is encoded at the size the graph denoises at. That is the processing size, except under
-  // native PiD, which denoises at a quarter of it and decodes straight back up (legacy `addPidImageToImageNative`).
-  const encodeSize = getDenoiseSize(graph, denoise);
+  const { graph } = family;
+  const latents = requireLatents(family, model);
+  // Native PiD denoises at a quarter of the processing size (legacy `addPidImageToImageNative`).
+  const encodeSize = family.denoiseSize;
   const needsResize = !sizesMatch(bbox, encodeSize);
-  const encode = addEncodeNode(graph, i2lType, settings, needsResize ? null : compositeImageName);
+  const encode = addEncodeNode(graph, latents, model, settings, needsResize ? null : compositeImageName);
 
   if (needsResize) {
     const resize = addInputResizeNode(graph, 'canvas_resize_initial_to_processing', compositeImageName, encodeSize);
     addEdge(graph, resize, 'image', encode, 'image');
   }
 
-  addEdge(graph, vaeSource.node, vaeSource.field, encode, 'vae');
-  addEdge(graph, encode, 'latents', denoise, 'latents');
-  setCanvasDenoisingRange(denoise, model, settings, strength);
+  connectEncode(family, latents, encode);
+  setCanvasDenoisingRange(family.denoise, model, settings, strength);
 
   setMetadataMode(graph, 'img2img', strength);
 };
@@ -449,11 +492,8 @@ const addInfillNode = (
 };
 
 /**
- * Anima's 4-channel ControlNet-LLLite inpaint adapter: it conditions on the raster image and the region to inpaint
- * (legacy `addInpaint.ts` / `addOutpaint.ts`). The canvas mask is white = keep, the adapter expects white =
- * inpaint, so `img_lerp` with `min: 255, max: 0` inverts it first. The adapter joins the control layers' collector;
- * `anima_denoise` applies each LLLite model once, and control layers admit only 3-channel models, so they never
- * collide.
+ * Anima's LLLite inpaint adapter expects white = inpaint, so `img_lerp` inverts the white = keep canvas mask.
+ * Control layers admit only 3-channel models, so sharing their collector never collides.
  */
 const addAnimaInpaintAdapter = (
   graph: BackendGraphContract,
@@ -498,32 +538,23 @@ const addAnimaInpaintAdapter = (
 };
 
 /**
- * outputOnlyMaskedRegions selects transparent output versus compositing with the original. Returns what the
- * inpaint-conditioned adapters read.
+ * Fades the regenerated area, restores the generated image and mask to the bbox, and composites the result over the
+ * canvas image. `mask` is black where the model generated; `maskSize` is the size it has.
  */
-const graftMaskTail = (
-  graph: BackendGraphContract,
+const addCanvasPasteBack = (
+  family: FamilyGraph,
   args: {
-    model: GenerateModelConfig;
-    settings: GenerateSettings;
-    i2lType: string;
-    denoise: BackendInvocationContract;
-    vaeSource: { node: BackendInvocationContract; field: string };
-    initialImageName: string;
+    bbox: CompileCanvasGraphInput['bbox'];
     compositing: CanvasCompositingSettings;
     destination: CompileCanvasGraphInput['destination'];
-    bbox: CompileCanvasGraphInput['bbox'];
+    initialImageName: string;
+    mask: CanvasInpaintSources['mask'];
+    maskSize: CanvasSize;
     processingSize: CanvasSize;
-    gradientImageEdge?: { node: BackendInvocationContract; field: string };
-    /** Either a fixed mask image field or an edge-fed source node. */
-    gradientMaskImage?: { image_name: string };
-    gradientMaskEdge?: { node: BackendInvocationContract; field: string };
-    /** The raster image the inpaint-conditioned adapters read; the composite itself when absent. */
-    adapterImageEdge?: { node: BackendInvocationContract; field: string };
   }
-): CanvasInpaintSources => {
-  const { compositing, denoise, destination, i2lType, initialImageName, model, settings, vaeSource } = args;
-  const needsResize = !sizesMatch(args.bbox, args.processingSize);
+): void => {
+  const { bbox, compositing, destination, initialImageName } = args;
+  const { graph } = family;
 
   // The base decoder, until the composited output below takes over canvas_output from it.
   const l2i = graph.nodes.canvas_output;
@@ -531,71 +562,37 @@ const graftMaskTail = (
     throw new Error('Canvas generation could not find the base graph output.');
   }
 
-  const gradientMask = addNode(graph, {
-    coherence_mode: compositing.coherenceMode,
-    edge_radius: compositing.coherenceEdgeSize,
-    fp32: isSdI2l(i2lType) ? settings.vaePrecision === 'fp32' : false,
-    id: 'create_gradient_mask',
-    ...(args.gradientImageEdge ? {} : { image: { image_name: initialImageName } }),
-    minimum_denoise: compositing.coherenceMinDenoise,
-    type: 'create_gradient_mask',
-    ...(args.gradientMaskImage ? { mask: args.gradientMaskImage } : {}),
-  });
-
-  if (args.gradientMaskEdge) {
-    addEdge(graph, args.gradientMaskEdge.node, args.gradientMaskEdge.field, gradientMask, 'mask');
-  }
-  if (args.gradientImageEdge) {
-    addEdge(graph, args.gradientImageEdge.node, args.gradientImageEdge.field, gradientMask, 'image');
-  }
-  addEdge(graph, vaeSource.node, vaeSource.field, gradientMask, 'vae');
-  // The optional UNet edge only applies to SD-family models (legacy `isMainModelWithoutUnet`).
-  const unetSource = findEdgeSource(graph, 'denoise_latents', 'unet');
-  if (unetSource) {
-    addEdge(graph, unetSource.node, unetSource.field, gradientMask, 'unet');
-  }
-  addEdge(graph, gradientMask, 'denoise_mask', denoise, 'denoise_mask');
-
-  // The image before any noise is added, and the mask the denoise limits itself to, both at processing size.
-  const inpaint: CanvasInpaintSources = {
-    image: args.adapterImageEdge ?? { image_name: initialImageName },
-    mask: args.gradientMaskEdge ?? (args.gradientMaskImage as { image_name: string }),
-  };
-  if (hasAnimaInpaintAdapter(model, settings)) {
-    addAnimaInpaintAdapter(graph, {
-      denoise,
-      inpaint,
-      model: settings.animaInpaintAdapterModel as ComponentModelConfig,
-      weight: settings.animaInpaintAdapterWeight,
-    });
-  }
-
   const expandMask = addNode(graph, {
     fade_size_px: compositing.maskBlur,
     id: 'expand_mask',
+    ...('node' in args.mask ? {} : { mask: args.mask }),
     type: 'expand_mask_with_fade',
   });
-  addEdge(graph, gradientMask, 'expanded_mask_area', expandMask, 'mask');
+  if ('node' in args.mask) {
+    addEdge(graph, args.mask.node, args.mask.field, expandMask, 'mask');
+  }
 
   let generatedImageSource: BackendInvocationContract = l2i;
   let outputMaskSource: BackendInvocationContract = expandMask;
 
-  if (needsResize) {
+  if (!sizesMatch(bbox, args.processingSize)) {
     generatedImageSource = addNode(graph, {
-      height: args.bbox.height,
+      height: bbox.height,
       id: 'canvas_resize_generated_to_bbox',
       is_intermediate: true,
       type: 'img_resize',
-      width: args.bbox.width,
+      width: bbox.width,
     });
+    addEdge(graph, l2i, 'image', generatedImageSource, 'image');
+  }
+  if (!sizesMatch(bbox, args.maskSize)) {
     outputMaskSource = addNode(graph, {
-      height: args.bbox.height,
+      height: bbox.height,
       id: 'canvas_resize_output_mask_to_bbox',
       is_intermediate: true,
       type: 'img_resize',
-      width: args.bbox.width,
+      width: bbox.width,
     });
-    addEdge(graph, l2i, 'image', generatedImageSource, 'image');
     addEdge(graph, expandMask, 'image', outputMaskSource, 'image');
   }
 
@@ -618,10 +615,79 @@ const graftMaskTail = (
   );
   addEdge(graph, generatedImageSource, 'image', output, compositing.outputOnlyMaskedRegions ? 'image' : 'layer_upper');
   addEdge(graph, outputMaskSource, 'image', output, 'mask');
+};
+
+/** Returns what the inpaint-conditioned adapters read. */
+const graftMaskTail = (
+  family: FamilyGraph,
+  args: {
+    model: GenerateModelConfig;
+    settings: GenerateSettings;
+    latents: FamilyLatentSpace;
+    initialImageName: string;
+    compositing: CanvasCompositingSettings;
+    destination: CompileCanvasGraphInput['destination'];
+    bbox: CompileCanvasGraphInput['bbox'];
+    processingSize: CanvasSize;
+    gradientImageEdge?: { node: BackendInvocationContract; field: string };
+    gradientMaskImage?: { image_name: string };
+    gradientMaskEdge?: { node: BackendInvocationContract; field: string };
+    /** The raster image the inpaint-conditioned adapters read; the composite itself when absent. */
+    adapterImageEdge?: { node: BackendInvocationContract; field: string };
+  }
+): CanvasInpaintSources => {
+  const { compositing, destination, initialImageName, latents, model, settings } = args;
+  const { denoise, graph } = family;
+
+  const gradientMask = addNode(graph, {
+    coherence_mode: compositing.coherenceMode,
+    edge_radius: compositing.coherenceEdgeSize,
+    ...(latents.fp32 === undefined ? {} : { fp32: latents.fp32 }),
+    id: 'create_gradient_mask',
+    ...(args.gradientImageEdge ? {} : { image: { image_name: initialImageName } }),
+    minimum_denoise: compositing.coherenceMinDenoise,
+    type: 'create_gradient_mask',
+    ...(args.gradientMaskImage ? { mask: args.gradientMaskImage } : {}),
+  });
+
+  if (args.gradientMaskEdge) {
+    addEdge(graph, args.gradientMaskEdge.node, args.gradientMaskEdge.field, gradientMask, 'mask');
+  }
+  if (args.gradientImageEdge) {
+    addEdge(graph, args.gradientImageEdge.node, args.gradientImageEdge.field, gradientMask, 'image');
+  }
+  addEdge(graph, latents.vae.node, latents.vae.field, gradientMask, 'vae');
+  // The optional UNet edge only applies to SD-family models (legacy `isMainModelWithoutUnet`).
+  if (latents.unet) {
+    addEdge(graph, latents.unet.node, latents.unet.field, gradientMask, 'unet');
+  }
+  addEdge(graph, gradientMask, 'denoise_mask', denoise, 'denoise_mask');
+
+  const inpaint: CanvasInpaintSources = {
+    image: args.adapterImageEdge ?? { image_name: initialImageName },
+    mask: args.gradientMaskEdge ?? (args.gradientMaskImage as { image_name: string }),
+  };
+  if (hasAnimaInpaintAdapter(model, settings)) {
+    addAnimaInpaintAdapter(graph, {
+      denoise,
+      inpaint,
+      model: settings.animaInpaintAdapterModel as ComponentModelConfig,
+      weight: settings.animaInpaintAdapterWeight,
+    });
+  }
+
+  addCanvasPasteBack(family, {
+    bbox: args.bbox,
+    compositing,
+    destination,
+    initialImageName,
+    mask: { field: 'expanded_mask_area', node: gradientMask },
+    maskSize: args.processingSize,
+    processingSize: args.processingSize,
+  });
   return inpaint;
 };
 
-/** Optionally inserts an `img_noise` node before encode; returns the node feeding `i2l.image`. */
 const addNoiseBeforeEncode = (
   graph: BackendGraphContract,
   imageName: string,
@@ -630,7 +696,6 @@ const addNoiseBeforeEncode = (
   noiseMaskSourceNode: BackendInvocationContract | null = null
 ): { imageField?: { image_name: string }; edgeFrom?: BackendInvocationContract } => {
   if (!noiseMaskImageName) {
-    // No noise mask: encode reads the (infilled) initial image directly.
     return imageSourceNode ? { edgeFrom: imageSourceNode } : { imageField: { image_name: imageName } };
   }
   const noise = addNode(graph, {
@@ -652,17 +717,98 @@ const addNoiseBeforeEncode = (
   return { edgeFrom: noise };
 };
 
-/** Grafts the inpaint pipeline (content covers the bbox, an inpaint mask restricts it). */
-const graftInpaint = (
+/** The outpaint mask: transparent image areas generate, combined with an explicit inpaint mask when present. */
+const addOutpaintMask = (
   graph: BackendGraphContract,
+  initialImageName: string,
+  maskImageName: string | null | undefined
+): { node: BackendInvocationContract; field: string } => {
+  const alphaToMask = addNode(graph, {
+    id: 'image_alpha_to_mask',
+    image: { image_name: initialImageName },
+    type: 'tomask',
+  });
+
+  if (!maskImageName) {
+    return { field: 'image', node: alphaToMask };
+  }
+  const maskCombine = addNode(graph, {
+    id: 'mask_combine',
+    mask1: { image_name: maskImageName },
+    type: 'mask_combine',
+  });
+  addEdge(graph, alphaToMask, 'image', maskCombine, 'mask2');
+  return { field: 'image', node: maskCombine };
+};
+
+/**
+ * FLUX Fill is conditioned on the image and mask itself, so it takes no latents, noise or denoise mask; the backend
+ * resizes the fill inputs to the denoise size, and only the result is restored to the bbox.
+ *
+ * Fill has no partial denoise, so a mask layer's denoise limit (a gray mask) does not apply: every pixel that is not
+ * white regenerates. The fill conditioning and the paste-back both read that binary mask, so the result is neither
+ * discarded nor blended by the gray level.
+ */
+const graftFluxFill = (
+  family: FamilyGraph,
+  input: CompileCanvasGraphInput,
+  compositing: CanvasCompositingSettings,
+  processingSize: CanvasSize,
+  mode: 'inpaint' | 'outpaint'
+): CanvasInpaintSources => {
+  const { denoise, graph } = family;
+  const initialImageName = input.compositeImageName as string;
+
+  setCanvasDenoisingRange(denoise, input.model, input.settings, input.strength);
+
+  const canvasMask: CanvasInpaintSources['mask'] =
+    mode === 'outpaint'
+      ? addOutpaintMask(graph, initialImageName, input.maskImageName)
+      : { image_name: input.maskImageName as string };
+  // Below white (cutoff 255) is True: regenerate.
+  const maskTensor = addNode(graph, {
+    cutoff: 255,
+    id: 'flux_fill_mask_tensor',
+    ...('node' in canvasMask ? {} : { image: canvasMask }),
+    type: 'image_mask_to_tensor',
+  });
+  if ('node' in canvasMask) {
+    addEdge(graph, canvasMask.node, canvasMask.field, maskTensor, 'image');
+  }
+  const fill = addNode(graph, { id: 'flux_fill', image: { image_name: initialImageName }, type: 'flux_fill' });
+  addEdge(graph, maskTensor, 'mask', fill, 'mask');
+  addEdge(graph, fill, 'fill_cond', denoise, 'fill_conditioning');
+
+  // White = keep, black = regenerate, the convention of the paste-back and of the control adapters.
+  const keepTensor = addNode(graph, { id: 'flux_fill_keep_tensor', type: 'invert_tensor_mask' });
+  addEdge(graph, maskTensor, 'mask', keepTensor, 'mask');
+  const keepMask = addNode(graph, { id: 'flux_fill_keep_mask', type: 'tensor_mask_to_image' });
+  addEdge(graph, keepTensor, 'mask', keepMask, 'mask');
+  const mask: CanvasInpaintSources['mask'] = { field: 'image', node: keepMask };
+
+  addCanvasPasteBack(family, {
+    bbox: input.bbox,
+    compositing,
+    destination: input.destination,
+    initialImageName,
+    mask,
+    maskSize: input.bbox,
+    processingSize,
+  });
+
+  setMetadataMode(graph, mode, input.strength);
+  return { image: { image_name: initialImageName }, mask };
+};
+
+const graftInpaint = (
+  family: FamilyGraph,
   input: CompileCanvasGraphInput,
   compositing: CanvasCompositingSettings,
   processingSize: CanvasSize
 ): CanvasInpaintSources => {
   const { model } = input;
-  const i2lType = requireI2lType(model);
-  const denoise = requireDenoise(graph);
-  const vaeSource = requireVaeSource(graph);
+  const { denoise, graph } = family;
+  const latents = requireLatents(family, model);
   const initialImageName = input.compositeImageName as string;
   const maskImageName = input.maskImageName as string;
   const strength = input.strength;
@@ -681,7 +827,7 @@ const graftInpaint = (
       ? addInputResizeNode(graph, 'canvas_resize_noise_mask_to_processing', input.noiseMaskImageName, processingSize)
       : null;
 
-  const encode = addEncodeNode(graph, i2lType, input.settings, null);
+  const encode = addEncodeNode(graph, latents, input.model, input.settings, null);
   const noiseResult = addNoiseBeforeEncode(
     graph,
     initialImageName,
@@ -694,49 +840,43 @@ const graftInpaint = (
   } else if (noiseResult.imageField) {
     encode.image = noiseResult.imageField;
   }
-  addEdge(graph, vaeSource.node, vaeSource.field, encode, 'vae');
-  addEdge(graph, encode, 'latents', denoise, 'latents');
+  connectEncode(family, latents, encode);
 
-  const inpaint = graftMaskTail(graph, {
+  const inpaint = graftMaskTail(family, {
     ...(initialResize ? { adapterImageEdge: { field: 'image', node: initialResize } } : {}),
     bbox: input.bbox,
     compositing,
-    denoise,
     destination: input.destination,
     ...(initialResize ? { gradientImageEdge: { field: 'image', node: initialResize } } : {}),
     ...(maskResize
       ? { gradientMaskEdge: { field: 'image', node: maskResize } }
       : { gradientMaskImage: { image_name: maskImageName } }),
-    i2lType,
     initialImageName,
+    latents,
     model,
     processingSize,
     settings: input.settings,
-    vaeSource,
   });
 
   setMetadataMode(graph, 'inpaint', strength);
   return inpaint;
 };
 
-/** Grafts the outpaint pipeline (bbox extends past content / has transparent holes). */
 const graftOutpaint = (
-  graph: BackendGraphContract,
+  family: FamilyGraph,
   input: CompileCanvasGraphInput,
   compositing: CanvasCompositingSettings,
   processingSize: CanvasSize
 ): CanvasInpaintSources => {
   const { model } = input;
-  const i2lType = requireI2lType(model);
-  const denoise = requireDenoise(graph);
-  const vaeSource = requireVaeSource(graph);
+  const { denoise, graph } = family;
+  const latents = requireLatents(family, model);
   const initialImageName = input.compositeImageName as string;
   const strength = input.strength;
   const needsResize = !sizesMatch(input.bbox, processingSize);
 
   setCanvasDenoisingRange(denoise, model, input.settings, strength);
 
-  // Infill the transparent region before encode (legacy `getInfill`).
   const infill = addInfillNode(graph, compositing.infillMethod, compositing);
   const initialResize = needsResize
     ? addInputResizeNode(graph, 'canvas_resize_initial_to_processing', initialImageName, processingSize)
@@ -747,26 +887,7 @@ const graftOutpaint = (
     infill.image = { image_name: initialImageName };
   }
 
-  // Derive the mask from image alpha (transparent means generate), combining an explicit inpaint mask when
-  // present.
-  const alphaToMask = addNode(graph, {
-    id: 'image_alpha_to_mask',
-    image: { image_name: initialImageName },
-    type: 'tomask',
-  });
-
-  let gradientMaskEdge: { node: BackendInvocationContract; field: string };
-  if (input.maskImageName) {
-    const maskCombine = addNode(graph, {
-      id: 'mask_combine',
-      mask1: { image_name: input.maskImageName },
-      type: 'mask_combine',
-    });
-    addEdge(graph, alphaToMask, 'image', maskCombine, 'mask2');
-    gradientMaskEdge = { field: 'image', node: maskCombine };
-  } else {
-    gradientMaskEdge = { field: 'image', node: alphaToMask };
-  }
+  let gradientMaskEdge = addOutpaintMask(graph, initialImageName, input.maskImageName);
 
   if (needsResize) {
     const maskResize = addNode(graph, {
@@ -785,35 +906,182 @@ const graftOutpaint = (
       ? addInputResizeNode(graph, 'canvas_resize_noise_mask_to_processing', input.noiseMaskImageName, processingSize)
       : null;
 
-  const encode = addEncodeNode(graph, i2lType, input.settings, null);
+  const encode = addEncodeNode(graph, latents, input.model, input.settings, null);
   const noiseResult = addNoiseBeforeEncode(graph, initialImageName, input.noiseMaskImageName, infill, noiseMaskResize);
   if (noiseResult.edgeFrom) {
     addEdge(graph, noiseResult.edgeFrom, 'image', encode, 'image');
   }
-  addEdge(graph, vaeSource.node, vaeSource.field, encode, 'vae');
-  addEdge(graph, encode, 'latents', denoise, 'latents');
+  connectEncode(family, latents, encode);
 
-  const inpaint = graftMaskTail(graph, {
+  const inpaint = graftMaskTail(family, {
     adapterImageEdge: { field: 'image', node: infill },
     bbox: input.bbox,
     compositing,
-    denoise,
     destination: input.destination,
     ...(needsResize ? { gradientImageEdge: { field: 'image', node: infill } } : {}),
     gradientMaskEdge,
-    i2lType,
     initialImageName,
+    latents,
     model,
     processingSize,
     settings: input.settings,
-    vaeSource,
   });
 
   setMetadataMode(graph, 'outpaint', strength);
   return inpaint;
 };
 
-/** Throw the first validation reason. */
+/** One element of the `moss_image_layout_prompt` node's `regions` input; `bbox` is `[x1, y1, x2, y2]` pixels. */
+interface LayoutRegionElement {
+  kind: RegionalLayoutKind;
+  caption: string;
+  /** Present exactly for `text` elements, as the node requires. */
+  text?: string;
+  bbox: [number, number, number, number];
+}
+
+interface AddLayoutRegionsOptions {
+  bbox: Pick<Rect, 'width' | 'height'>;
+  layoutKinds: readonly RegionalLayoutKind[];
+  regions: readonly RegionalGuidanceInput[];
+}
+
+// Scaling a box that ends on the bbox edge can overshoot the image by a rounding error; the node refuses that.
+const clamp = (value: number, max: number): number => Math.min(Math.max(value, 0), max);
+
+const toLayoutElement = (
+  region: RegionalGuidanceInput,
+  layoutKinds: readonly RegionalLayoutKind[],
+  scale: { x: number; y: number },
+  size: { width: number; height: number }
+): LayoutRegionElement | null => {
+  const caption = region.positivePrompt;
+  if (caption === null || getLayoutRegionIssue(region, layoutKinds) !== null) {
+    return null;
+  }
+  const bounds = region.maskBounds;
+  const x1 = clamp(bounds.x * scale.x, size.width);
+  const y1 = clamp(bounds.y * scale.y, size.height);
+  const x2 = clamp((bounds.x + bounds.width) * scale.x, size.width);
+  const y2 = clamp((bounds.y + bounds.height) * scale.y, size.height);
+  // A mask that misses the bbox has no area there; the node refuses empty boxes.
+  if (x2 <= x1 || y2 <= y1) {
+    return null;
+  }
+  const kind = getEffectiveLayoutKind(layoutKinds, region.layout);
+  return {
+    bbox: [x1, y1, x2, y2],
+    caption,
+    kind,
+    ...(kind === 'text' ? { text: region.layout?.text } : {}),
+  };
+};
+
+/** Boxes scale to the denoiser's size (PiD can shrink it); regions the layout cannot place are left out. */
+const addMossImageLayoutRegions = (family: FamilyGraph, options: AddLayoutRegionsOptions): void => {
+  const { layoutPrompt } = family;
+  if (!layoutPrompt) {
+    throw new Error('addMossImageLayoutRegions: base graph is missing the layout prompt node.');
+  }
+  const size = family.denoiseSize;
+  const scale = { x: size.width / options.bbox.width, y: size.height / options.bbox.height };
+  // The frame and the boxes come from one size, so they cannot drift apart.
+  layoutPrompt.width = size.width;
+  layoutPrompt.height = size.height;
+  layoutPrompt.regions = options.regions.flatMap(
+    (region) => toLayoutElement(region, options.layoutKinds, scale, size) ?? []
+  );
+};
+
+/** A box `[y_min, x_min, y_max, x_max]` on the grid Ideogram 4 and FLUX.3 share. */
+type GridBox = [number, number, number, number];
+
+/** Grid boxes are whole numbers from 0 to 1000 across the image, origin top-left. */
+const GRID_COORD_MAX = 1000;
+
+const toGridCoord = (pixels: number, extent: number): number =>
+  clamp(Math.round((pixels / extent) * GRID_COORD_MAX), GRID_COORD_MAX);
+
+/** A mask's bounds on the grid over the bbox, or null when the mask misses the bbox or rounds to a line. */
+const toGridBox = (bounds: Rect, bbox: Pick<Rect, 'width' | 'height'>): GridBox | null => {
+  const yMin = toGridCoord(bounds.y, bbox.height);
+  const xMin = toGridCoord(bounds.x, bbox.width);
+  const yMax = toGridCoord(bounds.y + bounds.height, bbox.height);
+  const xMax = toGridCoord(bounds.x + bounds.width, bbox.width);
+  return yMax > yMin && xMax > xMin ? [yMin, xMin, yMax, xMax] : null;
+};
+
+interface Ideogram4RegionElement {
+  prompt: string;
+  bbox: GridBox;
+}
+
+const toIdeogram4Region = (
+  region: RegionalGuidanceInput,
+  options: AddLayoutRegionsOptions
+): Ideogram4RegionElement | null => {
+  const prompt = region.positivePrompt;
+  if (prompt === null || getLayoutRegionIssue(region, options.layoutKinds) !== null) {
+    return null;
+  }
+  const bbox = toGridBox(region.maskBounds, options.bbox);
+  return bbox ? { bbox, prompt } : null;
+};
+
+/** Boxes normalize to the bbox, since the output is the resized bbox; `caption_builder` assembles at run time. */
+const addIdeogram4Regions = (family: FamilyGraph, options: AddLayoutRegionsOptions): void => {
+  const captionBuilder = family.layoutPrompt;
+  if (!captionBuilder) {
+    throw new Error('addIdeogram4Regions: base graph is missing the caption builder node.');
+  }
+  const regions = options.regions.flatMap((region) => toIdeogram4Region(region, options) ?? []);
+  if (regions.length > 0) {
+    captionBuilder.regions = regions;
+  }
+};
+
+interface Flux3RegionElement {
+  desc: string;
+  bbox: GridBox;
+}
+
+const toFlux3Region = (region: RegionalGuidanceInput, options: AddLayoutRegionsOptions): Flux3RegionElement | null => {
+  const desc = region.positivePrompt;
+  if (desc === null || getLayoutRegionIssue(region, options.layoutKinds) !== null) {
+    return null;
+  }
+  const bbox = toGridBox(region.maskBounds, options.bbox);
+  // FLUX.3 reads a box with no coordinate above 1 as 0–1 fractions, so the node refuses [0, 0, 1, 1].
+  return bbox && Math.max(...bbox) > 1 ? { bbox, desc } : null;
+};
+
+/** Normalized to the bbox like Ideogram 4's; with the upsampler on, `prompt_upsampler` replaces the layout node. */
+const addFlux3LayoutRegions = (family: FamilyGraph, options: AddLayoutRegionsOptions): void => {
+  const { graph, layoutPrompt } = family;
+  if (!layoutPrompt) {
+    throw new Error('addFlux3LayoutRegions: base graph is missing the layout prompt node.');
+  }
+  const regions = options.regions.flatMap((region) => toFlux3Region(region, options) ?? []);
+  if (regions.length === 0) {
+    return;
+  }
+  layoutPrompt.regions = regions;
+  const metadata = findMetadataNode(graph);
+  // The prompt upsampler's builder records its own caption.
+  if (metadata && layoutPrompt.type === 'flux3_layout_prompt') {
+    addEdge(graph, layoutPrompt, 'value', metadata, 'flux3_caption');
+  }
+};
+
+const LAYOUT_REGION_GRAFTS: Record<
+  LayoutRegionalGuidanceBase,
+  (family: FamilyGraph, options: AddLayoutRegionsOptions) => void
+> = {
+  flux3: addFlux3LayoutRegions,
+  'ideogram-4': addIdeogram4Regions,
+  'moss-image': addMossImageLayoutRegions,
+};
+
 export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanvasGraph => {
   const { bbox, compositeImageName, destination, mode, model, projectSettings, strength } = input;
   const processingSize = resolveCanvasProcessingSize(model, input.settings.pidMode, bbox, input.scaling);
@@ -821,14 +1089,13 @@ export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanv
 
   const validationReasons = [
     ...getCanvasValidationReasons(input, processingSize),
-    ...getGenerationValidationReasons(model, settings, isExternalGenerationMode(mode) ? mode : 'txt2img'),
+    ...getGenerationValidationReasons(model, settings, mode),
   ];
 
   if (validationReasons.length > 0) {
     throw new Error(validationReasons[0]);
   }
 
-  // Canvas outputs are intermediate; gallery outputs are durable.
   const outputIsIntermediate = destination === 'canvas';
   const runtimeProjectSettings = {
     ...projectSettings,
@@ -841,8 +1108,7 @@ export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanv
       throw new Error(`${model.name} does not support ${mode}ing on the canvas.`);
     }
 
-    // The provider is asked for the processing size, one of its own sizes, and the returned whole image is restored
-    // to the exact bbox footprint before staging or saving. No local denoising strength applies.
+    // The provider's result is restored to the exact bbox footprint; no local denoising strength applies.
     const backendGraph = buildExternalGraph(
       settings,
       model,
@@ -855,6 +1121,7 @@ export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanv
     }
     restoreExternalCanvasOutputToBbox(backendGraph, { bbox, destination, mode }, processingSize);
     setCanvasMetadataDimensions(backendGraph, bbox);
+    recordCanvasInputs(backendGraph, input);
 
     return {
       backendGraph,
@@ -866,60 +1133,77 @@ export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanv
     };
   }
 
-  const builder = GRAPH_BUILDERS[model.base as SupportedGenerateBase];
+  const builder = getFamilyGraphBuilder(model.base);
 
   if (!builder) {
     throw new Error(`Canvas generation is not supported for ${model.name}.`);
   }
 
-  const backendGraph = builder(settings, model, outputIsIntermediate, runtimeProjectSettings);
+  const family = builder(settings, model, outputIsIntermediate, runtimeProjectSettings);
+  const backendGraph = family.graph;
   const { compositing } = input;
 
-  // Validation above guarantees the composite/mask images required per mode.
   let inpaint: CanvasInpaintSources | undefined;
   if (mode === 'img2img') {
-    graftImageToImage(backendGraph, model, settings, compositeImageName as string, strength, bbox);
-  } else if (mode === 'inpaint') {
-    inpaint = graftInpaint(backendGraph, input, compositing, processingSize);
-  } else if (mode === 'outpaint') {
-    inpaint = graftOutpaint(backendGraph, input, compositing, processingSize);
+    graftImageToImage(family, model, settings, compositeImageName as string, strength, bbox);
+  } else if (mode === 'inpaint' || mode === 'outpaint') {
+    if (isFluxFillModel(model)) {
+      inpaint = graftFluxFill(family, input, compositing, processingSize, mode);
+    } else {
+      inpaint = (mode === 'inpaint' ? graftInpaint : graftOutpaint)(family, input, compositing, processingSize);
+    }
   }
 
-  // Every mode accepts already-resolved, separately uploaded control inputs; inpaint and outpaint also hand the
-  // adapters what they regenerate.
+  // Inpaint and outpaint also hand the control adapters what they regenerate.
   if (input.controlLayers && input.controlLayers.length > 0) {
     addControlLayers(backendGraph, {
       base: model.base as SupportedGenerateBase,
+      denoise: family.denoise,
+      denoiseSize: family.denoiseSize,
       inpaint,
+      latents: family.latents,
       layers: input.controlLayers,
       modelVariant: model.variant ?? undefined,
     });
   }
 
-  // Regional masks and models must already be validated.
-  if (input.regionalGuidance && input.regionalGuidance.length > 0 && isRegionalGuidanceSupportedForBase(model.base)) {
-    addRegionalGuidance(backendGraph, {
-      base: model.base,
-      modelVariant: model.variant,
-      regions: input.regionalGuidance,
-      ...(model.base === 'krea-2'
-        ? {
-            transformRegionalPositiveConditioning: (conditioning: BackendInvocationContract, regionId: string) => {
-              const seed = backendGraph.nodes.seed;
-              if (!seed) {
-                throw new Error('Krea-2 regional guidance requires the base graph seed node.');
-              }
-              return addKrea2ConditioningEnhancers({
-                conditioning,
-                graph: backendGraph,
-                idPrefix: `rg_krea2_${regionId}`,
-                seed,
-                settings,
-              });
-            },
-          }
-        : {}),
-    });
+  // Regional masks and models must already be validated. Layout bases read only each mask's bounds.
+  const regions = input.regionalGuidance ?? [];
+  const regionalBase = model.base;
+  // The support row answers the layout roles; the base guards narrow the base to the graph tables' keys.
+  const regionalSupport = getRegionalGuidanceSupport(regionalBase);
+  if (regions.length > 0 && regionalSupport && isRegionalGuidanceSupportedForBase(regionalBase)) {
+    if (isLayoutRegionalGuidanceBase(regionalBase)) {
+      LAYOUT_REGION_GRAFTS[regionalBase](family, { bbox, layoutKinds: regionalSupport.layoutKinds, regions });
+    } else {
+      if (!family.conditioning) {
+        throw new Error(`Regional guidance has no global conditioning to join in the ${model.name} graph.`);
+      }
+      addRegionalGuidance(backendGraph, {
+        base: regionalBase,
+        conditioning: family.conditioning,
+        denoise: family.denoise,
+        modelVariant: model.variant,
+        regions,
+        ...(regionalBase === 'krea-2'
+          ? {
+              transformRegionalPositiveConditioning: (conditioning: BackendInvocationContract, regionId: string) => {
+                const seed = backendGraph.nodes.seed;
+                if (!seed) {
+                  throw new Error('Krea-2 regional guidance requires the base graph seed node.');
+                }
+                return addKrea2ConditioningEnhancers({
+                  conditioning,
+                  graph: backendGraph,
+                  idPrefix: `rg_krea2_${regionId}`,
+                  seed,
+                  settings,
+                });
+              },
+            }
+          : {}),
+      });
+    }
   }
 
   if (mode === 'txt2img' || mode === 'img2img') {
@@ -934,6 +1218,7 @@ export const compileCanvasGraph = (input: CompileCanvasGraphInput): CompiledCanv
   // After every mode has settled its final image node, so the filters see the composited/resized result.
   addOutputPostprocessors(backendGraph, runtimeProjectSettings, outputIsIntermediate);
   setCanvasMetadataDimensions(backendGraph, bbox);
+  recordCanvasInputs(backendGraph, input);
 
   return {
     backendGraph,

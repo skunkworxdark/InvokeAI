@@ -1,6 +1,6 @@
 import type { GalleryItem, GalleryItemKey } from '@features/gallery/core/items';
 import type { GallerySparseListing } from '@features/gallery/ui/useGalleryData';
-import type { KeyboardEvent, RefObject } from 'react';
+import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 
 import { Box, HStack, Icon, Stack, Text } from '@chakra-ui/react';
 import { getGalleryBoardLabel } from '@features/gallery/core/boardLabels';
@@ -8,17 +8,20 @@ import { getGalleryUploadAccept, toGalleryItemKey } from '@features/gallery/core
 import { GALLERY_PAGE_SIZE, galleryItemsPageOptions } from '@features/gallery/data/queries';
 import { BoardCover, BoardCoverIcon } from '@features/gallery/ui/GalleryBoardCover';
 import { getGalleryBoardGroups } from '@features/gallery/ui/galleryBoardGroups';
-import { GalleryAnnouncer, GalleryLoadErrorState, GalleryLoadNotice } from '@features/gallery/ui/GalleryLoadError';
+import { GalleryAnnouncer, GalleryLoadNotice } from '@features/gallery/ui/GalleryLoadError';
 import { GallerySearchField } from '@features/gallery/ui/GallerySearchField';
 import { GallerySearchHelp } from '@features/gallery/ui/GallerySearchHelp';
 import { getGalleryProjectBoardId, getGallerySelectedBoardId } from '@features/gallery/ui/galleryStateView';
-import { useGalleryHost } from '@features/gallery/ui/GalleryUiContext';
+import { useGalleryHost, useGalleryItemContextMenu } from '@features/gallery/ui/GalleryUiContext';
 import { getGalleryUploadTargetLabel } from '@features/gallery/ui/GalleryUploadButton';
 import { GalleryViewSegmentTabs } from '@features/gallery/ui/GalleryViewTabs';
 import { useGalleryUploadAction } from '@features/gallery/ui/useGalleryUploadAction';
 import { useGalleryUploadInput } from '@features/gallery/ui/useGalleryUploadInput';
 import { isImeComposing } from '@platform/browser/imeComposition';
+import { isKeyboardContextMenu } from '@platform/react/contextMenuPoint';
+import { getApiErrorMessage } from '@platform/transport/http';
 import { Button, CloseButton, IconButton } from '@platform/ui/Button';
+import { LoadError } from '@platform/ui/LoadError';
 import { MiddleTruncate } from '@platform/ui/MiddleTruncate';
 import { segmentTabsPanelId, segmentTabsTabId } from '@platform/ui/SegmentTabs';
 import { Tooltip } from '@platform/ui/Tooltip';
@@ -40,8 +43,8 @@ import {
   type GalleryPickerSelection,
 } from './galleryPicker';
 import { GalleryPickerBoards, type GalleryPickerBoardGroup } from './GalleryPickerBoards';
-import { galleryPickerOptionId, GalleryPickerGrid } from './GalleryPickerGrid';
-import { useGalleryPickerScope } from './useGalleryPickerScope';
+import { galleryPickerOptionId, GalleryPickerGrid, getShownGalleryPickerOption } from './GalleryPickerGrid';
+import { useGalleryPickerScope, type GalleryPickerOpeningScope } from './useGalleryPickerScope';
 
 const BOARD_BUTTON_EXPANDED_PROPS = { bg: 'bg.hover' } as const;
 
@@ -64,12 +67,14 @@ const haveSameSlots = (left: GallerySparseListing | null, right: GallerySparseLi
 
 export const GalleryPickerView = ({
   accept,
+  openingScope,
   searchInputRef,
   selection,
   onClose,
   onPick,
 }: {
   accept: GalleryPickerAccept;
+  openingScope?: GalleryPickerOpeningScope;
   searchInputRef: RefObject<HTMLInputElement | null>;
   selection: GalleryPickerSelection;
   onClose: () => void;
@@ -78,7 +83,7 @@ export const GalleryPickerView = ({
   const { t } = useTranslation();
   const { galleryValues, projectId = null, projectName, projects, revealInGallery } = useGalleryHost();
   const { data, gallerySelectedItem, scope, selectBoard, setSearchTerm, setView, settings, togglePane } =
-    useGalleryPickerScope();
+    useGalleryPickerScope(openingScope);
   const idBase = useId();
   const listboxId = `${idBase}-options`;
   const boardsId = `${idBase}-boards`;
@@ -87,8 +92,8 @@ export const GalleryPickerView = ({
   const currentKey = gallerySelectedItem ? toGalleryItemKey(gallerySelectedItem) : null;
   const seedKey = gallerySelectedItem && accept.includes(gallerySelectedItem.kind) ? currentKey : null;
 
-  // The highlight follows its item's key when an insert shifts it; only a placeholder is held by index. Each
-  // deliberate placement takes a new `placement`, so it reveals even where an earlier one rested.
+  // The highlight follows its item's key when an insert shifts it; only a placeholder is held by index. Each deliberate
+  // placement takes a new `placement`, so it reveals even where an earlier one rested.
   const [activeCursor, setActiveCursor] = useState<{
     filterIdentity: string;
     index: number;
@@ -285,8 +290,7 @@ export const GalleryPickerView = ({
   const visibleBoardCount = boardGroups.reduce((count, group) => count + group.boards.length, 0);
 
   const focusSearch = useCallback(() => searchInputRef.current?.focus(), [searchInputRef]);
-  // The view is lazy-loaded, so it arrives after the popover's own initial
-  // focus pass; the field takes focus itself as it mounts.
+  // The lazy view arrives after the popover's initial focus pass, so the field takes focus itself as it mounts.
   const attachSearchInput = useCallback(
     (node: HTMLInputElement | null) => {
       searchInputRef.current = node;
@@ -294,8 +298,7 @@ export const GalleryPickerView = ({
     },
     [searchInputRef]
   );
-  // The clicked row unmounts with the pane; without this, focus falls to the
-  // body and the next keystrokes reach the workbench hotkeys.
+  // The clicked row unmounts with the pane; without this focus falls to the body and keys reach workbench hotkeys.
   const handleSelectBoard = useCallback(
     (boardId: string) => {
       selectBoard(boardId);
@@ -304,8 +307,16 @@ export const GalleryPickerView = ({
     [focusSearch, selectBoard]
   );
 
+  // Whether the next `contextmenu` on the field follows a pointer press. Engines differ in how a key-opened one looks,
+  // but only a pointer-opened one (mouse, Ctrl-click, touch hold) comes after a `pointerdown`.
+  const searchPointerPressedRef = useRef(false);
   const handleSearchKeyDown = useCallback(
     (event: KeyboardEvent<HTMLInputElement>) => {
+      // Not a repeat: a modifier held through a right-click keeps repeating until the menu opens on release.
+      if (!event.repeat) {
+        searchPointerPressedRef.current = false;
+      }
+
       if (isImeComposing(event.nativeEvent)) {
         return;
       }
@@ -432,8 +443,6 @@ export const GalleryPickerView = ({
         accept,
         activeItem,
         isSearching,
-        isWindowTruncated: data.isWindowTruncated,
-        loadedCount: itemSlots.size,
         pane: scope.pane,
         remaining: getGalleryPickerRemaining(accept, selection),
         total,
@@ -453,6 +462,31 @@ export const GalleryPickerView = ({
     ),
     [handleClearSearch, scope.pane, scope.searchTerm, t]
   );
+  // Focus stays in the field, so the context-menu key reaches it rather than the highlighted tile.
+  const getHighlightedTile = useCallback(
+    () => getShownGalleryPickerOption(listboxId, resolvedActiveIndex),
+    [listboxId, resolvedActiveIndex]
+  );
+  const openHighlightedItemMenu = useGalleryItemContextMenu(
+    showsGrid && !isStale ? (activeItem ?? null) : null,
+    getHighlightedTile
+  );
+  const handleSearchPointerDown = useCallback(() => {
+    searchPointerPressedRef.current = true;
+  }, []);
+  // A right-click on the field keeps the browser's menu (paste); anything else opens the highlighted item's.
+  const handleSearchContextMenu = useCallback(
+    (event: MouseEvent<HTMLInputElement>) => {
+      const fromPointer = searchPointerPressedRef.current && !isKeyboardContextMenu(event);
+
+      searchPointerPressedRef.current = false;
+
+      if (!fromPointer) {
+        openHighlightedItemMenu?.(event);
+      }
+    },
+    [openHighlightedItemMenu]
+  );
   const searchInputProps = useMemo(
     () =>
       scope.pane === 'boards'
@@ -464,9 +498,20 @@ export const GalleryPickerView = ({
                   ? galleryPickerOptionId(listboxId, resolvedActiveIndex)
                   : undefined,
               'aria-controls': listboxId,
+              onContextMenu: handleSearchContextMenu,
+              onPointerDown: handleSearchPointerDown,
             }
           : undefined,
-    [boardsId, isStale, listboxId, resolvedActiveIndex, scope.pane, showsGrid]
+    [
+      boardsId,
+      handleSearchContextMenu,
+      handleSearchPointerDown,
+      isStale,
+      listboxId,
+      resolvedActiveIndex,
+      scope.pane,
+      showsGrid,
+    ]
   );
   const searchLabel =
     scope.pane === 'boards'
@@ -519,7 +564,8 @@ export const GalleryPickerView = ({
           </IconButton>
         </Tooltip>
       </HStack>
-      <Box pt="1.5" px="2">
+      {/* The same space below as above: the grid's own padding scrolls away, which would leave tiles under the field. */}
+      <Box pb="1.5" pt="1.5" px="2">
         <GallerySearchField
           ref={attachSearchInput}
           ariaLabel={searchLabel}
@@ -540,11 +586,16 @@ export const GalleryPickerView = ({
         role="tabpanel"
       >
         {scope.pane === 'boards' && isBoardListUnavailable ? (
-          <GalleryLoadErrorState
-            read={data.boardsState}
+          <LoadError
+            detail={data.boardsState.error ? getApiErrorMessage(data.boardsState.error, '') : null}
+            flex="1"
+            isRetrying={data.boardsState.isRetrying}
+            layout="state"
+            message={t('widgets.gallery.boardsLoadFailed')}
+            py="6"
             retryLabel={t('widgets.gallery.retryLoadingBoards')}
-            title={t('widgets.gallery.boardsLoadFailed')}
             onFocusLost={focusSearch}
+            onRetry={data.boardsState.retry}
           />
         ) : scope.pane === 'boards' ? (
           <GalleryPickerBoards
@@ -560,11 +611,16 @@ export const GalleryPickerView = ({
             onSelect={handleSelectBoard}
           />
         ) : data.listing.status === 'error' ? (
-          <GalleryLoadErrorState
-            read={data.listing}
+          <LoadError
+            detail={data.listing.error ? getApiErrorMessage(data.listing.error, '') : null}
+            flex="1"
+            isRetrying={data.listing.isRetrying}
+            layout="state"
+            message={t('widgets.gallery.listingLoadFailed')}
+            py="6"
             retryLabel={t('widgets.gallery.retryLoadingItems')}
-            title={t('widgets.gallery.listingLoadFailed')}
             onFocusLost={focusSearch}
+            onRetry={data.listing.retry}
           />
         ) : showsGrid ? (
           <GalleryPickerGrid

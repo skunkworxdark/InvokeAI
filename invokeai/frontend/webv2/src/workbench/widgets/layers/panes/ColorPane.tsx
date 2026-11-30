@@ -37,10 +37,7 @@ const clamp = (value: number, min: number, max: number): number => Math.min(max,
 
 const FORMAT_HOVER_PROPS = { bg: 'bg.muted', color: 'fg' };
 
-/**
- * Edit one persisted foreground/background pair using the user's preferred wheel/box and shared channels. Keep
- * only sticky HSV locally to preserve hue through greys; shelves live in Swatches.
- */
+/** Edits the persisted pair; only sticky HSV is local, to preserve hue through greys. */
 export const ColorPane = () => {
   const { t } = useTranslation();
   const engine = useCanvasEngine();
@@ -48,8 +45,7 @@ export const ColorPane = () => {
   const target = useActiveColorTarget();
   const commands = useActiveColorCommands();
   const mode = useColorPickerMode();
-  // The explicit non-pair target: the selected mask's tint, when armed. Its
-  // edits commit through the document seam — live preview, one entry a gesture.
+  // The explicit non-pair target: the selected mask's tint, when armed.
   const maskTint = useMaskTintEditor(engine);
   const selectedMask = useActiveProjectSelector((project) => {
     const { document } = project.canvas;
@@ -60,8 +56,8 @@ export const ColorPane = () => {
   }, areSelectedMasksEqual);
   const activeHex = maskTint ? maskTint.color : pair[target];
 
-  // The picker holds HSV so hue survives greys; it resyncs from the pair only
-  // when the pair changed to something the current HSV does not already mean.
+  // The picker holds HSV so hue survives greys; it resyncs from the pair only when the pair changed to something the
+  // current HSV does not already mean.
   const [hsv, setHsv] = useState<HsvColor>(() => hexToHsv(activeHex));
   const [syncedHex, setSyncedHex] = useState(activeHex);
   if (activeHex !== syncedHex) {
@@ -130,9 +126,7 @@ export const ColorPane = () => {
     }
     const hex = await engine.tools.requestColorSample();
     if (hex) {
-      // Routed through the command so the target is read when the sample lands,
-      // not when the pipette was armed. The pane's pipette is the mask tint's
-      // editor-specific sampler; the standing router never writes the tint.
+      // Routed through the command so the target is read when the sample lands, not when the pipette was armed.
       settlePendingRecent(false);
       if (maskTint) {
         maskTint.commit(hex);
@@ -157,7 +151,8 @@ export const ColorPane = () => {
           )}
         </Box>
         <Stack flex="1" gap="2" minW="0">
-          <HStack gap="1">
+          {/* Wraps rather than clips its trailing tools when the pane is narrow. */}
+          <HStack flexWrap="wrap" gap="1">
             <TargetChips
               maskTint={maskTint}
               pair={pair}
@@ -289,22 +284,24 @@ const TargetChip = ({
   onSelect: (target: ActiveColorTarget) => void;
   target: ActiveColorTarget;
 }) => {
+  const { t } = useTranslation();
   const style = useMemo(() => ({ backgroundColor: colorHex }), [colorHex]);
   const select = useCallback(() => onSelect(target), [onSelect, target]);
   return (
-    <chakra.button
-      aria-label={label}
-      aria-pressed={isActive}
-      borderColor={isActive ? 'accent.solid' : 'border'}
-      borderWidth="2px"
-      h="6"
-      rounded="sm"
-      style={style}
-      title={colorHex}
-      type="button"
-      w="6"
-      onClick={select}
-    />
+    <Tooltip content={t('widgets.layers.colorTargetTooltip', { hex: colorHex, label })}>
+      <chakra.button
+        aria-label={label}
+        aria-pressed={isActive}
+        borderColor={isActive ? 'accent.solid' : 'border'}
+        borderWidth="2px"
+        h="6"
+        rounded="sm"
+        style={style}
+        type="button"
+        w="6"
+        onClick={select}
+      />
+    </Tooltip>
   );
 };
 
@@ -367,37 +364,51 @@ const ChannelFields = ({
     [activeHex, format, hsv, onCommitHex, onCommitHsv]
   );
 
+  const nextFormat = COLOR_PICKER_FORMATS[(COLOR_PICKER_FORMATS.indexOf(format) + 1) % COLOR_PICKER_FORMATS.length]!;
+
+  // The hex value stays in every format, so the code a person types or copies is always one field away.
   return (
-    <Flex gap="1" wrap="wrap">
-      <chakra.button
-        aria-label={t('widgets.layers.colorPane.format')}
-        color="fg.muted"
-        flexShrink={0}
-        fontSize="xs"
-        fontWeight="700"
-        px="1.5"
-        rounded="sm"
-        textTransform="uppercase"
-        type="button"
-        _hover={FORMAT_HOVER_PROPS}
-        onClick={cycleFormat}
-      >
-        {format}
-      </chakra.button>
-      {format === 'hex' ? (
+    <Stack gap="1">
+      {/* The format switch follows the field, so it never reads as the field's label. */}
+      <Flex gap="1">
         <HexField hex={activeHex} onCommit={onCommitHex} />
-      ) : (
-        CHANNEL_KEYS[format].map((key, index) => (
-          <ChannelNumber
-            key={`${format}:${key}`}
-            index={index}
-            label={t(`widgets.layers.colorPane.channels.${key}`)}
-            value={channelValues[format][index]!}
-            onCommit={commitChannel}
-          />
-        ))
+        <Tooltip
+          content={t('widgets.layers.colorPane.formatTooltip', {
+            format: format.toUpperCase(),
+            next: nextFormat.toUpperCase(),
+          })}
+        >
+          <chakra.button
+            aria-label={t('widgets.layers.colorPane.format', { format: format.toUpperCase() })}
+            color="fg.muted"
+            flexShrink={0}
+            fontSize="xs"
+            fontWeight="700"
+            px="1.5"
+            rounded="sm"
+            textTransform="uppercase"
+            type="button"
+            _hover={FORMAT_HOVER_PROPS}
+            onClick={cycleFormat}
+          >
+            {format}
+          </chakra.button>
+        </Tooltip>
+      </Flex>
+      {format === 'hex' ? null : (
+        <Flex gap="1" wrap="wrap">
+          {CHANNEL_KEYS[format].map((key, index) => (
+            <ChannelNumber
+              key={`${format}:${key}`}
+              index={index}
+              label={t(`widgets.layers.colorPane.channels.${key}`)}
+              value={channelValues[format][index]!}
+              onCommit={commitChannel}
+            />
+          ))}
+        </Flex>
       )}
-    </Flex>
+    </Stack>
   );
 };
 

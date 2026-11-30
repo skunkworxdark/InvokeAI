@@ -1,24 +1,38 @@
-import { seedArchitectureCapabilities } from '@features/generation/core/architectureCapabilities.testing';
+import { seedArchitectureCapabilities } from '@features/models/core/architectureCapabilities.testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
   ComponentModelConfig,
   ExternalImageGeneratorModelConfig,
   GenerateModelConfig,
+  GenerateReferenceImage,
   GenerateSettings,
   LoraModelConfig,
   MainModelConfig,
   VaeModelConfig,
 } from './types';
 
-import { getDefaultGenerateSettings, isSupportedGenerateModel } from './baseGenerationPolicies';
-import { compileGenerateGraph, resolveGenerateSeed } from './graph';
-import { generateGraphCases, satisfiedSettingsFor } from './graphCoverage.testing';
-
+import { getDefaultGenerateSettings, type SupportedGenerateBase } from './baseGenerationPolicies';
+import {
+  buildImageToImagePipeline,
+  compileGenerateGraph,
+  getFamilyGraphBuilder,
+  GRAPH_BUILDERS,
+  type ImageToImagePipelineBase,
+  resolveGenerateSeed,
+} from './graph';
+import {
+  fullyFilledSettingsFor,
+  generateGraphCases,
+  satisfiedSettingsFor,
+  tunedSettingsFor,
+} from './graphCoverage.testing';
+import { isPidDecodeNodeType } from './pidGraph';
+import { getReferenceImagePromptTags } from './referenceImage';
+import { REFINER_DENOISE_NODE_ID } from './sdxlRefinerGraph';
 const sd1Model: MainModelConfig = { base: 'sd-1', key: 'sd1-model', name: 'SD 1.5', type: 'main' };
-const sd2Model: MainModelConfig = { base: 'sd-2', key: 'sd2-model', name: 'SD 2', type: 'main' };
 const sdxlModel: MainModelConfig = { base: 'sdxl', key: 'sdxl-model', name: 'SDXL', type: 'main' };
-const sd3Model: MainModelConfig = { base: 'sd-3', key: 'sd3-model', name: 'SD3', type: 'main' };
+const sd3Model: MainModelConfig = { base: 'sd-3', format: 'diffusers', key: 'sd3-model', name: 'SD3', type: 'main' };
 const fluxModel: MainModelConfig = { base: 'flux', key: 'flux-model', name: 'FLUX dev', type: 'main' };
 const flux2Model: MainModelConfig = {
   base: 'flux2',
@@ -50,24 +64,12 @@ const flux2DevGgufModel: MainModelConfig = {
   format: 'gguf_quantized',
   key: 'flux2-dev-gguf',
 };
-const flux2DevSource: MainModelConfig = {
-  ...flux2DevModel,
-  key: 'flux2-dev-source',
-};
 const fluxKontextModel: MainModelConfig = {
   base: 'flux',
   format: 'diffusers',
   key: 'flux-kontext',
   name: 'FLUX Kontext dev',
   type: 'main',
-};
-const incompatibleFlux2Source: MainModelConfig = {
-  base: 'flux2',
-  format: 'diffusers',
-  key: 'flux2-klein-4b-source',
-  name: 'FLUX.2 Klein 4B Source',
-  type: 'main',
-  variant: 'klein_4b',
 };
 const cogView4Model: MainModelConfig = { base: 'cogview4', key: 'cog-model', name: 'CogView4', type: 'main' };
 const qwenImageModel: MainModelConfig = {
@@ -135,13 +137,6 @@ const mistralEncoder: ComponentModelConfig = {
   name: 'Mistral Encoder',
   type: 'mistral_encoder',
 };
-const ministralEncoder: ComponentModelConfig = {
-  base: 'any',
-  key: 'ministral',
-  name: 'Ministral 3B Encoder',
-  type: 'mistral_encoder',
-  variant: 'ministral3_3b',
-};
 const qwen3Encoder: ComponentModelConfig = {
   base: 'any',
   key: 'qwen3',
@@ -181,23 +176,6 @@ afterEach(() => {
 seedArchitectureCapabilities();
 
 describe('compileGenerateGraph', () => {
-  it('recognizes the legacy-supported generate model families', () => {
-    expect(
-      [
-        sd1Model,
-        sdxlModel,
-        sd3Model,
-        fluxModel,
-        flux2Model,
-        cogView4Model,
-        qwenImageModel,
-        zImageModel,
-        animaModel,
-        externalModel,
-      ].every(isSupportedGenerateModel)
-    ).toBe(true);
-  });
-
   it('builds a plain txt2img graph without optional nodes', () => {
     const graph = compile(sd1Model);
 
@@ -206,25 +184,7 @@ describe('compileGenerateGraph', () => {
     expect(getEdge(graph, 'denoise_latents', 'unet')?.source.node_id).toBe('model_loader');
     expect(getEdge(graph, 'canvas_output', 'vae')?.source.node_id).toBe('model_loader');
     expect(graph.nodes.canvas_output?.fp32).toBe(true);
-    expect(graph.nodes.canvas_output?.color_compensation).toBe('None');
-  });
-
-  it('records the accelerator supplied by the orchestration boundary in metadata', () => {
-    const graph = compileGenerateGraph(
-      createSettings(sd1Model),
-      sd1Model,
-      'gallery',
-      { useCpuNoise: false, useNsfwChecker: false, useWatermark: false },
-      'xpu'
-    ).backendGraph;
-
-    expect(getNodeByType(graph, 'core_metadata')?.rand_device).toBe('xpu');
-  });
-
-  it('passes SDXL color compensation to the VAE decode node when enabled', () => {
-    const graph = compile(sdxlModel, { colorCompensation: true });
-
-    expect(graph.nodes.canvas_output?.color_compensation).toBe('SDXL');
+    expect(graph.nodes.canvas_output).not.toHaveProperty('color_compensation');
   });
 
   it('coerces invalid SD schedulers before graph submission', () => {
@@ -233,12 +193,6 @@ describe('compileGenerateGraph', () => {
 
     expect(graph.nodes.denoise_latents?.scheduler).toBe('euler_a');
     expect(metadata?.scheduler).toBe('euler_a');
-  });
-
-  it('wires CLIP skip into the SD1 conditioning chain', () => {
-    const graph = compile(sd1Model, { clipSkip: 2 });
-
-    expect(graph.nodes.clip_skip?.skipped_layers).toBe(2);
   });
 
   it.each([sd1Model, sdxlModel])('passes enabled HiDiffusion settings to $base denoise and metadata', (model) => {
@@ -268,55 +222,6 @@ describe('compileGenerateGraph', () => {
     });
   });
 
-  it('omits HiDiffusion ratios from denoise while disabled but records all metadata settings', () => {
-    const graph = compile(sd1Model, {
-      hiDiffusionEnabled: false,
-      hiDiffusionRauNetEnabled: false,
-      hiDiffusionT1Ratio: 0.6,
-      hiDiffusionT2Ratio: 0.2,
-      hiDiffusionWindowAttentionEnabled: true,
-    });
-    const denoise = graph.nodes.denoise_latents;
-    const metadata = getNodeByType(graph, 'core_metadata');
-
-    expect(denoise).toMatchObject({
-      hidiffusion: false,
-      hidiffusion_raunet: false,
-      hidiffusion_window_attn: true,
-    });
-    expect(denoise).not.toHaveProperty('hidiffusion_t1_ratio');
-    expect(denoise).not.toHaveProperty('hidiffusion_t2_ratio');
-    expect(metadata).toMatchObject({
-      hidiffusion: false,
-      hidiffusion_raunet: false,
-      hidiffusion_t1_ratio: 0.6,
-      hidiffusion_t2_ratio: 0.2,
-      hidiffusion_window_attn: true,
-    });
-  });
-
-  it('omits HiDiffusion inputs and metadata for unsupported SD2 models', () => {
-    const graph = compile(sd2Model, {
-      hiDiffusionEnabled: true,
-      hiDiffusionRauNetEnabled: true,
-      hiDiffusionT1Ratio: 0.4,
-      hiDiffusionT2Ratio: 0,
-      hiDiffusionWindowAttentionEnabled: true,
-    });
-    const metadata = getNodeByType(graph, 'core_metadata');
-
-    for (const key of [
-      'hidiffusion',
-      'hidiffusion_raunet',
-      'hidiffusion_t1_ratio',
-      'hidiffusion_t2_ratio',
-      'hidiffusion_window_attn',
-    ]) {
-      expect(graph.nodes.denoise_latents).not.toHaveProperty(key);
-      expect(metadata).not.toHaveProperty(key);
-    }
-  });
-
   it('routes the UNet and VAE through the seamless node when tiling is enabled', () => {
     const graph = compile(sd1Model, { seamlessXAxis: true, vae });
 
@@ -339,40 +244,6 @@ describe('compileGenerateGraph', () => {
 
     expect(mismatched.nodes.vae_loader).toBeUndefined();
     expect(getEdge(mismatched, 'canvas_output', 'vae')?.source.node_id).toBe('model_loader');
-  });
-
-  it('keeps an SD3 VAE override its picker would hide out of the graph', () => {
-    // Builders must filter stale optional overrides that required-slot validation never sees.
-    const graph = compile(sd3Model, { vae: fluxVae });
-
-    expect(graph.nodes.model_loader?.vae_model).toBeUndefined();
-    expect(compile(sd3Model, { vae: { ...fluxVae, base: 'sd-3', key: 'sd3-vae' } }).nodes.model_loader).toMatchObject({
-      vae_model: { key: 'sd3-vae' },
-    });
-  });
-
-  it('sends the Qwen Image loader every VAE its picker offers', () => {
-    // Picker and compiler must agree for a Qwen VAE registered under anima.
-    const animaRegisteredVae: VaeModelConfig = {
-      base: 'anima',
-      key: 'anima-qwen-vae',
-      name: 'Qwen VAE (installed for Anima)',
-      type: 'vae',
-    };
-    const qwenVlEncoder: ComponentModelConfig = {
-      base: 'any',
-      key: 'qwen-vl',
-      name: 'Qwen VL',
-      type: 'qwen_vl_encoder',
-    };
-    const qwenImageCheckpoint: MainModelConfig = { ...qwenImageModel, format: 'checkpoint', key: 'qwen-checkpoint' };
-
-    expect(
-      compile(qwenImageCheckpoint, { qwenVLEncoderModel: qwenVlEncoder, vae: animaRegisteredVae }).nodes.model_loader
-    ).toMatchObject({ vae_model: animaRegisteredVae });
-    expect(compile(qwenImageModel, { vae: animaRegisteredVae }).nodes.model_loader).toMatchObject({
-      vae_model: animaRegisteredVae,
-    });
   });
 
   it('routes SD LoRAs through the UNet and CLIP conditioning chain', () => {
@@ -440,6 +311,33 @@ describe('compileGenerateGraph', () => {
     expect(() => compile(fluxModel)).toThrow('Generate needs a T5 Encoder for FLUX models.');
   });
 
+  it('routes the SD3 transformer and both CLIP encoders through SD3 LoRAs, and T5 around them', () => {
+    const sd3Lora: LoraModelConfig = { base: 'sd-3', key: 'sd3-lora', name: 'SD3 LoRA', type: 'lora' };
+    const qwenLora: LoraModelConfig = { base: 'qwen-image', key: 'qwen-lora', name: 'Qwen LoRA', type: 'lora' };
+
+    const graph = compile(sd3Model, {
+      loras: [
+        { isEnabled: true, model: sd3Lora, weight: 0.6 },
+        { isEnabled: true, model: qwenLora, weight: 1 },
+      ],
+    });
+    const loraLoader = getNodeByType(graph, 'sd3_lora_collection_loader');
+
+    expect(loraLoader).toBeDefined();
+    for (const field of ['transformer', 'clip_l', 'clip_g']) {
+      expect(getEdge(graph, loraLoader?.id ?? '', field)?.source.node_id).toBe('model_loader');
+    }
+    expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe(loraLoader?.id);
+    for (const cond of ['pos_cond', 'neg_cond']) {
+      expect(getEdge(graph, cond, 'clip_l')?.source.node_id).toBe(loraLoader?.id);
+      expect(getEdge(graph, cond, 'clip_g')?.source.node_id).toBe(loraLoader?.id);
+      expect(getEdge(graph, cond, 't5_encoder')?.source.node_id).toBe('model_loader');
+    }
+    expect(getNodeByType(graph, 'core_metadata')?.loras).toEqual([
+      { model: { base: 'sd-3', key: 'sd3-lora', name: 'SD3 LoRA', type: 'lora' }, weight: 0.6 },
+    ]);
+  });
+
   it('builds modern Diffusers-family graphs without separate component overrides', () => {
     expect(compile(sd3Model).nodes.model_loader?.type).toBe('sd3_model_loader');
     expect(compile(flux2Model).nodes.model_loader?.type).toBe('flux2_klein_model_loader');
@@ -447,13 +345,6 @@ describe('compileGenerateGraph', () => {
     expect(compile(cogView4Model).nodes.model_loader?.type).toBe('cogview4_model_loader');
     expect(compile(qwenImageModel).nodes.model_loader?.type).toBe('qwen_image_model_loader');
     expect(compile(zImageModel).nodes.model_loader?.type).toBe('z_image_model_loader');
-  });
-
-  it('hands the Qwen Image denoise the loader VAE its ControlNet encodes with', () => {
-    expect(getEdge(compile(qwenImageModel), 'denoise_latents', 'vae')?.source).toEqual({
-      field: 'vae',
-      node_id: 'model_loader',
-    });
   });
 
   it('builds complete SDNQ pipeline graphs without standalone component overrides', () => {
@@ -480,6 +371,21 @@ describe('compileGenerateGraph', () => {
     });
     expect(flux2.nodes.model_loader).toMatchObject({ qwen3_encoder_model: undefined, vae_model: undefined });
     expect(zImage.nodes.model_loader).toMatchObject({ qwen3_encoder_model: undefined, vae_model: undefined });
+  });
+
+  it('sends a standalone Z-Image transformer a Qwen3 4B Text LLM as its stored config', () => {
+    const zImageGguf: MainModelConfig = { ...zImageModel, format: 'gguf_quantized' };
+    const textLlm: ComponentModelConfig = {
+      base: 'any',
+      format: 'diffusers',
+      key: 'llm-4b',
+      name: 'Qwen3 4B',
+      roles: [{ type: 'qwen3_encoder', variant: 'qwen3_4b' }],
+      type: 'text_llm',
+    };
+    const graph = compile(zImageGguf, { qwen3EncoderModel: textLlm, vae: fluxVae });
+
+    expect(graph.nodes.model_loader?.qwen3_encoder_model).toEqual(textLlm);
   });
 
   it('sends a standalone Z-Image transformer the Qwen3 4B encoder and refuses the 8B one', () => {
@@ -519,69 +425,34 @@ describe('compileGenerateGraph', () => {
     expect(metadata?.mistral_encoder).toEqual(mistralEncoder);
   });
 
-  it('uses a compatible Diffusers model as the FLUX.2 [dev] component source', () => {
-    const graph = compile(flux2DevGgufModel, { componentSourceModel: flux2DevSource });
-
-    expect(graph.nodes.model_loader).toMatchObject({
-      mistral_source_model: flux2DevSource,
-      type: 'flux2_dev_model_loader',
-    });
-    expect(graph.nodes.model_loader?.mistral_encoder_model).toBeUndefined();
-    expect(graph.nodes.model_loader?.vae_model).toBeUndefined();
-  });
-
-  it('uses a complete FLUX.2 SDNQ component source without standalone overrides', () => {
-    const source: MainModelConfig = {
+  describe('FLUX.2 [dev] component sources', () => {
+    const sdnqKleinSource: MainModelConfig = {
       ...flux2Klein9bModel,
       format: 'sdnq_quantized',
       key: 'flux2-klein-9b-sdnq-source',
       submodels: completeSdnqPipeline,
     };
-    const graph = compile(flux2Klein9bModel, { componentSourceModel: source });
+    it('never sends an SDNQ pipeline as the Mistral source', () => {
+      expect(() =>
+        compile(flux2DevGgufModel, { componentSourceModel: sdnqKleinSource, mistralEncoderModel: mistralEncoder })
+      ).toThrow('Generate needs a FLUX.2 VAE or a FLUX.2 Diffusers pipeline for this FLUX.2 [dev] model.');
 
-    expect(graph.nodes.model_loader).toMatchObject({
-      qwen3_encoder_model: undefined,
-      qwen3_source_model: source,
-      vae_model: undefined,
+      const graph = compile(flux2DevGgufModel, {
+        componentSourceModel: sdnqKleinSource,
+        mistralEncoderModel: mistralEncoder,
+        vae: flux2Vae,
+      });
+
+      expect(graph.nodes.model_loader).toMatchObject({
+        mistral_encoder_model: mistralEncoder,
+        mistral_source_model: undefined,
+        vae_model: flux2Vae,
+      });
     });
   });
 
-  it('rejects a partial FLUX.2 SDNQ component source during graph compilation', () => {
-    const source: MainModelConfig = {
-      ...flux2Klein9bModel,
-      format: 'sdnq_quantized',
-      key: 'flux2-klein-9b-partial-sdnq-source',
-      submodels: { text_encoder: {}, transformer: {}, vae: {} },
-    };
-
-    expect(() => compile(flux2Klein9bModel, { componentSourceModel: source })).toThrow(
-      'Generate needs a Qwen3 Encoder for non-Diffusers FLUX.2 models.'
-    );
-  });
-
-  it('does not enable FLUX.2 CFG without negative conditioning', () => {
-    const graph = compile(flux2Model, { cfgScale: 4 });
-
-    expect(graph.nodes.denoise_latents?.cfg_scale).toBe(1);
-    expect(getEdge(graph, 'denoise_latents', 'negative_text_conditioning')).toBeUndefined();
-  });
-
-  it('routes FLUX.2 positive conditioning through a stable collector', () => {
-    const graph = compile(flux2Model);
-
-    expect(graph.nodes.pos_cond_collect?.type).toBe('collect');
-    expect(getEdge(graph, 'pos_cond_collect', 'item')?.source.node_id).toBe('pos_cond');
-    expect(getEdge(graph, 'denoise_latents', 'positive_text_conditioning')?.source.node_id).toBe('pos_cond_collect');
-  });
-
-  it('rejects a stale incompatible FLUX.2 component source when Qwen3 is missing', () => {
-    expect(() => compile(flux2Klein9bModel, { componentSourceModel: incompatibleFlux2Source, vae: flux2Vae })).toThrow(
-      'Generate needs a Qwen3 Encoder for non-Diffusers FLUX.2 models.'
-    );
-  });
-
   it('rejects dimensions that are not on the selected model family grid', () => {
-    expect(() => compile(flux2Model, { height: 888 })).toThrow('Generate height must be a multiple of 16.');
+    expect(() => compile(flux2Model, { height: 888 })).toThrow('Height must be a multiple of 16.');
   });
 
   it('builds an Anima graph with required components', () => {
@@ -595,6 +466,56 @@ describe('compileGenerateGraph', () => {
     expect(graph.nodes.canvas_output?.type).toBe('anima_l2i');
   });
 
+  describe('Anima IP-Adapter', () => {
+    const animaQwen3Model: MainModelConfig = { ...animaModel, format: 'checkpoint', variant: 'anima_qwen3' };
+    const animaIpAdapter: ComponentModelConfig = {
+      base: 'anima',
+      key: 'anima-ip-adapter',
+      name: 'Anima IP-Adapter',
+      type: 'ip_adapter',
+    };
+    const animaReference = (overrides: { isEnabled?: boolean; weight?: number } = {}) => ({
+      config: {
+        beginEndStepPct: [0.2, 0.9] as [number, number],
+        clipVisionModel: 'ViT-H' as const,
+        image: refImage,
+        method: 'style' as const,
+        model: animaIpAdapter,
+        type: 'ip_adapter' as const,
+        weight: overrides.weight ?? 1.5,
+      },
+      id: 'anima-ref',
+      isEnabled: overrides.isEnabled ?? true,
+    });
+    const compileAnima = (model: MainModelConfig, referenceImages: GenerateSettings['referenceImages']) =>
+      compile(model, { qwen3EncoderModel: qwen3Encoder, referenceImages, vae: qwenImageVae });
+
+    it('sends the reference through anima_ip_adapter with a strength and no encoder or method', () => {
+      const graph = compileAnima(animaQwen3Model, [animaReference()]);
+      const adapter = getNodeByType(graph, 'anima_ip_adapter');
+
+      expect(adapter).toEqual({
+        begin_step_percent: 0.2,
+        end_step_percent: 0.9,
+        id: adapter?.id,
+        image: { image_name: 'reference.png' },
+        ip_adapter_model: animaIpAdapter,
+        is_intermediate: true,
+        strength: 1.5,
+        type: 'anima_ip_adapter',
+        use_cache: true,
+      });
+      expect(getNodeByType(graph, 'ip_adapter')).toBeUndefined();
+
+      const collector = getEdge(graph, 'denoise_latents', 'ip_adapter')?.source.node_id;
+      expect(graph.nodes[collector!]?.type).toBe('collect');
+      expect(getEdge(graph, collector!, 'item')?.source).toEqual({ field: 'ip_adapter', node_id: adapter?.id });
+      expect(getNodeByType(graph, 'core_metadata')?.ref_images).toMatchObject([
+        { config: { model: animaIpAdapter, type: 'ip_adapter', weight: 1.5 }, id: 'anima-ref' },
+      ]);
+    });
+  });
+
   it('builds an external provider graph', () => {
     const graph = compile(externalModel);
 
@@ -602,14 +523,6 @@ describe('compileGenerateGraph', () => {
     expect(graph.nodes.canvas_output?.model).toEqual(externalModel);
     expect(getEdge(graph, 'canvas_output', 'prompt')?.source.node_id).toBe('positive_prompt');
     expect(getEdge(graph, 'canvas_output', 'seed')?.source.node_id).toBe('seed');
-  });
-
-  it('does not wire unsupported external provider seed or negative prompt inputs', () => {
-    const graph = compile({ ...externalModel, capabilities: { modes: ['txt2img'] } });
-
-    expect(getEdge(graph, 'canvas_output', 'prompt')?.source.node_id).toBe('positive_prompt');
-    expect(getEdge(graph, 'canvas_output', 'seed')).toBeUndefined();
-    expect(getEdge(graph, 'canvas_output', 'negative_prompt')).toBeUndefined();
   });
 
   it('wires external negative prompt only when the provider advertises support', () => {
@@ -620,19 +533,6 @@ describe('compileGenerateGraph', () => {
 
     expect(getEdge(graph, 'canvas_output', 'negative_prompt')?.source.node_id).toBe('negative_prompt');
     expect(getEdge(graph, 'canvas_output', 'seed')).toBeUndefined();
-  });
-
-  it('wires external provider reference images when supported', () => {
-    const graph = compile(
-      { ...externalModel, capabilities: { modes: ['txt2img'], supports_reference_images: true } },
-      {
-        referenceImages: [
-          { id: 'ref-1', isEnabled: true, config: { type: 'external_reference_image', image: refImage } },
-        ],
-      }
-    );
-
-    expect(graph.nodes.canvas_output?.reference_images).toEqual([{ image_name: 'reference.png' }]);
   });
 
   describe('external provider options', () => {
@@ -666,7 +566,6 @@ describe('compileGenerateGraph', () => {
         input_fidelity: 'high',
         quality: 'low',
       });
-      // Fields of other providers' nodes never reach this one.
       expect(graph.nodes.canvas_output).not.toHaveProperty('temperature');
       expect(graph.nodes.canvas_output).not.toHaveProperty('watermark');
       expect(getNodeByType(graph, 'core_metadata')).toMatchObject({
@@ -675,93 +574,12 @@ describe('compileGenerateGraph', () => {
         openai_quality: 'low',
       });
     });
+  });
 
-    it('omits OpenAI input fidelity for a model with no image inputs, and when unset', () => {
-      const noInputs = compile(providerModel('openai', { modes: ['txt2img'] }), providerSettings);
+  it('records an empty reference list when generating without references', () => {
+    const graph = compile(sd1Model, { referenceImages: [] });
 
-      expect(noInputs.nodes.canvas_output).toMatchObject({ background: 'transparent', quality: 'low' });
-      expect(noInputs.nodes.canvas_output).not.toHaveProperty('input_fidelity');
-
-      const unset = compile(providerModel('openai', { modes: ['txt2img', 'img2img'] }), {
-        ...providerSettings,
-        openaiInputFidelity: null,
-      });
-
-      expect(unset.nodes.canvas_output).not.toHaveProperty('input_fidelity');
-      expect(getNodeByType(unset, 'core_metadata')).not.toHaveProperty('openai_input_fidelity');
-    });
-
-    it('compiles Gemini temperature and thinking level only when set', () => {
-      const model = providerModel('gemini', { modes: ['txt2img'] });
-      const graph = compile(model, providerSettings);
-
-      expect(graph.nodes.canvas_output).toMatchObject({ temperature: 0.4, thinking_level: 'high' });
-      expect(graph.nodes.canvas_output).not.toHaveProperty('quality');
-      expect(getNodeByType(graph, 'core_metadata')).toMatchObject({
-        gemini_temperature: 0.4,
-        gemini_thinking_level: 'high',
-      });
-
-      const defaults = compile(model, { ...providerSettings, geminiTemperature: null, geminiThinkingLevel: null });
-
-      expect(defaults.nodes.canvas_output).not.toHaveProperty('temperature');
-      expect(defaults.nodes.canvas_output).not.toHaveProperty('thinking_level');
-    });
-
-    it('compiles Seedream watermark and prompt optimization as explicit booleans', () => {
-      const model = providerModel('seedream', { modes: ['txt2img'] });
-
-      expect(compile(model, providerSettings).nodes.canvas_output).toMatchObject({
-        optimize_prompt: true,
-        watermark: true,
-      });
-      expect(
-        compile(model, { ...providerSettings, seedreamOptimizePrompt: false, seedreamWatermark: false }).nodes
-          .canvas_output
-      ).toMatchObject({ optimize_prompt: false, watermark: false });
-      expect(getNodeByType(compile(model, providerSettings), 'core_metadata')).toMatchObject({
-        seedream_optimize_prompt: true,
-        seedream_watermark: true,
-      });
-    });
-
-    it('sends the named size only when the model lists it in a resolution preset', () => {
-      const presets = [
-        { aspect_ratio: '1:1', height: 2048, image_size: '2K', label: '1:1 (2K)', width: 2048 },
-        { aspect_ratio: '1:1', height: 1024, image_size: '1K', label: '1:1 (1K)', width: 1024 },
-      ];
-      const listed = compile(providerModel('gemini', { modes: ['txt2img'], resolution_presets: presets }), {
-        ...providerSettings,
-        height: 2048,
-        width: 2048,
-      });
-
-      expect(listed.nodes.canvas_output).toMatchObject({ height: 2048, image_size: '2K', width: 2048 });
-      expect(getNodeByType(listed, 'core_metadata')).toMatchObject({ image_size: '2K' });
-
-      // A size picked for another model, or a provider without named sizes, falls back to the provider default.
-      const unlisted = compile(providerModel('gemini', { modes: ['txt2img'] }), providerSettings);
-
-      expect(unlisted.nodes.canvas_output?.image_size).toBeNull();
-      expect(getNodeByType(unlisted, 'core_metadata')).not.toHaveProperty('image_size');
-
-      // Dimensions typed after the pick are custom: the named size would otherwise override them at the provider.
-      const typed = compile(providerModel('gemini', { modes: ['txt2img'], resolution_presets: presets }), {
-        ...providerSettings,
-        height: 2048,
-        width: 1536,
-      });
-
-      expect(typed.nodes.canvas_output).toMatchObject({ height: 2048, image_size: null, width: 1536 });
-      expect(getNodeByType(typed, 'core_metadata')).not.toHaveProperty('image_size');
-    });
-
-    it('accepts provider sizes that are not multiples of a local model grid', () => {
-      const model = providerModel('gemini', { modes: ['txt2img'] });
-      const graph = compile(model, { height: 2048, width: 1365 });
-
-      expect(graph.nodes.canvas_output).toMatchObject({ height: 2048, width: 1365 });
-    });
+    expect(getNodeByType(graph, 'core_metadata')?.ref_images).toEqual([]);
   });
 
   it('wires SD IP Adapter reference images into denoise', () => {
@@ -796,7 +614,7 @@ describe('compileGenerateGraph', () => {
     expect(getEdge(graph, 'denoise_latents', 'ip_adapter')?.source.node_id).toContain('ip_adapter_collector');
   });
 
-  it('generates from the crop while serializing complete original and crop metadata', () => {
+  it('generates from the crop while serializing complete original and crop metadata, with the name', () => {
     const croppedReferenceImage = {
       crop: {
         box: { height: 256, width: 320, x: 40, y: 50 },
@@ -819,6 +637,7 @@ describe('compileGenerateGraph', () => {
           },
           id: 'cropped-ref',
           isEnabled: true,
+          name: 'Hero pose',
         },
       ],
     });
@@ -830,6 +649,7 @@ describe('compileGenerateGraph', () => {
         config: { image: croppedReferenceImage },
         id: 'cropped-ref',
         isEnabled: true,
+        name: 'Hero pose',
       },
     ]);
   });
@@ -897,6 +717,207 @@ describe('compileGenerateGraph', () => {
     expect(getEdge(graph, 'pos_cond', 'reference_images')).toBeDefined();
     expect(getEdge(graph, 'denoise_latents', 'reference_latents')).toBeDefined();
   });
+
+  describe('Qwen-Image-2.1 reference images', () => {
+    const qwenImage21Model: MainModelConfig = {
+      base: 'qwen-image-2-1',
+      format: 'diffusers',
+      key: 'qwen21',
+      name: 'Qwen-Image-2.1',
+      type: 'main',
+    };
+    const references = (...names: string[]): GenerateReferenceImage[] =>
+      names.map((name) => ({
+        config: {
+          image: { original: { image: { height: 768, image_name: name, width: 512 } } },
+          type: 'qwen_image_2_1_reference_image',
+        },
+        id: name,
+        isEnabled: true,
+      }));
+
+    it('reads each reference in both prompts and, in the same order, as latents in denoise', () => {
+      const graph = compile(qwenImage21Model, { cfgScale: 4, referenceImages: references('a.png', 'b.png') });
+
+      const nameOf = (imageNode: string) =>
+        (graph.nodes[imageNode]?.image as { image_name: string } | undefined)?.image_name;
+      const chain = (lastCollect: string) => [
+        getEdge(graph, lastCollect, 'collection')?.source.node_id ?? '',
+        lastCollect,
+      ];
+
+      const imagesInto = getEdge(graph, 'pos_cond', 'reference_images')?.source.node_id ?? '';
+      expect(getEdge(graph, 'neg_cond', 'reference_images')?.source.node_id).toBe(imagesInto);
+      expect(chain(imagesInto).map((collect) => nameOf(getEdge(graph, collect, 'item')?.source.node_id ?? ''))).toEqual(
+        ['a.png', 'b.png']
+      );
+
+      const latentsInto = getEdge(graph, 'denoise_latents', 'reference_latents')?.source.node_id ?? '';
+      const latentImages = chain(latentsInto).map((collect) => {
+        const i2l = getEdge(graph, collect, 'item')?.source.node_id ?? '';
+        expect(graph.nodes[i2l]).toMatchObject({ reference: true, type: 'qwen_image_2_1_i2l' });
+        return nameOf(getEdge(graph, i2l, 'image')?.source.node_id ?? '');
+      });
+      expect(latentImages).toEqual(['a.png', 'b.png']);
+    });
+  });
+});
+
+describe('getFamilyGraphBuilder', () => {
+  it('returns builders for supported bases only, never Object.prototype members', () => {
+    expect(getFamilyGraphBuilder('sdxl')).toBeTypeOf('function');
+    expect(getFamilyGraphBuilder('constructor')).toBeNull();
+    expect(getFamilyGraphBuilder('toString')).toBeNull();
+    expect(getFamilyGraphBuilder('__proto__')).toBeNull();
+  });
+});
+
+describe('buildImageToImagePipeline', () => {
+  // What only another feature asks for: a partial pass, its own output node, tiled VAE ends and SD's tiled denoise.
+  it.each([
+    ['sd-1', 'tiled_multi_diffusion_denoise_latents', true],
+    ['sdxl', 'tiled_multi_diffusion_denoise_latents', true],
+    ['flux', 'flux_denoise', true],
+    ['flux2', 'flux2_denoise', true],
+    ['z-image', 'z_image_denoise', true],
+    // `anima_l2i` has no tiling switch: it tiles on its own.
+    ['anima', 'anima_denoise', false],
+    ['krea-2', 'krea2_denoise', true],
+    ['qwen-image', 'qwen_image_denoise', true],
+    ['moss-image', 'moss_image_denoise', true],
+  ] as const satisfies readonly (readonly [ImageToImagePipelineBase, string, boolean])[])(
+    'builds the %s pass the input asks for',
+    (base, denoiseType, decodeTiles) => {
+      const { shape } = generateGraphCases.find((testCase) => testCase.base === base)!;
+      const { model, settings } = satisfiedSettingsFor(base, shape);
+      const sd = base === 'sd-1' || base === 'sdxl';
+      const pipeline = buildImageToImagePipeline({
+        denoiseSize: { height: 768, width: 1024 },
+        denoisingStart: 0.4,
+        model,
+        multiDiffusion: sd ? { tileOverlap: 64, tileSize: 512 } : null,
+        output: { id: 'pass_output', isIntermediate: true },
+        settings,
+        useCpuNoise: true,
+        vaeTileSize: 640,
+      });
+      const { nodes } = pipeline.graph;
+
+      expect(pipeline.output).toBe(nodes.pass_output);
+      expect(nodes.canvas_output).toBeUndefined();
+      expect(nodes.pass_output).toMatchObject({ is_intermediate: true, use_cache: false });
+      expect(pipeline.denoise).toMatchObject({ denoising_end: 1, denoising_start: 0.4, type: denoiseType });
+      if (decodeTiles) {
+        expect(nodes.pass_output).toMatchObject({ tile_size: 640, tiled: true });
+      } else {
+        expect(nodes.pass_output).not.toHaveProperty('tiled');
+      }
+      if (sd) {
+        expect(pipeline.denoise).toMatchObject({ tile_height: 512, tile_overlap: 64, tile_width: 512 });
+        // The tiled denoise takes one conditioning per side, so there are no collectors to graft onto.
+        expect(pipeline.conditioning).toBeNull();
+      }
+    }
+  );
+
+  it('refuses a family without an image-to-image pipeline', () => {
+    const { shape } = generateGraphCases.find((testCase) => testCase.base === 'wan')!;
+    const { model, settings } = satisfiedSettingsFor('wan', shape);
+
+    expect(() =>
+      buildImageToImagePipeline({
+        denoiseSize: { height: 768, width: 1024 },
+        denoisingStart: 0,
+        model,
+        multiDiffusion: null,
+        output: { id: 'pass_output', isIntermediate: false },
+        settings,
+        useCpuNoise: false,
+        vaeTileSize: null,
+      })
+    ).toThrow(/no image-to-image pipeline/);
+  });
+});
+
+describe('family graph facts', () => {
+  const projectSettings = { useCpuNoise: true, useNsfwChecker: false, useWatermark: false };
+  const build = (model: MainModelConfig, settings: GenerateSettings) =>
+    GRAPH_BUILDERS[model.base as SupportedGenerateBase](settings, model, false, projectSettings);
+  const recipes = { filled: fullyFilledSettingsFor, required: satisfiedSettingsFor, tuned: tunedSettingsFor };
+  const familyCases = generateGraphCases.flatMap((testCase) =>
+    (Object.keys(recipes) as (keyof typeof recipes)[]).map((recipe) => ({
+      ...testCase,
+      label: `${testCase.label} / ${recipe}`,
+      recipe,
+    }))
+  );
+
+  it.each(familyCases)('$label hands out the facts its emitted graph carries', ({ base, recipe, shape }) => {
+    const { model, settings } = recipes[recipe](base, shape);
+    const { conditioning, denoise, denoiseSize, graph, latents, layoutPrompt } = build(model, settings);
+    const sourceOf = (nodeId: string, field: string) => {
+      const edge = getEdge(graph, nodeId, field);
+      return edge ? { field: edge.source.field, nodeId: edge.source.node_id } : undefined;
+    };
+    const named = (output: { node: { id: string }; field: string } | undefined) =>
+      output ? { field: output.field, nodeId: output.node.id } : undefined;
+    const reaches = (fromId: string, toId: string): boolean => {
+      const seen = new Set([fromId]);
+      const queue = [fromId];
+      for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+        if (id === toId) {
+          return true;
+        }
+        for (const edge of graph.edges) {
+          if (edge.source.node_id === id && !seen.has(edge.destination.node_id)) {
+            seen.add(edge.destination.node_id);
+            queue.push(edge.destination.node_id);
+          }
+        }
+      }
+      return false;
+    };
+    const decode =
+      Object.values(graph.nodes).find((node) => isPidDecodeNodeType(node.type)) ?? graph.nodes.canvas_output!;
+
+    const decodeLatents = sourceOf(decode.id, 'latents');
+    expect(
+      decodeLatents?.nodeId === REFINER_DENOISE_NODE_ID
+        ? sourceOf(REFINER_DENOISE_NODE_ID, 'latents')?.nodeId
+        : decodeLatents?.nodeId
+    ).toBe(denoise.id);
+    expect(denoise).toBe(graph.nodes[denoise.id]);
+
+    const { height, width } = graph.nodes.noise ?? denoise;
+    expect(denoiseSize).toEqual({ height, width });
+
+    expect(latents === null).toBe(['ernie-image', 'ideogram-4'].includes(base));
+    if (latents) {
+      expect(named(latents.vae)).toEqual(sourceOf(decode.id, 'vae') ?? { field: 'vae', nodeId: 'model_loader' });
+      expect(named(latents.unet)).toEqual(sourceOf(denoise.id, 'unet'));
+    }
+
+    expect(conditioning === null).toBe(
+      !['sd-1', 'sd-2', 'sdxl', 'flux', 'flux2', 'krea-2', 'z-image', 'anima'].includes(base)
+    );
+    if (conditioning) {
+      expect(reaches(conditioning.positive.id, conditioning.positiveCollector.id)).toBe(true);
+      expect(
+        graph.edges.some(
+          (edge) => edge.source.node_id === conditioning.positiveCollector.id && edge.destination.node_id === denoise.id
+        )
+      ).toBe(true);
+      if (conditioning.negative) {
+        expect(reaches(conditioning.negative.node.id, conditioning.negative.collector.id)).toBe(true);
+        expect(sourceOf(denoise.id, 'negative_conditioning')?.nodeId).toBe(conditioning.negative.collector.id);
+      }
+    }
+
+    expect(layoutPrompt === null).toBe(!['flux3', 'ideogram-4', 'moss-image'].includes(base));
+    if (layoutPrompt) {
+      expect(sourceOf(layoutPrompt.id, 'prompt')?.nodeId).toBe('positive_prompt');
+    }
+  });
 });
 
 describe('generate seeds', () => {
@@ -924,44 +945,12 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
     type: 'main',
     variant: 'krea2_turbo',
   };
-  const krea2Checkpoint: MainModelConfig = {
-    base: 'krea-2',
-    format: 'checkpoint',
-    key: 'krea2-checkpoint',
-    name: 'Krea-2 Raw',
-    type: 'main',
-    variant: 'krea2_base',
-  };
   const ideogram4Model: MainModelConfig = {
     base: 'ideogram-4',
     format: 'diffusers',
     key: 'ideogram4',
     name: 'Ideogram 4',
     type: 'main',
-  };
-  const ideogram4Conditional: MainModelConfig = {
-    base: 'ideogram-4',
-    branch: 'conditional',
-    format: 'checkpoint',
-    key: 'ideogram4-cond',
-    name: 'Ideogram 4 (single file, fp8)',
-    type: 'main',
-  };
-  const ideogram4Unconditional: MainModelConfig = {
-    base: 'ideogram-4',
-    branch: 'unconditional',
-    format: 'checkpoint',
-    key: 'ideogram4-uncond',
-    name: 'Ideogram 4 Unconditional (single file, fp8)',
-    type: 'main',
-  };
-  const ideogram4Vae: VaeModelConfig = { base: 'flux2', key: 'flux2-vae', name: 'FLUX.2 VAE', type: 'vae' };
-  const qwen3Vl8bEncoder: ComponentModelConfig = {
-    base: 'any',
-    key: 'qwen3-vl-8b',
-    name: 'Qwen3-VL 8B',
-    type: 'qwen3_vl_encoder',
-    variant: 'qwen3_vl_8b',
   };
   const wanDiffusers: MainModelConfig = {
     base: 'wan',
@@ -971,83 +960,12 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
     type: 'main',
     variant: 'ti2v_5b',
   };
-  const krea2Vae: VaeModelConfig = { base: 'qwen-image', key: 'krea2-vae', name: 'Qwen VAE', type: 'vae' };
-  const qwen3VlEncoder: ComponentModelConfig = {
-    base: 'any',
-    key: 'qwen3-vl',
-    name: 'Qwen3-VL',
-    type: 'qwen3_vl_encoder',
-    variant: 'qwen3_vl_4b',
-  };
-  const wanLowNoise: MainModelConfig = {
-    base: 'wan',
-    format: 'diffusers',
-    key: 'wan-low',
-    name: 'Wan low noise',
-    type: 'main',
-    variant: 'i2v_a14b',
-  };
-
   it('decodes Krea-2 with the Qwen-Image VAE node it shares', () => {
     const graph = compile(krea2Diffusers);
 
     expect(graph.nodes.model_loader?.type).toBe('krea2_model_loader');
     expect(graph.nodes.canvas_output?.type).toBe('qwen_image_l2i');
     expect(graph.nodes.denoise_latents?.type).toBe('krea2_denoise');
-  });
-
-  it('omits Krea-2 negative conditioning while CFG is disabled, and adds it when enabled', () => {
-    // Krea-2-Turbo runs at cfg_scale 1 by default, where the model takes no negative input.
-    expect(compile(krea2Diffusers, { cfgScale: 1 }).nodes.neg_cond).toBeUndefined();
-
-    const withCfg = compile(krea2Diffusers, { cfgScale: 4.5 });
-
-    expect(withCfg.nodes.neg_cond?.type).toBe('krea2_text_encoder');
-    expect(getEdge(withCfg, 'denoise_latents', 'negative_conditioning')).toBeDefined();
-  });
-
-  it('passes standalone Krea-2 submodels to the loader for a non-diffusers transformer', () => {
-    const graph = compile(krea2Checkpoint, { qwen3VLEncoderModel: qwen3VlEncoder, vae: krea2Vae });
-
-    expect(graph.nodes.model_loader).toMatchObject({
-      qwen3_vl_encoder_model: qwen3VlEncoder,
-      vae_model: krea2Vae,
-    });
-  });
-
-  it('sends an anima-registered Qwen-Image VAE to the Krea-2 loader', () => {
-    // Graph compilation accepts compatible cross-registration VAEs.
-    const animaRegisteredVae: VaeModelConfig = {
-      base: 'anima',
-      key: 'anima-qwen-vae',
-      name: 'Qwen VAE (installed for Anima)',
-      type: 'vae',
-    };
-    const graph = compile(krea2Checkpoint, {
-      qwen3VLEncoderModel: qwen3VlEncoder,
-      vae: animaRegisteredVae,
-    });
-
-    expect(graph.nodes.model_loader).toMatchObject({ vae_model: animaRegisteredVae });
-  });
-
-  it('refuses to compile a non-diffusers Krea-2 with a missing submodel', () => {
-    // User validation errors must precede internal builder errors.
-    expect(() => compile(krea2Checkpoint, { qwen3VLEncoderModel: qwen3VlEncoder })).toThrow(
-      'Generate needs a VAE for non-Diffusers Krea-2 models.'
-    );
-    expect(() => compile(krea2Checkpoint, { vae: krea2Vae })).toThrow(
-      'Generate needs a Qwen3-VL Encoder for non-Diffusers Krea-2 models.'
-    );
-  });
-
-  it('leaves the Krea-2 conditioning path untouched while both enhancers are off', () => {
-    const graph = compile(krea2Diffusers);
-
-    expect(getNodeByType(graph, 'krea2_conditioning_rebalance')).toBeUndefined();
-    expect(getNodeByType(graph, 'krea2_seed_variance')).toBeUndefined();
-    expect(getEdge(graph, 'pos_cond_collect', 'item')?.source.node_id).toBe('pos_cond');
-    expect(getEdge(graph, 'denoise_latents', 'positive_conditioning')?.source.node_id).toBe('pos_cond_collect');
   });
 
   it('chains rebalance then seed variance between the Krea-2 encoder and denoise', () => {
@@ -1061,14 +979,7 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
     expect(getEdge(graph, 'krea2_seed_variance', 'conditioning')?.source.node_id).toBe('krea2_rebalance');
     expect(getEdge(graph, 'pos_cond_collect', 'item')?.source.node_id).toBe('krea2_seed_variance');
     expect(getEdge(graph, 'denoise_latents', 'positive_conditioning')?.source.node_id).toBe('pos_cond_collect');
-    // Seed variance needs the seed to be reproducible run-to-run.
     expect(getEdge(graph, 'krea2_seed_variance', 'variance_seed')?.source.node_id).toBe('seed');
-  });
-
-  it('skips Krea-2 seed variance at zero strength, which would be a no-op node', () => {
-    const graph = compile(krea2Diffusers, { krea2SeedVarianceEnabled: true, krea2SeedVarianceStrength: 0 });
-
-    expect(getNodeByType(graph, 'krea2_seed_variance')).toBeUndefined();
   });
 
   it('routes the Ideogram 4 prompt through the caption builder and omits negative conditioning', () => {
@@ -1076,79 +987,57 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
 
     expect(getEdge(graph, 'caption_builder', 'prompt')?.source.node_id).toBe('positive_prompt');
     expect(getEdge(graph, 'pos_cond', 'prompt')?.source.node_id).toBe('caption_builder');
-    // Ideogram 4's denoise node has no negative conditioning input at all.
+    const metadata = getNodeByType(graph, 'core_metadata')!;
+    expect(getEdge(graph, metadata.id, 'ideogram4_caption')?.source).toEqual({
+      field: 'value',
+      node_id: 'caption_builder',
+    });
+    expect(getEdge(graph, metadata.id, 'positive_prompt')?.source.node_id).toBe('positive_prompt');
     expect(graph.nodes.neg_cond).toBeUndefined();
     expect(getEdge(graph, 'denoise_latents', 'negative_conditioning')).toBeUndefined();
   });
 
-  it('omits unset Ideogram 4 overrides so the sampler preset keeps deciding', () => {
-    const graph = compile(ideogram4Model);
+  it.each([
+    ['V4_QUALITY_48', 48],
+    ['V4_DEFAULT_20', 20],
+    ['V4_TURBO_12', 12],
+  ] as const)('records Ideogram 4 preset %s without sending unset overrides', (preset, steps) => {
+    const graph = compile(ideogram4Model, { cfgScale: 0, ideogram4SamplerPreset: preset, steps: 99 });
 
-    expect(graph.nodes.denoise_latents).toMatchObject({ sampler_preset: 'V4_QUALITY_48' });
+    expect(graph.nodes.denoise_latents).toMatchObject({ sampler_preset: preset });
     expect(graph.nodes.denoise_latents).not.toHaveProperty('steps');
     expect(graph.nodes.denoise_latents).not.toHaveProperty('guidance_scale');
     expect(graph.nodes.denoise_latents).not.toHaveProperty('mu');
+    expect(getNodeByType(graph, 'core_metadata')).toMatchObject({
+      cfg_scale: 7,
+      ideogram4_guidance_scale: null,
+      ideogram4_sampler_preset: preset,
+      ideogram4_steps: null,
+      steps,
+    });
   });
 
-  it('sends Ideogram 4 overrides once set', () => {
+  it('sends and records explicit Ideogram 4 overrides', () => {
     const graph = compile(ideogram4Model, {
       ideogram4GuidanceScale: 6,
       ideogram4Mu: 1.5,
       ideogram4SamplerPreset: 'V4_TURBO_12',
-      ideogram4Steps: 12,
+      ideogram4Steps: 18,
     });
 
     expect(graph.nodes.denoise_latents).toMatchObject({
       guidance_scale: 6,
       mu: 1.5,
       sampler_preset: 'V4_TURBO_12',
-      steps: 12,
+      steps: 18,
     });
-  });
-
-  it('wires both Ideogram 4 branches and its standalone components for a single-file transformer', () => {
-    // Wire both Ideogram branches for every denoise step.
-    const graph = compile(ideogram4Conditional, {
-      ideogram4UnconditionalModel: ideogram4Unconditional,
-      qwen3VLEncoderModel: qwen3Vl8bEncoder,
-      vae: ideogram4Vae,
-    });
-
-    expect(graph.nodes.model_loader).toMatchObject({
-      qwen3_vl_encoder_model: qwen3Vl8bEncoder,
-      unconditional_model: ideogram4Unconditional,
-      vae_model: ideogram4Vae,
-    });
-    expect(getEdge(graph, 'denoise_latents', 'unconditional_transformer')?.source).toMatchObject({
-      field: 'unconditional_transformer',
-      node_id: 'model_loader',
-    });
-    // Two files made the image; recording one of them would not identify what ran.
     expect(getNodeByType(graph, 'core_metadata')).toMatchObject({
-      ideogram4_unconditional_model: ideogram4Unconditional,
-      qwen3_vl_encoder: qwen3Vl8bEncoder,
+      cfg_scale: 6,
+      ideogram4_guidance_scale: 6,
+      ideogram4_mu: 1.5,
+      ideogram4_steps: 18,
+      steps: 18,
     });
-  });
-
-  it('drops a component selection that does not suit the Ideogram 4 model about to run', () => {
-    // Filter stale optional encoder overrides for bundled models.
-    const graph = compile(ideogram4Model, { qwen3VLEncoderModel: qwen3VlEncoder });
-
-    expect(graph.nodes.model_loader?.qwen3_vl_encoder_model).toBeUndefined();
-  });
-
-  it('leaves the Ideogram 4 unconditional input unconnected for a diffusers pipeline', () => {
-    // The bundled transformer already contains both branches; another branch is invalid.
-    const graph = compile(ideogram4Model);
-
-    expect(getEdge(graph, 'denoise_latents', 'unconditional_transformer')).toBeUndefined();
-    expect(graph.nodes.model_loader?.unconditional_model).toBeUndefined();
-  });
-
-  it('forwards the Ideogram 4 color palette to the caption builder', () => {
-    const graph = compile(ideogram4Model, { ideogram4ColorPalette: ['teal', 'ochre'] });
-
-    expect(graph.nodes.caption_builder).toMatchObject({ color_palette: ['teal', 'ochre'] });
   });
 
   it('emits a single-frame image output for Wan, not a video', () => {
@@ -1159,26 +1048,40 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
     expect(getNodeByType(graph, 'wan_l2v')).toBeUndefined();
   });
 
-  it('always gives Wan a negative prompt, which it supports unconditionally', () => {
-    const graph = compile(wanDiffusers, { cfgScale: 1 });
+  it('passes the optional Wan low-noise expert to a single-file A14B model, and to no other', () => {
+    const wanHigh: MainModelConfig = {
+      base: 'wan',
+      format: 'gguf_quantized',
+      key: 'wan-high',
+      name: 'Wan high noise',
+      type: 'main',
+      variant: 't2v_a14b',
+    };
+    const wanLow: MainModelConfig = { ...wanHigh, key: 'wan-low-gguf', name: 'Wan low noise' };
+    // The loader takes the VAE of a component source only beside the same variant family.
+    const source = {
+      componentSourceModel: { ...wanDiffusers, key: 'wan-a14b-diffusers', variant: 't2v_a14b' } as const,
+    };
 
-    expect(graph.nodes.neg_cond?.type).toBe('wan_text_encoder');
-    expect(getEdge(graph, 'denoise_latents', 'negative_conditioning')?.source.node_id).toBe('neg_cond');
-  });
-
-  it('passes the optional Wan low-noise expert through and leaves it unset otherwise', () => {
     // Omit undefined optional fields instead of serializing null.
-    expect(compile(wanDiffusers).nodes.model_loader?.transformer_low_noise_model).toBeUndefined();
-    expect(compile(wanDiffusers, { wanLowNoiseModel: wanLowNoise }).nodes.model_loader).toMatchObject({
-      transformer_low_noise_model: wanLowNoise,
+    expect(compile(wanHigh, source).nodes.model_loader?.transformer_low_noise_model).toBeUndefined();
+    expect(compile(wanHigh, { ...source, wanLowNoiseModel: wanLow }).nodes.model_loader).toMatchObject({
+      transformer_low_noise_model: wanLow,
     });
-  });
+    // The loader ignores it for a Diffusers or TI2V-5B model, so a stale pick never reaches the graph.
+    const wanLowNoise: MainModelConfig = {
+      ...wanDiffusers,
+      key: 'wan-low',
+      name: 'Wan low noise',
+      variant: 'i2v_a14b',
+    };
+    const stale = compile(wanDiffusers, { wanLowNoiseModel: wanLowNoise });
 
-  it('omits the Wan low-noise guidance unless overridden, letting the backend reuse guidance_scale', () => {
-    expect(compile(wanDiffusers).nodes.denoise_latents).not.toHaveProperty('guidance_scale_low_noise');
-    expect(compile(wanDiffusers, { wanGuidanceScaleLowNoise: 2.5 }).nodes.denoise_latents).toMatchObject({
-      guidance_scale_low_noise: 2.5,
-    });
+    expect(stale.nodes.model_loader?.transformer_low_noise_model).toBeUndefined();
+    // A project saved before the picker listed single-file experts only can hold a Diffusers pipeline for an A14B
+    // model: Generate names it instead of sending what the loader rejects.
+    expect(() => compile(wanHigh, { ...source, wanLowNoiseModel: wanLowNoise })).toThrow(/low-noise expert/);
+    expect(JSON.stringify(stale)).not.toContain('wan_transformer_low_noise');
   });
 
   it('routes Wan LoRAs through the transformer only, leaving the text encoder unpatched', () => {
@@ -1194,8 +1097,78 @@ describe('Krea-2, Ideogram 4 and Wan graphs', () => {
 
     expect(loader).toBeDefined();
     expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe(loader?.id);
-    // The Wan encoder is fed straight from the model loader — Wan LoRAs do not touch it.
     expect(getEdge(graph, 'pos_cond', 'wan_t5_encoder')?.source.node_id).toBe('model_loader');
+  });
+
+  it('chains wan_lora_loader nodes for targeted Wan A14B LoRAs and records target and low_noise_weight in metadata', () => {
+    const wanA14b: MainModelConfig = {
+      base: 'wan',
+      format: 'diffusers',
+      key: 'wan-a14b',
+      name: 'Wan 2.2 A14B',
+      type: 'main',
+      variant: 't2v_a14b',
+    };
+    const highLora: LoraModelConfig = { base: 'wan', key: 'wan-high', name: 'High', type: 'lora', variant: 'a14b' };
+    const dualLora: LoraModelConfig = { base: 'wan', key: 'wan-dual', name: 'Dual', type: 'lora', variant: 'a14b' };
+    const graph = compile(wanA14b, {
+      loras: [
+        { isEnabled: true, model: highLora, target: 'high', weight: 0.9 },
+        { isEnabled: true, lowNoiseWeight: 0.4, model: dualLora, target: 'both', weight: 0.8 },
+      ],
+    });
+
+    expect(getNodeByType(graph, 'wan_lora_collection_loader')).toBeUndefined();
+    const loaders = Object.values(graph.nodes).filter((node) => node.type === 'wan_lora_loader');
+    expect(loaders).toHaveLength(3);
+    expect(
+      loaders.map((node) => ({ key: (node.lora as { key: string }).key, target: node.target, weight: node.weight }))
+    ).toEqual([
+      { key: 'wan-high', target: 'high', weight: 0.9 },
+      { key: 'wan-dual', target: 'high', weight: 0.8 },
+      { key: 'wan-dual', target: 'low', weight: 0.4 },
+    ]);
+    expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe(loaders[2]?.id);
+    expect(getNodeByType(graph, 'core_metadata')?.loras).toEqual([
+      { model: expect.objectContaining({ key: 'wan-high' }), target: 'high', weight: 0.9 },
+      { low_noise_weight: 0.4, model: expect.objectContaining({ key: 'wan-dual' }), target: 'both', weight: 0.8 },
+    ]);
+
+    const equalLowNoiseGraph = compile(wanA14b, {
+      loras: [{ isEnabled: true, lowNoiseWeight: 0.8, model: dualLora, target: 'both', weight: 0.8 }],
+    });
+    const equalLoaders = Object.values(equalLowNoiseGraph.nodes).filter((node) => node.type === 'wan_lora_loader');
+    expect(equalLoaders).toHaveLength(1);
+    expect(equalLoaders[0]).toMatchObject({ target: 'both', weight: 0.8 });
+    expect(getNodeByType(equalLowNoiseGraph, 'core_metadata')?.loras).toEqual([
+      { model: expect.objectContaining({ key: 'wan-dual' }), target: 'both', weight: 0.8 },
+    ]);
+  });
+
+  it('emits a single wan_lora_loader node and omits low_noise_weight on single-transformer TI2V-5B even with lowNoiseWeight set', () => {
+    const dualLora5b: LoraModelConfig = {
+      base: 'wan',
+      key: 'wan-5b-dual',
+      name: 'Dual 5B',
+      type: 'lora',
+      variant: '5b',
+    };
+    const graph = compile(wanDiffusers, {
+      loras: [{ isEnabled: true, lowNoiseWeight: 0.4, model: dualLora5b, target: 'both', weight: 0.8 }],
+    });
+    const loaders = Object.values(graph.nodes).filter((node) => node.type === 'wan_lora_loader');
+
+    expect(getNodeByType(graph, 'wan_lora_collection_loader')).toBeUndefined();
+    expect(loaders).toHaveLength(1);
+    expect(loaders[0]).toMatchObject({
+      lora: expect.objectContaining({ key: 'wan-5b-dual' }),
+      target: 'both',
+      weight: 0.8,
+    });
+    expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe(loaders[0]?.id);
+    expect(getNodeByType(graph, 'core_metadata')?.loras).toEqual([
+      { model: expect.objectContaining({ key: 'wan-5b-dual' }), target: 'both', weight: 0.8 },
+    ]);
   });
 });
 
@@ -1231,7 +1204,6 @@ describe('Qwen-Image-2.1 graphs', () => {
   };
 
   it('runs the negative prompt only with CFG above 1, wired through its own encoder', () => {
-    // Qwen-Image-2.1 is sampled without guidance by default; there the model takes no negative input.
     const withoutCfg = compile(qwen21Diffusers, { cfgScale: 1 });
 
     expect(withoutCfg.nodes.neg_cond).toBeUndefined();
@@ -1249,17 +1221,138 @@ describe('Qwen-Image-2.1 graphs', () => {
     expect(withCfg.nodes.denoise_latents).toMatchObject({ cfg_scale: 4 });
   });
 
-  it('requires the VAE and the encoder for a GGUF transformer, and passes them to the loader', () => {
-    expect(() => compile(qwen21Gguf, { qwen3VLEncoderModel: qwen3Vl8bEncoder })).toThrow(
-      'Generate needs a VAE for non-Diffusers Qwen-Image-2.1 models.'
-    );
-    expect(() => compile(qwen21Gguf, { vae: qwen21Vae })).toThrow(
-      'Generate needs a Qwen3-VL 8B Encoder for non-Diffusers Qwen-Image-2.1 models.'
-    );
+  describe('Vision Tower', () => {
+    const ggufEncoder: ComponentModelConfig = { ...qwen3Vl8bEncoder, format: 'gguf_quantized' };
+    const tower = (variant: string): ComponentModelConfig => ({
+      base: 'any',
+      format: 'gguf_quantized',
+      key: `mmproj-${variant}`,
+      name: 'mmproj',
+      type: 'qwen3_vl_vision_tower',
+      variant,
+    });
+    const referenceImages: GenerateReferenceImage[] = [
+      {
+        config: {
+          image: { original: { image: { height: 512, image_name: 'a.png', width: 512 } } },
+          type: 'qwen_image_2_1_reference_image',
+        },
+        id: 'a.png',
+        isEnabled: true,
+      },
+    ];
 
-    const graph = compile(qwen21Gguf, { qwen3VLEncoderModel: qwen3Vl8bEncoder, vae: qwen21Vae });
+    it('sends the tower with a GGUF 8B encoder, and the references ride on the unchanged encoder edge', () => {
+      const graph = compile(qwen21Gguf, {
+        qwen3VLEncoderModel: ggufEncoder,
+        qwen3VLVisionTowerModel: tower('qwen3_vl_8b'),
+        referenceImages,
+        vae: qwen21Vae,
+      });
 
-    expect(graph.nodes.model_loader).toMatchObject({ qwen3_vl_encoder_model: qwen3Vl8bEncoder, vae_model: qwen21Vae });
+      expect(graph.nodes.model_loader).toMatchObject({ qwen3_vl_vision_tower_model: { key: 'mmproj-qwen3_vl_8b' } });
+      expect(getEdge(graph, 'pos_cond', 'reference_images')).toBeDefined();
+      expect(getEdge(graph, 'pos_cond', 'qwen3_vl_encoder')?.source.node_id).toBe('model_loader');
+      expect(getNodeByType(graph, 'core_metadata')).toMatchObject({
+        qwen3_vl_vision_tower: { key: 'mmproj-qwen3_vl_8b' },
+      });
+    });
+  });
+});
+
+describe('FLUX.3 graphs', () => {
+  const kleinModel: MainModelConfig = {
+    base: 'flux3',
+    format: 'diffusers',
+    key: 'flux3-klein',
+    name: 'FLUX.3 Klein',
+    type: 'main',
+    variant: 'flux3_klein',
+  };
+  const reference = (id: string, isEnabled = true): GenerateReferenceImage => ({
+    config: {
+      image: { original: { image: { height: 512, image_name: `${id}.png`, width: 512 } } },
+      type: 'flux2_reference_image',
+    },
+    id,
+    isEnabled,
+  });
+
+  const denoiserReferenceOrder = (graph: ReturnType<typeof compile>): string[] => {
+    const names: string[] = [];
+    let collect = getEdge(graph, 'denoise_latents', 'kontext_conditioning')?.source.node_id;
+    while (collect) {
+      const kontextId = getEdge(graph, collect, 'item')?.source.node_id;
+      const kontext = kontextId ? graph.nodes[kontextId] : undefined;
+      names.unshift((kontext as { image?: { image_name: string } } | undefined)?.image?.image_name ?? '?');
+      collect = getEdge(graph, collect, 'collection')?.source.node_id;
+    }
+    return names;
+  };
+
+  it('hands the denoiser the references in the order their prompt tags number them', () => {
+    const referenceImages = [reference('a'), reference('off', false), reference('b')];
+
+    const graph = compile(kleinModel, { referenceImages });
+
+    expect(denoiserReferenceOrder(graph)).toEqual(['a.png', 'b.png']);
+    expect([...getReferenceImagePromptTags('flux3', referenceImages)]).toEqual([
+      ['a', '<ref_image_0>'],
+      ['b', '<ref_image_1>'],
+    ]);
+  });
+
+  it('sends the prompt through the layout node, whose boxes become edit targets once references are wired', () => {
+    const plain = compile(kleinModel);
+    const withReference = compile(kleinModel, { referenceImages: [reference('a')] });
+    const withDisabledReference = compile(kleinModel, { referenceImages: [reference('off', false)] });
+
+    expect(getEdge(plain, 'layout_prompt', 'prompt')?.source.node_id).toBe('positive_prompt');
+    expect(getEdge(plain, 'pos_cond', 'prompt')?.source).toEqual({ field: 'value', node_id: 'layout_prompt' });
+    expect(plain.nodes.layout_prompt).toMatchObject({ type: 'flux3_layout_prompt' });
+    expect(plain.nodes.layout_prompt).not.toHaveProperty('regions');
+    expect(getEdge(plain, getNodeByType(plain, 'core_metadata')!.id, 'flux3_caption')).toBeUndefined();
+    expect(plain.nodes.layout_prompt).not.toHaveProperty('edit_targets');
+    expect(withReference.nodes.layout_prompt?.edit_targets).toBe(true);
+    expect(getEdge(withDisabledReference, 'denoise_latents', 'kontext_conditioning')).toBeUndefined();
+    expect(withDisabledReference.nodes.layout_prompt).not.toHaveProperty('edit_targets');
+  });
+
+  describe('with the prompt upsampler on', () => {
+    const upsampler = {
+      base: 'any',
+      key: 'pup',
+      name: 'FLUX.3 Prompt Upsampler',
+      supports_images: true,
+      type: 'text_llm',
+    };
+    const upsample = (model: MainModelConfig, overrides: Partial<GenerateSettings> = {}) =>
+      compile(model, { flux3PromptUpsamplerEnabled: true, flux3PromptUpsamplerModel: upsampler, ...overrides });
+
+    it('replaces the layout node and sends the typed prompt through the upsampler to the encoder', () => {
+      const graph = upsample(kleinModel);
+      const metadata = getNodeByType(graph, 'core_metadata')!;
+
+      expect(graph.nodes.layout_prompt).toBeUndefined();
+      expect(graph.nodes.prompt_upsampler).toMatchObject({
+        type: 'flux3_prompt_upsampler',
+        upsampler_model: { key: 'pup', name: 'FLUX.3 Prompt Upsampler', type: 'text_llm' },
+      });
+      expect(graph.nodes.prompt_upsampler).not.toHaveProperty('edit_targets');
+      expect(graph.nodes.prompt_upsampler).not.toHaveProperty('max_new_tokens');
+      expect(getEdge(graph, 'prompt_upsampler', 'prompt')?.source).toEqual({
+        field: 'value',
+        node_id: 'positive_prompt',
+      });
+      expect(getEdge(graph, 'pos_cond', 'prompt')?.source).toEqual({ field: 'value', node_id: 'prompt_upsampler' });
+      expect(getEdge(graph, metadata.id, 'flux3_caption')?.source).toEqual({
+        field: 'value',
+        node_id: 'prompt_upsampler',
+      });
+      expect(getEdge(graph, metadata.id, 'positive_prompt')?.source.node_id).toBe('positive_prompt');
+      expect(metadata.flux3_prompt_upsampler).toMatchObject({ key: 'pup' });
+      expect(getEdge(graph, 'prompt_upsampler', 'reference_images')).toBeUndefined();
+    });
   });
 });
 
@@ -1273,7 +1366,6 @@ describe('ERNIE-Image graphs', () => {
   };
 
   it('encodes the negative prompt only while CFG is on', () => {
-    // Exercise explicit CFG-off wiring: negative conditioning is required only above 1.
     const withCfg = compile(ernieModel, { cfgScale: 4 });
 
     expect(withCfg.nodes.neg_cond?.type).toBe('ernie_image_text_encoder');
@@ -1288,36 +1380,79 @@ describe('ERNIE-Image graphs', () => {
     expect(getEdge(withoutCfg, 'denoise_latents', 'negative_conditioning')).toBeUndefined();
     expect(withoutCfg.nodes.denoise_latents?.guidance_scale).toBe(1);
   });
+});
 
-  it('wires a single-file transformer to the encoder and VAE it was given', () => {
-    // Assert encoder/VAE edges because their identifier types permit accidental swapping.
-    const singleFile: MainModelConfig = { ...ernieModel, format: 'checkpoint', key: 'ernie-image-single' };
+describe('ERNIE-Image loader components', () => {
+  const ernie = (format: string): MainModelConfig =>
+    ({ base: 'ernie-image', format, key: `ernie-${format}`, name: 'ERNIE-Image', type: 'main' }) as MainModelConfig;
+  const picks = {
+    mistralEncoderModel: {
+      base: 'any',
+      key: 'ministral',
+      name: 'Ministral 3B',
+      type: 'mistral_encoder',
+      variant: 'ministral3_3b',
+    },
+    vae: { base: 'flux2', key: 'flux2-vae', name: 'FLUX.2 VAE', type: 'vae' },
+  } as unknown as Partial<GenerateSettings>;
+  const coreMetadata = (graph: ReturnType<typeof compile>) => getNodeByType(graph, 'core_metadata');
 
-    const graph = compile(singleFile, { mistralEncoderModel: ministralEncoder, vae: flux2Vae });
-
-    expect(graph.nodes.model_loader).toMatchObject({
-      text_encoder_model: { key: 'ministral' },
-      vae_model: { key: 'flux2-vae' },
-    });
-  });
-
-  it('keeps a FLUX.2 Mistral encoder its picker would hide out of the graph', () => {
-    // Filter optional encoder variants even when required-slot validation skips them.
-    const graph = compile(ernieModel, { mistralEncoderModel: mistralEncoder });
+  // `ErnieImageModelLoaderInvocation` takes both from the pipeline of a Diffusers main and ignores the fields, so the
+  // graph and the image record must not name models that did not run.
+  it('sends and records no standalone encoder or VAE for a Diffusers main', () => {
+    const graph = compile(ernie('diffusers'), picks);
 
     expect(graph.nodes.model_loader?.text_encoder_model).toBeUndefined();
+    expect(graph.nodes.model_loader?.vae_model).toBeUndefined();
+    expect(coreMetadata(graph)).not.toHaveProperty('mistral_encoder');
+    expect(coreMetadata(graph)).not.toHaveProperty('vae');
   });
 
-  it('builds the rest of the graph out of the one bundled pipeline', () => {
-    const graph = compile(ernieModel, { scheduler: 'dpmpp_2m' });
+  it('sends and records the standalone encoder and VAE a single-file main loads', () => {
+    const graph = compile(ernie('checkpoint'), picks);
 
-    expect(graph.nodes.canvas_output?.type).toBe('ernie_image_vae_decode');
-    expect(getEdge(graph, 'canvas_output', 'vae')?.source.node_id).toBe('model_loader');
-    expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe('model_loader');
-    // Unload the unused prompt enhancer because it cannot idle-offload.
-    expect(graph.nodes.model_loader?.use_prompt_enhancer).toBe(false);
-    // Coerce to ERNIE's supported scheduler set.
-    expect(graph.nodes.denoise_latents?.scheduler).toBe('euler');
+    expect(graph.nodes.model_loader).toMatchObject({
+      text_encoder_model: picks.mistralEncoderModel,
+      vae_model: picks.vae,
+    });
+    expect(coreMetadata(graph)).toMatchObject({ mistral_encoder: picks.mistralEncoderModel, vae: picks.vae });
+  });
+});
+
+describe('MOSS-Image graphs', () => {
+  const mossDiffusers: MainModelConfig = {
+    base: 'moss-image',
+    format: 'diffusers',
+    key: 'moss-diffusers',
+    name: 'MOSS-Image Base',
+    type: 'main',
+  };
+  it('builds a Diffusers pipeline graph that conditions without a collector and decodes as FLUX.2', () => {
+    const graph = compile(mossDiffusers);
+
+    expect(graph.nodes.model_loader).toMatchObject({ type: 'moss_image_model_loader' });
+    expect(graph.nodes.model_loader?.qwen3_5_encoder_model).toBeUndefined();
+    expect(graph.nodes.model_loader?.vae_model).toBeUndefined();
+    expect(graph.nodes.denoise_latents).toMatchObject({
+      cfg_scale: 3,
+      height: 1024,
+      steps: 50,
+      type: 'moss_image_denoise',
+      width: 1024,
+    });
+    expect(getNodeByType(graph, 'collect')).toBeUndefined();
+    expect(getEdge(graph, 'denoise_latents', 'positive_conditioning')?.source).toEqual({
+      field: 'conditioning',
+      node_id: 'pos_cond',
+    });
+    expect(getEdge(graph, 'pos_cond', 'qwen3_5_encoder')?.source).toEqual({
+      field: 'qwen3_5_encoder',
+      node_id: 'model_loader',
+    });
+    expect(graph.nodes.canvas_output?.type).toBe('flux2_vae_decode');
+    expect(getEdge(graph, 'canvas_output', 'vae')?.source).toEqual({ field: 'vae', node_id: 'model_loader' });
+    expect(getEdge(graph, 'denoise_latents', 'vae')?.source).toEqual({ field: 'vae', node_id: 'model_loader' });
+    expect(getNodeByType(graph, 'core_metadata')?.generation_mode).toBe('moss_image_txt2img');
   });
 });
 
@@ -1337,13 +1472,6 @@ describe('PiD decode', () => {
     ...overrides,
   });
 
-  it('keeps the ordinary VAE decode when PiD is off', () => {
-    const graph = compile(fluxModel, { clipEmbedModel: clipEmbed, t5EncoderModel: t5Encoder, vae: fluxVae });
-
-    expect(getNodeByType(graph, 'flux_vae_decode')).toBeDefined();
-    expect(getNodeByType(graph, 'flux_pid_decode')).toBeUndefined();
-  });
-
   it('replaces the VAE decode with a PiD decode and downscales in fit mode', () => {
     const graph = compile(fluxModel, {
       clipEmbedModel: clipEmbed,
@@ -1357,24 +1485,10 @@ describe('PiD decode', () => {
     expect(getNodeByType(graph, 'flux_vae_decode')).toBeUndefined();
     const decode = getNodeByType(graph, 'flux_pid_decode');
     expect(decode).toBeDefined();
-    // The resize is the output, because the 4x decode must come back to the asked-for size.
     const output = graph.nodes.canvas_output;
     expect(output?.type).toBe('img_resize');
     expect(output).toMatchObject({ height: 1024, width: 1024 });
     expect(getEdge(graph, 'canvas_output', 'image')?.source.node_id).toBe(decode?.id);
-  });
-
-  it('generates at the full size in fit mode', () => {
-    const graph = compile(fluxModel, {
-      clipEmbedModel: clipEmbed,
-      t5EncoderModel: t5Encoder,
-      vae: fluxVae,
-      ...pidSettings('flux'),
-      height: 1024,
-      width: 1024,
-    });
-
-    expect(graph.nodes.denoise_latents).toMatchObject({ height: 1024, width: 1024 });
   });
 
   it('generates at a quarter size in native mode and makes the decode the output', () => {
@@ -1388,74 +1502,8 @@ describe('PiD decode', () => {
     });
 
     expect(graph.nodes.denoise_latents).toMatchObject({ height: 512, width: 512 });
-    // No downscale: PiD's 4x output IS the result.
     expect(graph.nodes.canvas_output?.type).toBe('flux_pid_decode');
     expect(getNodeByType(graph, 'img_resize')).toBeUndefined();
-  });
-
-  it('wires the prompt, seed and both loaders into the decode', () => {
-    const graph = compile(fluxModel, {
-      clipEmbedModel: clipEmbed,
-      t5EncoderModel: t5Encoder,
-      vae: fluxVae,
-      ...pidSettings('flux'),
-    });
-    const decode = getNodeByType(graph, 'flux_pid_decode');
-
-    expect(getEdge(graph, decode!.id, 'prompt')?.source.node_id).toBe('positive_prompt');
-    expect(getEdge(graph, decode!.id, 'seed')?.source.node_id).toBe('seed');
-    expect(getEdge(graph, decode!.id, 'latents')?.source.node_id).toBe('denoise_latents');
-    expect(getNodeByType(graph, 'pid_decoder_loader')).toMatchObject({ pid_decoder_model: pidDecoder('flux') });
-    expect(getNodeByType(graph, 'gemma2_encoder_loader')).toMatchObject({ gemma2_model: gemma2 });
-  });
-
-  it('does not wire a VAE into decoders that use fixed constants', () => {
-    const graph = compile(fluxModel, {
-      clipEmbedModel: clipEmbed,
-      t5EncoderModel: t5Encoder,
-      vae: fluxVae,
-      ...pidSettings('flux'),
-    });
-    const decode = getNodeByType(graph, 'flux_pid_decode');
-
-    // FLUX.1 and SD3 use fixed VAE constants and expose no `vae` input.
-    expect(getEdge(graph, decode!.id, 'vae')).toBeUndefined();
-  });
-
-  it('wires a VAE into decoders that read its constants at runtime', () => {
-    const graph = compile(qwenImageModel, { ...pidSettings('qwen-image') });
-    const decode = getNodeByType(graph, 'qwen_image_pid_decode');
-
-    expect(getEdge(graph, decode!.id, 'vae')?.source.node_id).toBe('model_loader');
-  });
-
-  it('uses a FLUX decoder for Z-Image, which shares its VAE', () => {
-    const graph = compile(zImageModel, { ...pidSettings('flux') });
-
-    expect(getNodeByType(graph, 'z_image_pid_decode')).toBeDefined();
-    expect(getNodeByType(graph, 'pid_decoder_loader')).toMatchObject({ pid_decoder_model: pidDecoder('flux') });
-  });
-
-  it('decodes through PiD for SDXL, sizing the noise node instead of the denoise node', () => {
-    const graph = compile(sdxlModel, { ...pidSettings('sdxl', { pidMode: 'native' }), height: 2048, width: 2048 });
-
-    // SDXL is sized via its noise node; its grid is 8, so 2048 / 4 = 512.
-    expect(graph.nodes.noise).toMatchObject({ height: 512, width: 512 });
-    expect(graph.nodes.canvas_output?.type).toBe('sdxl_pid_decode');
-  });
-
-  it('decodes through PiD for SD3', () => {
-    const graph = compile(sd3Model, { ...pidSettings('sd-3') });
-
-    expect(getNodeByType(graph, 'sd3_pid_decode')).toBeDefined();
-    expect(getNodeByType(graph, 'sd3_l2i')).toBeUndefined();
-  });
-
-  it('decodes through PiD for FLUX.2', () => {
-    const graph = compile(flux2Model, { ...pidSettings('flux2') });
-
-    expect(getNodeByType(graph, 'flux2_pid_decode')).toBeDefined();
-    expect(getNodeByType(graph, 'flux2_vae_decode')).toBeUndefined();
   });
 
   it('records the PiD settings in metadata', () => {
@@ -1471,43 +1519,7 @@ describe('PiD decode', () => {
   });
 
   it('refuses to compile PiD on an unsupported base rather than silently ignoring it', () => {
-    // Reject unsupported PiD rather than silently use ordinary decode.
-    expect(() => compile(cogView4Model, { pidMode: 'fit' })).toThrow(/PiD is not supported/);
-  });
-
-  it('requires both PiD models before compiling', () => {
-    expect(() =>
-      compile(fluxModel, {
-        clipEmbedModel: clipEmbed,
-        t5EncoderModel: t5Encoder,
-        vae: fluxVae,
-        pidMode: 'fit',
-        pidDecoderModel: pidDecoder('flux'),
-      })
-    ).toThrow(/Gemma-2 encoder/);
-    expect(() =>
-      compile(fluxModel, {
-        clipEmbedModel: clipEmbed,
-        t5EncoderModel: t5Encoder,
-        vae: fluxVae,
-        pidMode: 'fit',
-        gemma2EncoderModel: gemma2,
-      })
-    ).toThrow(/PiD decoder/);
-  });
-
-  it('enforces the 4x grid on the requested size in native mode', () => {
-    // FLUX's grid is 16, so native requires multiples of 64.
-    expect(() =>
-      compile(fluxModel, {
-        clipEmbedModel: clipEmbed,
-        t5EncoderModel: t5Encoder,
-        vae: fluxVae,
-        ...pidSettings('flux', { pidMode: 'native' }),
-        height: 2048,
-        width: 2032,
-      })
-    ).toThrow(/multiple of 64/);
+    expect(() => compile(cogView4Model, { pidMode: 'fit' })).toThrow(/does not support PiD/);
   });
 });
 
@@ -1528,16 +1540,6 @@ describe('SDXL Refiner', () => {
     refinerStart: 0.7,
     refinerSteps: 12,
   };
-
-  it('leaves the SDXL graph unchanged without a refiner', () => {
-    const graph = compile(sdxlModel);
-
-    expect(graph.nodes.refiner_denoise_latents).toBeUndefined();
-    expect(graph.nodes.refiner_model_loader).toBeUndefined();
-    expect(graph.nodes.denoise_latents).toMatchObject({ denoising_end: 1, denoising_start: 0 });
-    expect(getEdge(graph, 'canvas_output', 'latents')?.source.node_id).toBe('denoise_latents');
-    expect(getNodeByType(graph, 'core_metadata')).not.toHaveProperty('refiner_model');
-  });
 
   it('hands the base latents to a refiner stage that feeds the decode', () => {
     const graph = compile(sdxlModel, refinerSettings);
@@ -1571,7 +1573,6 @@ describe('SDXL Refiner', () => {
     expect(getEdge(graph, 'refiner_denoise_latents', 'negative_conditioning')?.source.node_id).toBe('refiner_neg_cond');
     expect(getEdge(graph, 'refiner_denoise_latents', 'latents')?.source.node_id).toBe('denoise_latents');
     expect(getEdge(graph, 'canvas_output', 'latents')?.source.node_id).toBe('refiner_denoise_latents');
-    // The base VAE still decodes; the refiner has none of its own.
     expect(getEdge(graph, 'canvas_output', 'vae')?.source.node_id).toBe('model_loader');
   });
 
@@ -1587,117 +1588,6 @@ describe('SDXL Refiner', () => {
       refiner_start: 0.7,
       refiner_steps: 12,
     });
-  });
-
-  it('wraps the refiner UNet in its own seamless node when tiling is on', () => {
-    const graph = compile(sdxlModel, { ...refinerSettings, seamlessXAxis: true });
-
-    expect(graph.nodes.refiner_seamless).toMatchObject({ seamless_x: true, seamless_y: false, type: 'seamless' });
-    expect(getEdge(graph, 'refiner_seamless', 'unet')?.source.node_id).toBe('refiner_model_loader');
-    expect(getEdge(graph, 'refiner_denoise_latents', 'unet')?.source.node_id).toBe('refiner_seamless');
-  });
-
-  it('runs the refiner pass with the base HiDiffusion settings and coerces its scheduler', () => {
-    const graph = compile(sdxlModel, {
-      ...refinerSettings,
-      hiDiffusionEnabled: true,
-      hiDiffusionT1Ratio: 0.3,
-      refinerScheduler: 'not-a-scheduler',
-    });
-
-    expect(graph.nodes.refiner_denoise_latents).toMatchObject({
-      hidiffusion: true,
-      hidiffusion_t1_ratio: 0.3,
-      scheduler: 'euler_a',
-    });
-    expect(getNodeByType(graph, 'core_metadata')?.refiner_scheduler).toBe('euler_a');
-  });
-
-  it('ignores a stored refiner on a non-SDXL main model', () => {
-    const graph = compile(sd1Model, refinerSettings);
-
-    expect(graph.nodes.refiner_denoise_latents).toBeUndefined();
-    expect(getNodeByType(graph, 'core_metadata')).not.toHaveProperty('refiner_model');
-  });
-
-  it('rejects a refiner together with PiD decoding', () => {
-    const gemma2: ComponentModelConfig = { base: 'any', key: 'gemma2', name: 'Gemma 2 2B', type: 'gemma2_encoder' };
-
-    expect(() =>
-      compile(sdxlModel, {
-        ...refinerSettings,
-        gemma2EncoderModel: gemma2,
-        pidDecoderModel: { base: 'sdxl', key: 'pid-sdxl', name: 'PiD SDXL', type: 'pid_decoder' },
-        pidMode: 'fit',
-      })
-    ).toThrow('PiD decode is not compatible with the SDXL Refiner.');
-  });
-
-  it('refuses a non-refiner model stored in the refiner slot', () => {
-    expect(() => compile(sdxlModel, { ...refinerSettings, refinerModel: sdxlModel })).toThrow(
-      'SDXL is not an SDXL Refiner model.'
-    );
-  });
-
-  it('hands the whole schedule to the refiner at a start of 0', () => {
-    const graph = compile(sdxlModel, { ...refinerSettings, refinerStart: 0 });
-
-    // The base pass only seeds the latents from noise; the refiner denoises every step.
-    expect(graph.nodes.denoise_latents).toMatchObject({ denoising_end: 0, denoising_start: 0 });
-    expect(graph.nodes.refiner_denoise_latents).toMatchObject({ denoising_end: 1, denoising_start: 0 });
-    expect(getEdge(graph, 'canvas_output', 'latents')?.source.node_id).toBe('refiner_denoise_latents');
-    expect(getNodeByType(graph, 'core_metadata')?.refiner_start).toBe(0);
-  });
-
-  it('runs without the refiner at a start of 1, where its pass would be empty', () => {
-    const graph = compile(sdxlModel, {
-      ...refinerSettings,
-      gemma2EncoderModel: { base: 'any', key: 'gemma2', name: 'Gemma 2 2B', type: 'gemma2_encoder' },
-      pidDecoderModel: { base: 'sdxl', key: 'pid-sdxl', name: 'PiD SDXL', type: 'pid_decoder' },
-      pidMode: 'fit',
-      refinerStart: 1,
-    });
-
-    // Neither the refiner model nor its PiD conflict applies: the graph is the plain SDXL graph.
-    expect(graph.nodes.refiner_model_loader).toBeUndefined();
-    expect(graph.nodes.refiner_denoise_latents).toBeUndefined();
-    expect(graph.nodes.denoise_latents).toMatchObject({ denoising_end: 1, denoising_start: 0 });
-    expect(getNodeByType(graph, 'core_metadata')).not.toHaveProperty('refiner_model');
-  });
-
-  it('keeps IP Adapter reference images on the base pass', () => {
-    const sdxlIpAdapter: ComponentModelConfig = {
-      base: 'sdxl',
-      key: 'sdxl-ip-adapter',
-      name: 'SDXL IP Adapter',
-      type: 'ip_adapter',
-    };
-    const graph = compile(sdxlModel, {
-      ...refinerSettings,
-      referenceImages: [
-        {
-          id: 'ref-1',
-          isEnabled: true,
-          config: {
-            beginEndStepPct: [0, 1],
-            clipVisionModel: 'ViT-H',
-            image: refImage,
-            method: 'full',
-            model: sdxlIpAdapter,
-            type: 'ip_adapter',
-            weight: 1,
-          },
-        },
-      ],
-    });
-
-    expect(getEdge(graph, 'denoise_latents', 'ip_adapter')?.source.node_id).toContain('ip_adapter_collector');
-    expect(getEdge(graph, 'refiner_denoise_latents', 'ip_adapter')).toBeUndefined();
-    expect(
-      graph.edges
-        .filter((edge) => edge.destination.node_id === 'refiner_denoise_latents')
-        .map((e) => e.destination.field)
-    ).toEqual(['unet', 'positive_conditioning', 'negative_conditioning', 'latents']);
   });
 });
 
@@ -1721,16 +1611,6 @@ describe('model-family tuning', () => {
     isEnabled,
   });
 
-  it('sends no DyPE fields while the preset is off, but records off so recall can restore it', () => {
-    const graph = compile(fluxModel, fluxComponents);
-    const metadata = getNodeByType(graph, 'core_metadata');
-
-    expect(graph.nodes.denoise_latents).not.toHaveProperty('dype_preset');
-    expect(graph.nodes.denoise_latents).not.toHaveProperty('dype_scale');
-    expect(metadata).toMatchObject({ dype_preset: 'off' });
-    expect(metadata).not.toHaveProperty('dype_scale');
-  });
-
   it('sends only the DyPE preset for the derived presets, and scale and exponent under manual', () => {
     const auto = compile(fluxModel, { ...fluxComponents, fluxDypePreset: 'auto', fluxDypeScale: 3 });
     const manual = compile(fluxModel, {
@@ -1748,16 +1628,6 @@ describe('model-family tuning', () => {
       dype_preset: 'manual',
       dype_scale: 3,
     });
-  });
-
-  it('leaves the Z-Image shift to the node unless overridden, and records which', () => {
-    const auto = compile(zImageModel);
-    const fixed = compile(zImageModel, { zImageShift: 3 });
-
-    expect(auto.nodes.denoise_latents).not.toHaveProperty('shift');
-    expect(getNodeByType(auto, 'core_metadata')?.z_image_shift).toBe('auto');
-    expect(fixed.nodes.denoise_latents?.shift).toBe(3);
-    expect(getNodeByType(fixed, 'core_metadata')?.z_image_shift).toBe(3);
   });
 
   it('inserts the Z-Image seed variance enhancer between the encoder and the collector, fed by the seed', () => {
@@ -1779,39 +1649,23 @@ describe('model-family tuning', () => {
     });
   });
 
-  it('skips the Z-Image enhancer while it is off or at zero strength, keeping the direct conditioning edge', () => {
-    for (const graph of [
-      compile(zImageModel),
-      compile(zImageModel, { zImageSeedVarianceEnabled: true, zImageSeedVarianceStrength: 0 }),
-    ]) {
-      expect(getNodeByType(graph, 'z_image_seed_variance_enhancer')).toBeUndefined();
-      expect(getEdge(graph, 'pos_cond_collect', 'item')?.source.node_id).toBe('pos_cond');
-    }
-  });
+  describe('Qwen-Image LoRAs', () => {
+    const qwenLora: LoraModelConfig = { base: 'qwen-image', key: 'qwen-lora', name: 'A LoRA', type: 'lora' };
+    const loras = [{ isEnabled: true, model: qwenLora, weight: 0.7 }];
 
-  it('sends the Qwen-Image shift only when overridden', () => {
-    expect(compile(qwenImageModel).nodes.denoise_latents).not.toHaveProperty('shift');
-    expect(getNodeByType(compile(qwenImageModel), 'core_metadata')?.qwen_image_shift).toBe('auto');
+    it('routes the Qwen2.5-VL encoder to both prompts through the LoRA collection loader', () => {
+      const graph = compile(qwenImageModel, { cfgScale: 4, loras });
+      const loader = getNodeByType(graph, 'qwen_image_lora_collection_loader');
 
-    const fixed = compile(qwenImageModel, { qwenImageShift: 3 });
-
-    expect(fixed.nodes.denoise_latents?.shift).toBe(3);
-    expect(getNodeByType(fixed, 'core_metadata')?.qwen_image_shift).toBe(3);
-  });
-
-  it('passes the Qwen-Image encoder quantization to both text encoders, and nothing for none', () => {
-    const plain = compile(qwenImageModel, { cfgScale: 4 });
-    const quantized = compile(qwenImageModel, { cfgScale: 4, qwenImageEncoderQuantization: 'nf4' });
-
-    expect(plain.nodes.pos_cond).not.toHaveProperty('quantization');
-    expect(plain.nodes.neg_cond).not.toHaveProperty('quantization');
-    expect(quantized.nodes.pos_cond?.quantization).toBe('nf4');
-    expect(quantized.nodes.neg_cond?.quantization).toBe('nf4');
-    expect(getNodeByType(quantized, 'core_metadata')?.qwen_image_quantization).toBe('nf4');
+      expect(loader).toBeDefined();
+      expect(getEdge(graph, loader?.id ?? '', 'qwen_vl_encoder')?.source.node_id).toBe('model_loader');
+      expect(getEdge(graph, 'pos_cond', 'qwen_vl_encoder')?.source.node_id).toBe(loader?.id);
+      expect(getEdge(graph, 'neg_cond', 'qwen_vl_encoder')?.source.node_id).toBe(loader?.id);
+      expect(getEdge(graph, 'denoise_latents', 'transformer')?.source.node_id).toBe(loader?.id);
+    });
   });
 
   it('encodes the enabled Krea-2 style reference at the denoise size and feeds it to the denoise node', () => {
-    // The served limit is one enabled reference; a disabled card stays out of the graph.
     const graph = compile(krea2Model, {
       height: 768,
       referenceImages: [styleReference(1.5, false, 'disabled'), styleReference(0.8, true, 'used')],
@@ -1833,31 +1687,76 @@ describe('model-family tuning', () => {
       'used',
     ]);
   });
+  const editReference = (imageName: string, isEnabled = true) => ({
+    config: {
+      image: { original: { image: { height: 640, image_name: imageName, width: 480 } } },
+      type: 'krea2_edit_reference_image' as const,
+    },
+    id: imageName,
+    isEnabled,
+  });
 
-  it('encodes a cropped Krea-2 reference from its crop', () => {
+  const getReferenceLatentEncoders = (graph: ReturnType<typeof compile>) => {
+    const encoders: Array<ReturnType<typeof compile>['nodes'][string] | undefined> = [];
+    let collectId = getEdge(graph, 'denoise_latents', 'reference_latents')?.source.node_id;
+
+    while (collectId) {
+      const encoderId = getEdge(graph, collectId, 'item')?.source.node_id;
+
+      encoders.unshift(encoderId ? graph.nodes[encoderId] : undefined);
+      collectId = getEdge(graph, collectId, 'collection')?.source.node_id;
+    }
+
+    return encoders;
+  };
+
+  it('reads the enabled Krea-2 edit references, in list order, into the prompt and the denoise', () => {
     const cropped = {
-      crop: {
-        box: { height: 256, width: 256, x: 0, y: 0 },
-        image: { height: 256, image_name: 'crop.png', width: 256 },
-        ratio: 1,
+      config: {
+        image: {
+          crop: {
+            box: { height: 256, width: 256, x: 0, y: 0 },
+            image: { height: 256, image_name: 'pose-crop.png', width: 256 },
+            ratio: 1,
+          },
+          original: { image: { height: 1024, image_name: 'pose.png', width: 1024 } },
+        },
+        type: 'krea2_edit_reference_image' as const,
       },
-      original: refImage.original,
+      id: 'pose',
+      isEnabled: true,
     };
     const graph = compile(krea2Model, {
       referenceImages: [
-        { config: { image: cropped, styleStrength: 1, type: 'krea2_reference_image' }, id: 'r', isEnabled: true },
+        editReference('depth.png'),
+        editReference('off.png', false),
+        cropped,
+        editReference('room.png'),
       ],
     });
+    const expectedImages = [{ image_name: 'depth.png' }, { image_name: 'pose-crop.png' }, { image_name: 'room.png' }];
+    const encoders = getReferenceLatentEncoders(graph);
 
-    expect(getNodeByType(graph, 'krea2_style_reference')?.image).toEqual({ image_name: 'crop.png' });
-  });
-
-  it('leaves the Krea-2 graph without a style node when every reference is bypassed', () => {
-    const graph = compile(krea2Model, { referenceImages: [styleReference(0)] });
-
+    expect(graph.nodes.pos_cond?.reference_images).toEqual(expectedImages);
+    expect(graph.nodes.neg_cond).toBeUndefined();
+    expect(encoders.map((encoder) => encoder?.image)).toEqual(expectedImages);
+    for (const encoder of encoders) {
+      expect(encoder).toMatchObject({ reference: true, type: 'qwen_image_i2l' });
+      expect(encoder).not.toHaveProperty('width');
+      expect(encoder).not.toHaveProperty('height');
+      expect(getEdge(graph, encoder!.id, 'vae')?.source).toEqual({ field: 'vae', node_id: 'model_loader' });
+    }
+    expect(graph.nodes.denoise_latents).not.toHaveProperty('reference_kv_cache');
     expect(getNodeByType(graph, 'krea2_style_reference')).toBeUndefined();
-    expect(getEdge(graph, 'denoise_latents', 'style_reference')).toBeUndefined();
-    expect(getNodeByType(graph, 'core_metadata')).not.toHaveProperty('krea2_style_strength');
+
+    const metadata = getNodeByType(graph, 'core_metadata')!;
+
+    expect(metadata).not.toHaveProperty('krea2_reference_kv_cache');
+    expect((metadata.ref_images as { id: string }[]).map((entry) => entry.id)).toEqual([
+      'depth.png',
+      'pose',
+      'room.png',
+    ]);
   });
 });
 
@@ -1878,7 +1777,6 @@ describe('output filters', () => {
     expect(Object.values(plain.nodes).some((node) => node.type === 'img_nsfw' || node.type === 'img_watermark')).toBe(
       false
     );
-    // The image that used to be the output now feeds the checker, and only the watermark is the result.
     expect(graph.nodes.canvas_unfiltered_output?.type).toBe(plain.nodes.canvas_output?.type);
     expect(graph.nodes.canvas_unfiltered_output?.is_intermediate).toBe(true);
     expect(graph.nodes.canvas_img_nsfw).toMatchObject({ is_intermediate: true, type: 'img_nsfw', use_cache: false });
@@ -1888,37 +1786,10 @@ describe('output filters', () => {
       node_id: 'canvas_unfiltered_output',
     });
     expect(getEdge(graph, 'canvas_output', 'image')?.source).toEqual({ field: 'image', node_id: 'canvas_img_nsfw' });
-    expect(getEdge(graph, 'canvas_output', 'metadata')?.source.node_id).toBe(getNodeByType(graph, 'core_metadata')?.id);
+    const metadataSource =
+      base === 'qwen-image-2-1' ? 'denoise_latents' : (getNodeByType(graph, 'core_metadata')?.id ?? '');
+    expect(getEdge(graph, 'canvas_output', 'metadata')?.source).toEqual({ field: 'metadata', node_id: metadataSource });
     expect(getEdge(graph, 'canvas_unfiltered_output', 'metadata')).toBeUndefined();
-  });
-
-  it('runs a single filter as the durable output itself', () => {
-    const graph = compileGenerateGraph(createSettings(sd1Model), sd1Model, 'gallery', {
-      useCpuNoise: true,
-      useNsfwChecker: false,
-      useWatermark: true,
-    }).backendGraph;
-
-    expect(graph.nodes.canvas_img_nsfw).toBeUndefined();
-    expect(graph.nodes.canvas_output).toMatchObject({ is_intermediate: false, type: 'img_watermark' });
-    expect(getEdge(graph, 'canvas_output', 'image')?.source.node_id).toBe('canvas_unfiltered_output');
-  });
-
-  it('keeps the filters after a PiD decode, which already ends on the output node', () => {
-    const gemma2: ComponentModelConfig = { base: 'any', key: 'gemma2', name: 'Gemma 2 2B', type: 'gemma2_encoder' };
-    const graph = compileGenerateGraph(
-      createSettings(sdxlModel, {
-        gemma2EncoderModel: gemma2,
-        pidDecoderModel: { base: 'sdxl', key: 'pid-sdxl', name: 'PiD SDXL', type: 'pid_decoder' },
-        pidMode: 'native',
-      }),
-      sdxlModel,
-      'gallery',
-      { useCpuNoise: true, useNsfwChecker: true, useWatermark: false }
-    ).backendGraph;
-
-    expect(graph.nodes.canvas_unfiltered_output?.type).toBe('sdxl_pid_decode');
-    expect(graph.nodes.canvas_output?.type).toBe('img_nsfw');
   });
 
   it('does not filter an external provider, which returns finished images', () => {

@@ -1,68 +1,50 @@
-/**
- * Shared brush/eraser gesture resolves or creates a target, drives a StrokeSession and commits/cancels. Only
- * gesture-start layer creation dispatches here; moves never dispatch. Fill/erase differ by blend and option
- * source.
- */
+/** Only gesture-start layer creation dispatches; moves never do. */
 
+import type { CanvasLayerEditRefusal } from '@workbench/canvas-engine/capabilities';
 import type { CanvasLayerContract, CanvasRasterLayerContractV2 } from '@workbench/canvas-engine/contracts';
+import type { SemanticLeaf } from '@workbench/canvas-engine/document-model/semanticLeaf';
 import type { CanvasNodeInsertionAnchor } from '@workbench/canvas-engine/document/insertionAnchors';
-import type { PointerInput } from '@workbench/canvas-engine/types';
+import type { Mat2d, PointerInput } from '@workbench/canvas-engine/types';
 
 import { lookupDocumentLeaf } from '@workbench/canvas-engine/document-model/documentModel';
-import { getDocumentLeaves } from '@workbench/canvas-engine/document/documentIndex';
-import { isLeafPaintable, isLayerTransparencyLocked } from '@workbench/canvas-engine/document/layerEligibility';
+import { getDocumentLayer, getDocumentLeaves, getDocumentNode } from '@workbench/canvas-engine/document/documentIndex';
+import { isLayerTransparencyLocked } from '@workbench/canvas-engine/document/layerEligibility';
 import { isMaskLayer } from '@workbench/canvas-engine/document/sources';
-import { fromTRS, invert } from '@workbench/canvas-engine/math/mat2d';
+import { editsPixelsInPlace, leafPaintRefusal } from '@workbench/canvas-engine/editing/controlPixelEdit';
+import { applyToPoint, fromTRS, invert } from '@workbench/canvas-engine/math/mat2d';
 
 import type { StrokeEdit, Tool, ToolContext } from './tool';
 
 import { MASK_PAINT_COLOR } from './paintConstants';
 import { createStrokeSession, type StrokeSession } from './strokeSession';
 
-/** Bit for the primary (usually left) mouse button in `PointerEvent.buttons`. */
 const PRIMARY_BUTTON = 1;
 
-/** The resolved config for one gesture, derived from the tool's options store. */
 export interface PaintToolSpec {
   id: 'brush' | 'eraser';
   composite: 'source-over' | 'destination-out';
-  /** Reads the current size (document units) from the options store. */
   size(ctx: ToolContext): number;
-  /** Reads the current per-stroke opacity from the options store. */
   opacity(ctx: ToolContext): number;
-  /** The fill color; `null` for the eraser (shape only). */
+  /** `null` for the eraser. */
   color(ctx: ToolContext): string;
-  /** Freehand thinning for this gesture; 0 disables pressure sensitivity. */
   thinning(ctx: ToolContext): number;
-  /** Edge hardness in [0, 1]; absent means 1 (crisp). */
+  /** Absent means 1 (crisp). */
   hardness?(ctx: ToolContext): number;
-  /** Whether pen pressure modulates alpha along the stroke. Absent means never (eraser). */
+  /** Absent means never (eraser). */
   pressureOpacity?(ctx: ToolContext): boolean;
 }
 
-/** The resolved paint target for a gesture. `createdLayer` is set only when auto-created. */
 interface PaintTarget {
   layerId: string;
-  /** The admitted edit that records the finished stroke. */
   edit: StrokeEdit;
-  /** Ends the gesture unrecorded, removing a layer it auto-created. */
   cancel(): void;
-  /** When the gesture auto-created its layer, the created contract + its anchor (for history). */
   createdLayer?: { layer: CanvasLayerContract; anchor: CanvasNodeInsertionAnchor };
-  /** Optional gesture color override; mask RGB is irrelevant because compositing colorizes alpha. */
+  /** Mask RGB is irrelevant: compositing colorizes alpha. */
   color?: string;
-  /**
-   * True when the target is a transparency-LOCKED raster paint layer. The brush
-   * then composites `source-atop` (colour only on existing pixels); the eraser is
-   * refused (erasing would change the locked alpha). Never set for mask targets.
-   */
+  /** Transparency-locked raster paint layers only, never masks: the brush uses `source-atop`, the eraser is refused. */
   transparencyLocked?: boolean;
-  /**
-   * Masks force opacity one; partial brush alpha would silently attenuate generation coverage despite the tinted
-   * preview.
-   */
+  /** Masks force opacity 1; partial alpha would silently attenuate generation coverage. */
   forceOpaque?: boolean;
-  /** Invert the committed layer transform to paint under the cursor; absence is identity for new layers. */
   transform?: CanvasLayerContract['transform'];
 }
 
@@ -77,7 +59,45 @@ const editTarget = (
   ...extra,
 });
 
-/** Resolves (or auto-creates) the paint target for a gesture, or `null` to no-op. */
+/** Null is identity (a new or materialized layer). */
+const targetMatrix = ({ transform }: PaintTarget): Mat2d | null =>
+  transform
+    ? fromTRS({ x: transform.x, y: transform.y }, transform.rotation, transform.scaleX, transform.scaleY)
+    : null;
+
+const refuse = (
+  ctx: ToolContext,
+  layer: Pick<CanvasLayerContract, 'id' | 'name'>,
+  status: CanvasLayerEditRefusal['status'],
+  extra: Pick<CanvasLayerEditRefusal, 'canPaintNewLayer'> = {}
+): null => {
+  ctx.reportEditRefusal?.({ layerId: layer.id, layerName: layer.name, status, ...extra });
+  return null;
+};
+
+/** Painting now would grow a transparent cache over the durable pixels, so the press asks for them instead. */
+const awaitsPixels = (ctx: ToolContext, layerId: string, hasDurablePixels: boolean): boolean => {
+  if (!hasDurablePixels) {
+    return false;
+  }
+  const entry = ctx.layers.get(layerId);
+  if (entry && !entry.stale) {
+    return false;
+  }
+  ctx.requestLayerRasterization?.(layerId);
+  return true;
+};
+
+/** Side-effect free; drives the not-allowed cursor. */
+const predictsRefusal = (leaf: SemanticLeaf | null, tool: PaintToolSpec['id']): boolean => {
+  const selected = leaf?.layer;
+  if (!leaf || !selected || !editsPixelsInPlace(selected)) {
+    // A control layer with no pixels refuses both tools; elsewhere the brush paints a new layer instead.
+    return tool === 'eraser' || selected?.type === 'control';
+  }
+  return leafPaintRefusal(leaf) !== null || (tool === 'eraser' && isLayerTransparencyLocked(selected));
+};
+
 const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget | null => {
   const doc = ctx.getDocument();
   if (!doc) {
@@ -86,24 +106,20 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
   const leaf = doc.selectedLayerId ? lookupDocumentLeaf(doc, doc.selectedLayerId) : null;
   const selected = leaf?.layer;
 
+  if (selected?.type === 'vector') {
+    return null;
+  }
+
   if (leaf && selected && selected.type === 'raster' && selected.source.type === 'paint') {
-    // Locked/disabled paint targets refuse rather than silently creating another layer.
-    if (!isLeafPaintable(leaf)) {
-      return null;
+    // Locked/hidden paint targets refuse rather than silently creating another layer.
+    const refusal = leafPaintRefusal(leaf);
+    if (refusal) {
+      return refuse(ctx, selected, refusal);
     }
-    if (selected.source.bitmap) {
-      const entry = ctx.layers.get(selected.id);
-      if (!entry || entry.stale) {
-        // A durable paint source can legitimately have no cache while disabled
-        // or outside the current frame. Never grow a transparent stroke-sized
-        // cache over it; the compositor's rasterization pass will publish the
-        // source first, and the next gesture can edit the complete pixels.
-        ctx.requestLayerRasterization?.(selected.id);
-        return null;
-      }
+    if (awaitsPixels(ctx, selected.id, selected.source.bitmap !== null)) {
+      return refuse(ctx, selected, 'layer-loading');
     }
     const edit = ctx.beginStrokeEdit();
-    // The cache (if any) keeps its current content extent; the stroke grows it.
     return edit
       ? editTarget(edit, selected.id, {
           transform: selected.transform,
@@ -112,31 +128,34 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
       : null;
   }
 
-  if (leaf && selected?.type === 'raster' && selected.source.type === 'image' && tool === 'eraser') {
-    // Erase materializes image pixels as an undoable paint layer in place; locked, disabled or unready images
-    // refuse without spawning.
-    if (!isLeafPaintable(leaf) || isLayerTransparencyLocked(selected)) {
-      return null;
+  if (leaf && selected?.type === 'raster' && selected.source.type === 'image') {
+    // Raster images paint in place, materialized as an undoable paint layer under their transparency lock.
+    const refusal = leafPaintRefusal(leaf);
+    if (refusal) {
+      return refuse(ctx, selected, refusal, tool === 'brush' ? { canPaintNewLayer: true } : {});
+    }
+    const transparencyLocked = isLayerTransparencyLocked(selected);
+    if (tool === 'eraser' && transparencyLocked) {
+      return refuse(ctx, selected, 'layer-alpha-locked');
+    }
+    if (awaitsPixels(ctx, selected.id, true)) {
+      return refuse(ctx, selected, 'layer-loading');
     }
     const transaction = ctx.beginPixelEdit?.(selected.id) ?? null;
-    // No transform on purpose: materialization BAKES the layer's placement
-    // into document-space pixels and resets the layer to identity, so the
-    // session's document coordinates already are the cache's coordinates.
-    return transaction ? editTarget(transaction, transaction.layerId) : null;
+    // No transform on purpose: materialization BAKES the layer's placement into document-space pixels and resets the
+    // layer to identity, so the session's document coordinates already are the cache's coordinates.
+    return transaction
+      ? editTarget(transaction, transaction.layerId, tool === 'brush' ? { transparencyLocked } : {})
+      : null;
   }
 
   if (leaf && selected && isMaskLayer(selected)) {
-    // Paint mask alpha directly, adding/removing coverage. Locked/disabled masks refuse and never auto-create
-    // paint layers.
-    if (!isLeafPaintable(leaf)) {
-      return null;
+    const refusal = leafPaintRefusal(leaf);
+    if (refusal) {
+      return refuse(ctx, selected, refusal);
     }
-    if (selected.mask.bitmap) {
-      const entry = ctx.layers.get(selected.id);
-      if (!entry || entry.stale) {
-        ctx.requestLayerRasterization?.(selected.id);
-        return null;
-      }
+    if (awaitsPixels(ctx, selected.id, selected.mask.bitmap !== null)) {
+      return refuse(ctx, selected, 'layer-loading');
     }
     const edit = ctx.beginStrokeEdit();
     return edit
@@ -144,10 +163,29 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
       : null;
   }
 
-  if (selected?.type === 'control') {
+  if (leaf && selected?.type === 'control' && editsPixelsInPlace(selected)) {
+    const refusal = leafPaintRefusal(leaf);
+    if (refusal) {
+      return refuse(ctx, selected, refusal);
+    }
+    const durable = selected.source.type === 'image' || (selected.source.type === 'paint' && !!selected.source.bitmap);
+    if (awaitsPixels(ctx, selected.id, durable)) {
+      return refuse(ctx, selected, 'layer-loading');
+    }
     const transaction = ctx.beginPixelEdit?.(selected.id) ?? null;
-    // No transform on purpose: see the materialized-eraser branch above.
+    // No transform on purpose: see the raster-image branch above.
     return transaction ? editTarget(transaction, transaction.layerId) : null;
+  }
+
+  if (selected?.type === 'control') {
+    return refuse(ctx, selected, 'layer-unpaintable');
+  }
+  if (tool === 'eraser') {
+    const node = getDocumentNode(doc, doc.selectedLayerId);
+    ctx.reportEditRefusal?.(
+      node ? { layerId: node.id, layerName: node.name, status: 'erase-unsupported' } : { status: 'erase-no-target' }
+    );
+    return null;
   }
 
   // Admit the stroke before the layer exists, so a refusal leaves the document untouched.
@@ -155,7 +193,6 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
   if (!edit) {
     return null;
   }
-  // Other eligible selections create a selected paint layer at the top via the sole gesture-start dispatch.
   const layerId = ctx.createLayerId();
   const previousSelectedLayerId = doc.selectedLayerId;
   const layer: CanvasRasterLayerContractV2 = {
@@ -172,18 +209,16 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
   const anchor = ctx.captureInsertionAnchor('raster', doc.selectedLayerId);
   ctx.dispatch({ anchor, layer, type: 'addCanvasLayer' });
 
-  // Mark the new zero-rect cache fresh to fence async rasterization; the stroke grows its bounds.
   const entry = ctx.layers.getOrCreateRect(layerId, { height: 0, width: 0, x: 0, y: 0 });
   entry.stale = false;
   return {
-    // Gesture-start creation is outside history until a stroke commits. Roll it back for fully clipped strokes,
-    // refusals, cancellation or mid-drag switching.
+    // Gesture-start creation stays outside history until a stroke commits; roll it back otherwise.
     cancel: () => {
       edit.cancel();
       ctx.layers.delete(layerId);
       ctx.dispatch({ ids: [layerId], type: 'removeCanvasLayers' });
-      // The reducer's nearest-neighbour fallback would otherwise select whatever sits
-      // at the top, not what the user had selected when the gesture began.
+      // The reducer's nearest-neighbour fallback would otherwise select whatever sits at the top, not what the user had
+      // selected when the gesture began.
       ctx.dispatch({ id: previousSelectedLayerId, type: 'setCanvasSelectedLayer' });
     },
     createdLayer: { anchor, layer },
@@ -192,7 +227,6 @@ const resolveTarget = (ctx: ToolContext, tool: PaintToolSpec['id']): PaintTarget
   };
 };
 
-/** Creates a brush-family tool from its per-gesture {@link PaintToolSpec}. */
 export const createPaintTool = (spec: PaintToolSpec): Tool => {
   let session: StrokeSession | null = null;
   let target: PaintTarget | null = null;
@@ -224,7 +258,18 @@ export const createPaintTool = (spec: PaintToolSpec): Tool => {
   };
 
   return {
-    cursor: () => 'crosshair',
+    cursor: (ctx) => {
+      const doc = ctx.getDocument();
+      const leaf = doc?.selectedLayerId ? lookupDocumentLeaf(doc, doc.selectedLayerId) : null;
+      return !session && (leaf?.layer.type === 'vector' || predictsRefusal(leaf, spec.id))
+        ? 'not-allowed'
+        : 'crosshair';
+    },
+    editsSelectedLayer: (ctx) => {
+      const doc = ctx.getDocument();
+      const leaf = doc?.selectedLayerId ? lookupDocumentLeaf(doc, doc.selectedLayerId) : null;
+      return !!leaf && editsPixelsInPlace(leaf.layer) && !predictsRefusal(leaf, spec.id);
+    },
     id: spec.id,
     onDeactivate: (ctx, opts) => {
       try {
@@ -250,20 +295,16 @@ export const createPaintTool = (spec: PaintToolSpec): Tool => {
       if (!resolvedTarget) {
         return;
       }
-      // Every refusal below ends the admitted edit (and removes a layer the gesture created).
       if (resolvedTarget.transparencyLocked && spec.id === 'eraser') {
         resolvedTarget.cancel();
+        const layer = getDocumentLayer(ctx.getDocument(), resolvedTarget.layerId);
+        if (layer) {
+          refuse(ctx, layer, 'layer-alpha-locked');
+        }
         return;
       }
       const composite = resolvedTarget.transparencyLocked && spec.id === 'brush' ? 'source-atop' : spec.composite;
-      const layerTransform = resolvedTarget.transform
-        ? fromTRS(
-            { x: resolvedTarget.transform.x, y: resolvedTarget.transform.y },
-            resolvedTarget.transform.rotation,
-            resolvedTarget.transform.scaleX,
-            resolvedTarget.transform.scaleY
-          )
-        : null;
+      const layerTransform = targetMatrix(resolvedTarget);
       if (layerTransform && !invert(layerTransform)) {
         // A zero-scale layer has no paintable geometry to invert into.
         resolvedTarget.cancel();
@@ -272,32 +313,31 @@ export const createPaintTool = (spec: PaintToolSpec): Tool => {
       target = resolvedTarget;
       try {
         session = createStrokeSession({
-          // Capture selection clipping once per gesture; no selection avoids per-point mask work.
           clipMask: ctx.getSelectionMask?.() ?? null,
           clipRect: ctx.getStrokeClipRect?.() ?? null,
           color: target.color ?? spec.color(ctx),
           composite,
-          // Mask strokes are an all-or-nothing stencil; a feathered edge would
-          // silently attenuate the denoise strength.
+          // Mask strokes are an all-or-nothing stencil; feathering would attenuate the denoise strength.
           hardness: target.forceOpaque ? 1 : (spec.hardness?.(ctx) ?? 1),
           createdLayer: target.createdLayer ?? null,
           ctx,
           layerId: target.layerId,
           layerTransform,
           edit: target.edit,
-          // A deferred frame render fails outside this handler; abandon the stroke there too.
           onRenderError: () => abortSession(),
           // The session restored the layer; the target still removes a layer it created.
           onRefused: () => abortSession(),
           opacity: target.forceOpaque ? 1 : spec.opacity(ctx),
-          // A mask stroke is an all-or-nothing alpha stencil, so pressure must not thin it —
-          // a partially-transparent mask would silently attenuate the denoise strength.
+          // Pressure may not thin a mask stroke either.
           pressureOpacity: !target.forceOpaque && (spec.pressureOpacity?.(ctx) ?? false),
           size: spec.size(ctx),
           thinning: spec.thinning(ctx),
           tool: spec.id,
         });
-        session.addPoints([input]);
+        // Shift continues from the layer's last stroke end; both points take the press pressure.
+        const localStart = input.modifiers.shift ? ctx.paintLineEnds?.get(target.layerId) : undefined;
+        const lineStart = localStart && layerTransform ? applyToPoint(layerTransform, localStart) : localStart;
+        session.addPoints(lineStart ? [{ ...input, documentPoint: lineStart }, input] : [input]);
       } catch {
         abortSession();
       }
@@ -326,7 +366,14 @@ export const createPaintTool = (spec: PaintToolSpec): Tool => {
           throw error;
         }
         endSession();
-        if (!published) {
+        if (published) {
+          const matrix = targetMatrix(activeTarget);
+          const toLocal = matrix ? invert(matrix) : null;
+          ctx.paintLineEnds?.set(
+            activeTarget.layerId,
+            toLocal ? applyToPoint(toLocal, input.documentPoint) : { ...input.documentPoint }
+          );
+        } else {
           activeTarget.cancel();
         }
       }

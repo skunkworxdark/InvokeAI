@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from invokeai.app.services.download import DownloadQueueServiceBase
     from invokeai.app.services.events.events_base import EventServiceBase
     from invokeai.app.services.external_generation.external_generation_base import ExternalGenerationServiceBase
+    from invokeai.app.services.files.files_base import FileServiceBase
     from invokeai.app.services.fonts.fonts_default import FontService
     from invokeai.app.services.gallery.gallery_base import GalleryServiceABC
     from invokeai.app.services.gallery_maintenance.gallery_maintenance_default import GalleryMaintenanceService
@@ -56,6 +57,9 @@ if TYPE_CHECKING:
     from invokeai.app.services.videos.videos_base import VideoServiceABC
     from invokeai.app.services.workflow_records.workflow_records_base import WorkflowRecordsStorageBase
     from invokeai.app.services.workflow_thumbnails.workflow_thumbnails_base import WorkflowThumbnailServiceBase
+    from invokeai.app.services.working_memory_calibration.working_memory_calibration_base import (
+        WorkingMemoryCalibrationServiceBase,
+    )
     from invokeai.backend.stable_diffusion.diffusion.conditioning_data import ConditioningFieldData
 
 
@@ -114,9 +118,11 @@ class InvocationServices:
         image_index: "ImageIndexServiceBase",
         intermediates: "IntermediatesServiceBase",
         image_moves: "ImageMoveService | None" = None,
+        files: "FileServiceBase | None" = None,
         progress_previews: "ProgressPreviewsBase | None" = None,
         fonts: "FontService | None" = None,
         gallery_maintenance: "GalleryMaintenanceService | None" = None,
+        working_memory_calibration: "WorkingMemoryCalibrationServiceBase | None" = None,
         board_access: "BoardAccessService | None" = None,
     ):
         self.board_images = board_images
@@ -160,6 +166,7 @@ class InvocationServices:
         self.client_state_persistence = client_state_persistence
         self.project_records = project_records
         self.users = users
+        self.files = files
         self.videos = videos
         self.video_files = video_files
         self.video_records = video_records
@@ -170,6 +177,7 @@ class InvocationServices:
         self.fonts = fonts
         self.intermediates = intermediates
         self.gallery_maintenance = gallery_maintenance
+        self.working_memory_calibration = working_memory_calibration
         # Stateless over the database, so a real one is the default: no caller should get looser rules by leaving it
         # out.
         self.board_access = board_access or BoardAccessService(database)

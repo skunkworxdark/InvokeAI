@@ -1,3 +1,4 @@
+import type { GalleryMediaUsageReport } from '@features/gallery/mediaUsage';
 import type { GalleryItemActionContext, GalleryItemActions } from '@features/gallery/react';
 import type { VaeModelConfig } from '@features/generation/contracts';
 import type { ModelConfig } from '@features/models';
@@ -5,7 +6,7 @@ import type { VideoConditioningRole } from '@features/video';
 import type { WorkbenchSnapshot } from '@workbench/workbenchStore';
 
 import {
-  galleryImages,
+  GALLERY_REQUEST_MAX_NAMES,
   galleryItemOrganization,
   galleryItems,
   galleryTransfers,
@@ -18,50 +19,69 @@ import {
   type GalleryItemKey,
   type GalleryItemMutationResult,
   type GalleryItemRef,
-  galleryVideos,
   type GalleryVideoItem,
 } from '@features/gallery';
 import {
+  getGalleryAutoAddBoardId,
   getGalleryBoardLabel,
   getGalleryDeletionSuccessor,
   getPersistedSelectedGalleryItemKeys,
 } from '@features/gallery/contracts';
 import {
+  canAddToCachedGalleryBoard,
+  ensureGalleryBoardDestinations,
+  fetchGalleryImageMetadata,
   getGalleryItemBoardIdsFromCaches,
   getGalleryItemStarredFromCaches,
   invalidateGallery,
+  invalidateGalleryBoardDestinations,
   patchGalleryItemCaches,
 } from '@features/gallery/queries';
 import { setPendingPromptTemplateDraft } from '@features/generation/react';
-import { getArchitectureCapabilitiesSnapshot, subscribeArchitectureCapabilities } from '@features/generation/runtime';
-import { getMaxReferenceImages, isVaeModelConfig, isSupportedGenerateModel } from '@features/generation/settings';
+import { getReferenceImageRoom, isVaeModelConfig, isSupportedGenerateModel } from '@features/generation/settings';
 import { ensureModelsLoaded, useModelsSelector } from '@features/models';
+import {
+  getArchitectureCapabilitiesSnapshot,
+  subscribeArchitectureCapabilities,
+} from '@features/models/architecturesStore';
+import { submitUtilityGraph, type UtilityGraphSubmission, UtilityQueueError } from '@features/queue/utility';
 import { copyImage } from '@platform/browser/clipboard';
 import { downloadBlob } from '@platform/browser/downloadBlob';
+import { createLogger } from '@platform/logging/logger';
 import { useMountEffect } from '@platform/react/useMountEffect';
 import {
   assertAccountScopeCurrent,
   captureAccountScope,
   isAccountScopeCurrent,
+  type AccountScope,
 } from '@platform/state/accountLifecycle';
 import { useExternalStoreSelector } from '@platform/state/selectors';
 import { getApiErrorMessage } from '@platform/transport/http';
+import { socketHub } from '@platform/transport/socketHub';
+import { toaster } from '@platform/ui/toaster';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   createCanvasFromImages,
   getCanvasImportNotice,
   getCanvasEngine,
+  getSendAsControlNotice,
   importGalleryImagesToCanvas,
+  sendGalleryImageAsControl,
   type GalleryCanvasImportDestination,
 } from '@workbench/canvas-operations/api';
+import { getProjectSyncSnapshot } from '@workbench/projects/syncStore';
 import { useWorkbenchPreferenceSelector } from '@workbench/settings/store';
+import { useNotify } from '@workbench/useNotify';
 import { useOpenWorkbenchWidget } from '@workbench/useOpenWorkbenchWidget';
-import { getProjectWidgetInstance, getProjectWidgetValues } from '@workbench/widgetState';
+import { useRevealLayerProperties } from '@workbench/widgets/layers/revealLayerProperties';
+import { getProjectWidgetInstance, getResolvedProjectWidgetValues } from '@workbench/widgetState';
 import { useWorkbenchCommands, useWorkbenchQueries, useWorkbenchSelector } from '@workbench/WorkbenchContext';
 import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import type { MediaUsageHost } from './mediaUsageReport';
 import type { RequestDeletionConfirmation } from './useDeletionConfirmation';
+import type { VideoRecallKind } from './videoRecall';
 
 import { appendReferenceImage } from './appendReferenceImage';
 import { recordCanvasImportError } from './canvasImportError';
@@ -89,70 +109,90 @@ import {
   type ImageRecallCapabilities,
   type ImageRecallKind,
 } from './imageRecall';
-import { collectMediaUsage } from './mediaUsage';
-import {
-  EMPTY_VIDEO_RECALL_CAPABILITIES,
-  getVideoRecallCapabilities as deriveVideoRecallCapabilitiesFromMetadata,
-  type VideoRecallCapabilities,
-  type VideoRecallKind,
-} from './videoRecall';
+import { buildPbrMapsGraph } from './pbrMapsGraph';
 
-/**
- * Share backend image mutations across surfaces; patch Gallery caches optimistically and invalidate affected
- * server state.
- */
 export interface ImageActions extends GalleryItemActions {
-  /** Whether the generate widget's current model can accept another reference image. */
   canUseAsReferenceImage: boolean;
-  /** Whether the video widget's current model takes reference videos and has room for another. */
   canUseAsReferenceVideo: boolean;
-  /** Whether the video widget's current model takes a conditioning clip in each role. */
   canUseAsConditioningClip: Record<VideoConditioningRole, boolean>;
   copyImage: (image: GalleryImage) => Promise<void>;
-  /** Opens a new project whose canvas holds these images as raster layers. */
   createCanvasFromImages: (images: readonly GalleryImage[]) => Promise<void>;
   deleteImages: (imageNames: string[]) => Promise<void>;
-  /** Derives recall availability from already-fetched metadata and the current generate/model state. */
   deriveImageRecallCapabilities: (
     image: GalleryImage,
     metadata: GalleryImageMetadata | null
   ) => ImageRecallCapabilities;
   downloadImage: (image: GalleryImage) => Promise<void>;
   downloadImages: (imageNames: string[]) => Promise<void>;
-  getImageRecallCapabilities: (image: GalleryImage, signal?: AbortSignal) => Promise<ImageRecallCapabilities>;
-  /** Opens the image's embedded workflow or generation graph in the workflow editor. */
+  generatePbrMaps: (image: GalleryImage) => Promise<void>;
   loadImageWorkflow: (image: GalleryImage) => Promise<void>;
-  /** Recall availability for a gallery video, from its recorded core_metadata. */
-  getVideoRecallCapabilities: (item: GalleryVideoItem, signal?: AbortSignal) => Promise<VideoRecallCapabilities>;
-  /** Whether the video embeds a workflow; the listing does not say, so an unknown answer reads the record. */
-  hasVideoWorkflow: (item: GalleryVideoItem, signal?: AbortSignal) => Promise<boolean>;
-  /** Opens the video's embedded workflow or generation graph in the workflow editor. */
   loadVideoWorkflow: (item: GalleryVideoItem) => Promise<void>;
   moveImagesToBoard: (imageNames: string[], boardId: string) => Promise<void>;
   openImageInPreview: (image: GalleryImage) => void;
   recallImageData: (image: GalleryImage, kind: ImageRecallKind) => Promise<void>;
-  /** Applies a gallery video's recorded parameters to the Video panel. */
   recallVideoData: (item: GalleryVideoItem, kind: VideoRecallKind) => Promise<void>;
-  /** Sets a gallery video as the Video panel's Initial Video, as that field would. */
   sendToInitialVideo: (item: GalleryVideoItem) => void;
-  /** Opens the generate widget's template editor prefilled from this image's prompts. */
   savePromptAsTemplate: (image: GalleryImage) => Promise<void>;
   selectForCompare: (image: GalleryImage) => void;
   sendToCanvas: (images: readonly GalleryImage[], destination: GalleryCanvasImportDestination) => Promise<void>;
+  /** Fills the selected control layer when it has no image yet, else adds a control layer. */
+  sendImageAsControl: (image: GalleryImage) => Promise<void>;
   setImagesStarred: (imageNames: string[], starred: boolean) => Promise<void>;
   useAsReferenceImage: (image: GalleryImage) => void;
   useAsReferenceVideo: (item: GalleryVideoItem) => void;
-  /** Sets a gallery video as the Video panel's conditioning clip in `role`, clearing the media it excludes. */
+  /** Clears the media the clip excludes. */
   useAsConditioningClip: (item: GalleryVideoItem, role: VideoConditioningRole) => void;
 }
 
 const EMPTY_WIDGET_VALUES: Record<string, unknown> = {};
+/** Per stage (server, then closed projects), before asking instead: the user is waiting on a click. */
+const UNCONFIRMED_DELETION_CHECK_TIMEOUT_MS = 3_000;
+const PENDING_CHECK_NOTICE_DELAY_MS = 400;
 
-/**
- * Selected as booleans so Video panel edits re-render action consumers only when an answer flips (the workbench
- * selector compares shallowly). The cache skips re-normalizing video values that have not changed since the last
- * store update.
- */
+/** Items being checked, asked about or deleted, per account, shared by every deleting surface. */
+const deletionsInFlight = new WeakMap<AccountScope, Set<GalleryItemKey>>();
+
+const claimDeletion = (items: readonly GalleryItemRef[]): (() => void) | null => {
+  const owner = captureAccountScope();
+  const claimed = deletionsInFlight.get(owner) ?? new Set<GalleryItemKey>();
+  const keys = items.map(toGalleryItemKey);
+
+  if (keys.some((key) => claimed.has(key))) {
+    return null;
+  }
+
+  deletionsInFlight.set(owner, claimed);
+  keys.forEach((key) => claimed.add(key));
+
+  return () => keys.forEach((key) => claimed.delete(key));
+};
+
+/** One notice for all concurrent silent-deletion checks, dismissed only when the last one ends. */
+const PENDING_CHECK_NOTICE_ID = 'gallery-deletion-usage-check';
+let pendingChecks = 0;
+
+/** The release is safe to call more than once. */
+const holdPendingCheckNotice = (title: string): (() => void) => {
+  pendingChecks += 1;
+  const timer = setTimeout(() => {
+    toaster.create({ duration: Number.POSITIVE_INFINITY, id: PENDING_CHECK_NOTICE_ID, title, type: 'loading' });
+  }, PENDING_CHECK_NOTICE_DELAY_MS);
+  let released = false;
+
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    clearTimeout(timer);
+    pendingChecks -= 1;
+    if (pendingChecks === 0) {
+      toaster.dismiss(PENDING_CHECK_NOTICE_ID);
+    }
+  };
+};
+
+/** Booleans so Video panel edits re-render consumers only when an answer flips (the selector compares shallowly). */
 const createVideoPlacementRoomSelector = (models: readonly ModelConfig[], projectId: string | undefined) => {
   let lastValues: Record<string, unknown> | null = null;
   let lastResult: VideoPlacementRoom = { conditioningAudio: false, conditioningVideo: false, referenceVideo: false };
@@ -172,7 +212,6 @@ const createVideoPlacementRoomSelector = (models: readonly ModelConfig[], projec
   };
 };
 
-// The server's own words for a refusal (an item on someone else's board, say), not its JSON body.
 const toErrorMessage = (error: unknown): string =>
   getApiErrorMessage(error, error instanceof Error ? error.message : String(error));
 
@@ -204,13 +243,14 @@ export const useImageActions = ({
   generateValues: Record<string, unknown>;
   getItemActionContext?: () => GalleryItemActionContext | null;
   projectId?: string;
-  /** Called after a successful deletion so the host can select a neighboring image. */
   onImagesDeleted?: (imageNames: string[]) => void;
   requestDeletionConfirmation: RequestDeletionConfirmation;
 }): ImageActions => {
   const openWorkbenchWidget = useOpenWorkbenchWidget();
+  const revealLayerProperties = useRevealLayerProperties();
   const commands = useWorkbenchCommands();
   const { gallery, generation, notifications } = commands;
+  const notify = useNotify();
   const queries = useWorkbenchQueries();
   const queryClient = useQueryClient();
   const { t } = useTranslation();
@@ -218,19 +258,20 @@ export const useImageActions = ({
   const models = useModelsSelector((snapshot) => snapshot.models);
   const supportedModels = useMemo(() => models.filter(isSupportedGenerateModel), [models]);
   const vaeModels = useMemo(() => models.filter(isVaeModelConfig).map((model) => model as VaeModelConfig), [models]);
-  // Both read architecture policy, so they are read inside the capability store's selector: memoised
-  // on the project alone they would keep the answer given before the table arrived.
+  // Read inside the selector: memoised on the project alone they would keep the answer from before policy arrived.
   const { canUseAsReferenceImage, currentGenerateValues } = useExternalStoreSelector(
     subscribeArchitectureCapabilities,
     getArchitectureCapabilitiesSnapshot,
     useCallback(() => {
-      const values = getCurrentGenerateValues({ generateValues, supportedModels });
+      const values = getCurrentGenerateValues({ generateValues, models, supportedModels });
 
       return {
-        canUseAsReferenceImage: Boolean(values && values.referenceImages.length < getMaxReferenceImages(values.model)),
+        canUseAsReferenceImage: Boolean(
+          values && getReferenceImageRoom(values.model, values, values.referenceImages).free > 0
+        ),
         currentGenerateValues: values,
       };
-    }, [generateValues, supportedModels])
+    }, [generateValues, models, supportedModels])
   );
 
   const selectVideoPlacementRoom = useMemo(
@@ -249,7 +290,6 @@ export const useImageActions = ({
     void ensureModelsLoaded();
   });
 
-  // Selection-independent, so callers can hand it to every thumbnail without re-rendering them per selection.
   const selectForCompare = useCallback(
     (image: GalleryImage) => gallery.setCompareImage(image, projectId),
     [gallery, projectId]
@@ -267,7 +307,9 @@ export const useImageActions = ({
     const getBoardName = (boardId: string) => {
       const board = boards.find((board) => board.id === boardId);
 
-      return board ? getGalleryBoardLabel(board, t) : t('widgets.gallery.uncategorized');
+      return board
+        ? getGalleryBoardLabel(board, t)
+        : t(boardId === 'none' ? 'widgets.gallery.uncategorized' : 'widgets.gallery.unknownBoard');
     };
     const getLatestProject = () => {
       const snapshot = queries.getSnapshot();
@@ -277,12 +319,11 @@ export const useImageActions = ({
     const getLatestWidgetValues = (widgetId: 'gallery' | 'generate' | 'video') => {
       const project = getLatestProject();
 
-      return project ? getProjectWidgetValues(project, widgetId) : {};
+      return getResolvedProjectWidgetValues(project, widgetId, queries.getSnapshot().scopedDefaults);
     };
     const getLatestGenerateValues = () => getLatestWidgetValues('generate');
     const getLatestVideoValues = () => getLatestWidgetValues('video');
-    // The persisted selection, primary and members, as one comparable key: a host's action context only sees
-    // loaded items, so it cannot tell a cleared selection from one moved to an item it has not loaded.
+    // A host sees only loaded items, so it cannot tell a cleared selection from one moved to an unloaded item.
     const getPersistedGallerySelectionKey = (): string => {
       const values = getLatestWidgetValues('gallery');
 
@@ -291,12 +332,11 @@ export const useImageActions = ({
         getPersistedSelectedGalleryItemKeys(values),
       ]);
     };
-    // Snapshot deletion-sensitive widget values across all projects; cache rollback cannot restore them. Diff
-    // before/after values for conflict-safe restoration.
+    // Cache rollback cannot restore deletion-sensitive widget values, so snapshot them across all projects.
     const applyGalleryItemRemoval = (itemKeys: GalleryItemKey[]): GalleryWidgetKeySnapshotEntry[] => {
       const before = captureGalleryWidgetKeyValues(queries.getSnapshot().projects);
 
-      gallery.removeItems(itemKeys);
+      gallery.removeItems(itemKeys, { keepComparisonForSuccessor: true, projectId });
 
       return diffGalleryWidgetKeyValues(before, queries.getSnapshot().projects);
     };
@@ -304,8 +344,7 @@ export const useImageActions = ({
       const patches = selectRestorableGalleryWidgetPatches(entries, queries.getSnapshot().projects);
 
       for (const patch of patches) {
-        // Restore exact prior values as a CAS-guarded system patch; widget patches are not undoable, and
-        // user-origin patches would auto-route.
+        // CAS-guarded system patch: widget patches are not undoable, and user-origin patches would auto-route.
         commands.widgets.patchValues(patch.widgetId, patch.values, patch.projectId, 'system');
       }
     };
@@ -313,7 +352,8 @@ export const useImageActions = ({
       action: 'delete' | 'move' | 'star' | 'unstar',
       requestedCount: number,
       result: GalleryItemMutationResult,
-      boardId?: string
+      boardId?: string,
+      onUndo?: (() => void) | null
     ) => {
       if (result.failed.length > 0) {
         recordError(
@@ -329,17 +369,22 @@ export const useImageActions = ({
         return;
       }
 
-      recordSuccess(
-        t(`widgets.gallery.itemActions.${action}.success`, {
-          board: boardId ? getBoardName(boardId) : undefined,
-          count: result.succeeded.length,
-        })
-      );
+      const title = t(`widgets.gallery.itemActions.${action}.success`, {
+        board: boardId ? getBoardName(boardId) : undefined,
+        count: result.succeeded.length,
+      });
+
+      if (onUndo) {
+        notify.undoable(title, { onUndo, projectId });
+      } else {
+        recordSuccess(title);
+      }
     };
     const runItemMutation = async ({
       action,
       applyConfirmed,
       boardId,
+      getUndo,
       mutate,
       requested,
       rollback,
@@ -347,10 +392,10 @@ export const useImageActions = ({
       action: 'delete' | 'move' | 'star' | 'unstar';
       applyConfirmed: (result: GalleryItemMutationResult, signal: AbortSignal) => Promise<void> | void;
       boardId?: string;
+      getUndo?: (succeeded: readonly GalleryItemRef[]) => (() => void) | null;
       mutate: (signal: AbortSignal) => Promise<GalleryItemMutationResult>;
       requested: GalleryItemRef[];
-      /** Undo the optimistic apply. Runs once, only when the account scope that requested
-       *  it is still current, before the (likely also-failing) trailing invalidation. */
+      /** Runs once, only while the requesting account scope is current, before the trailing invalidation. */
       rollback?: () => void;
     }): Promise<void> => {
       const owner = captureAccountScope();
@@ -364,7 +409,6 @@ export const useImageActions = ({
         await applyConfirmed(result, owner.signal);
       } catch (caught: unknown) {
         error = caught;
-        // Roll back total failures immediately; an offline mutation often means invalidation also fails.
         if (isAccountScopeCurrent(owner)) {
           rollback?.();
         }
@@ -389,11 +433,16 @@ export const useImageActions = ({
         return;
       }
 
-      reportMutationOutcome(action, requested.length, result, boardId);
+      reportMutationOutcome(
+        action,
+        requested.length,
+        result,
+        boardId,
+        result.failed.length === 0 ? getUndo?.(result.succeeded) : null
+      );
     };
     const deleteItemsConfirmed = (items: GalleryItemRef[]): Promise<void> => {
-      // Capture successor context before optimistic removal. Any rejected items restore the widget snapshot; the
-      // confirmed removals then apply again.
+      // Capture successor context before optimistic removal.
       const deletionContext = getItemActionContext?.() ?? null;
       let orderedRefs: GalleryItemRef[] | null = null;
       const isDeletionContextCurrent = (): boolean => {
@@ -403,9 +452,7 @@ export const useImageActions = ({
 
         const current = getItemActionContext();
 
-        // The optimistic removal below clears the deleted primary from the host's selection, so the selection is
-        // still this deletion's while the store holds what that removal (or restoring rejected items) left;
-        // anything selected since, loaded by the host or not, makes the successor stale.
+        // Anything selected since this deletion's optimistic removal, loaded or not, makes the successor stale.
         return Boolean(
           current &&
           current.filterIdentity === deletionContext.filterIdentity &&
@@ -417,8 +464,7 @@ export const useImageActions = ({
         kind: 'delete',
         result: { failed: [], succeeded: items },
       });
-      // Guard cache rollback shared by partial/total failures so an exception after partial restoration cannot
-      // roll it back twice.
+      // Shared by partial and total failures so cache rollback cannot run twice.
       let cachesRolledBack = false;
       const rollbackCachesOnce = () => {
         if (cachesRolledBack) {
@@ -428,7 +474,7 @@ export const useImageActions = ({
         cachesRolledBack = true;
         rollbackCaches();
       };
-      // Once backend-confirmed deletion starts applying, later callback failures must not restore deleted items.
+      // Once confirmed deletion starts applying, later callback failures must not restore deleted items.
       let confirmedApplied = false;
       const galleryWidgetSnapshot = applyGalleryItemRemoval(items.map(toGalleryItemKey));
       let selectionAfterRemoval = getPersistedGallerySelectionKey();
@@ -436,11 +482,9 @@ export const useImageActions = ({
       return runItemMutation({
         action: 'delete',
         applyConfirmed: async (result, signal) => {
-          // A rejected request reports its items as failed rather than throwing. Those items remain, so restore what
-          // the optimistic removal cleared; confirmed removals are applied again below.
+          // Rejected items remain, so restore what the optimistic removal cleared; confirmed removals reapply below.
           if (result.failed.length > 0) {
-            // Restoring changes the persisted selection the successor fence compares against: adopt it only when
-            // the selection was still this deletion's, so a choice made meanwhile still wins.
+            // Adopt the restored selection only when it was still this deletion's, so a choice made meanwhile wins.
             const wasCurrent = isDeletionContextCurrent();
 
             rollbackCachesOnce();
@@ -485,22 +529,22 @@ export const useImageActions = ({
           }
 
           confirmedApplied = true;
-          // Without a rollback the optimistic patch already lowered every page's total; only pages refetched since
-          // still count the deleted items.
+          // Without a rollback the optimistic patch already lowered page totals; only pages refetched since count them.
           patchGalleryItemCaches(
             queryClient,
             { kind: 'delete', result },
             { totals: cachesRolledBack ? 'listing' : 'holder' }
           );
-          gallery.removeItems(result.succeeded.map(toGalleryItemKey));
+          gallery.removeItems(result.succeeded.map(toGalleryItemKey), {
+            keepComparisonForSuccessor: successor !== null,
+            projectId,
+          });
           if (successor) {
             const failedKeys = new Set(result.failed.map(toGalleryItemKey));
             const retainedFailedKeys = items
               .filter((item) => failedKeys.has(toGalleryItemKey(item)))
               .map(toGalleryItemKey);
-            // The successor was chosen from the host's own list, so it is
-            // stamped the way the host would stamp it — in the window it
-            // came from, not the grid's.
+            // Stamp the successor in the window it came from, as the host would, not the grid's.
             const selectionPage = deletionContext?.getItemSelectionPage?.(successor);
 
             if (retainedFailedKeys.length > 0) {
@@ -545,36 +589,186 @@ export const useImageActions = ({
         },
       });
     };
-    const deleteItems: ImageActions['deleteItems'] = (items, options) => {
-      const project = projectId ? queries.getProject(projectId) : queries.getSnapshot().activeProject;
-      const usage = project ? collectMediaUsage(project, items) : [];
+    const deleteItems: ImageActions['deleteItems'] = async (items, options) => {
+      // Drop a repeated Delete for claimed items: running it again would delete twice and report a refused failure.
+      const release = claimDeletion(items);
 
-      // Media the project still uses is always confirmed: the opt-out covers routine deletions, not ones that
-      // leave authored work pointing at nothing.
-      return confirmImageDeletion || usage.length > 0
-        ? requestDeletionConfirmation(items, () => deleteItemsConfirmed(items), options?.returnFocus, usage)
-        : deleteItemsConfirmed(items);
+      if (!release) {
+        return;
+      }
+
+      const usageHost: MediaUsageHost = {
+        getLoadedProjects: () => queries.getSnapshot().projects,
+        getSyncBase: (targetProjectId) => getProjectSyncSnapshot().projects[targetProjectId],
+        openProjectId: projectId ?? queries.getSnapshot().activeProject.id,
+      };
+      const request = { kind: 'items', refs: items } as const;
+      const checkUsage = (signal: AbortSignal) =>
+        import('./mediaUsageReport').then(({ resolveMediaUsage }) => resolveMediaUsage(request, usageHost, { signal }));
+      // Only one visible item may skip confirmation: a batch or off-screen delete always names what goes.
+      const canSkipFutureConfirmations = items.length === 1 && options?.targetsOffScreen !== true;
+      const confirm = (usage?: GalleryMediaUsageReport) =>
+        requestDeletionConfirmation(items, () => deleteItemsConfirmed(items), {
+          canSkipFutureConfirmations,
+          checkUsage,
+          returnFocus: options?.returnFocus,
+          usage,
+        });
+
+      try {
+        if (confirmImageDeletion || !canSkipFutureConfirmations) {
+          return await confirm();
+        }
+
+        // Without routine confirmation one visible item goes silently only once the check finds it unused in time.
+        const owner = captureAccountScope();
+        const releaseNotice = holdPendingCheckNotice(t('widgets.gallery.deleteInUse.checking'));
+        let usage: GalleryMediaUsageReport | undefined;
+        let isUnused = false;
+        let checkFailed = false;
+
+        try {
+          const [{ isUsedInLoadedProjects, resolveMediaUsage }, { isGalleryMediaUnused }] = await Promise.all([
+            import('./mediaUsageReport'),
+            import('@features/gallery/mediaUsage'),
+          ]);
+          const report = await resolveMediaUsage(request, usageHost, {
+            projectReadsTimeoutMs: UNCONFIRMED_DELETION_CHECK_TIMEOUT_MS,
+            serverTimeoutMs: UNCONFIRMED_DELETION_CHECK_TIMEOUT_MS,
+          });
+
+          if (!isGalleryMediaUnused(report)) {
+            usage = report;
+          } else {
+            // The answer can be seconds old: a use added in this tab since still asks.
+            isUnused = !isUsedInLoadedProjects(items, usageHost);
+          }
+        } catch {
+          checkFailed = true;
+        } finally {
+          releaseNotice();
+        }
+
+        if (checkFailed) {
+          // The resolver rejects only on an account change; the deletion belonged to the previous account.
+          return isAccountScopeCurrent(owner) ? await confirm() : undefined;
+        }
+
+        return isUnused ? await deleteItemsConfirmed(items) : await confirm(usage);
+      } finally {
+        release();
+      }
     };
-    const moveItemsToBoard = (items: GalleryItemRef[], boardId: string): Promise<void> => {
-      // On partial move failure, restore then reapply confirmed items. Capture prior boards from cache and store,
-      // preferring cache; invalidation reconciles conflicts.
-      const previousBoardIds = new Map<GalleryItemKey, string>(
-        [...collectGalleryStoreKnownItemFields(queries.getSnapshot().projects, items)].map(([key, fields]) => [
+    const groupByPrior = <Value>(
+      refs: readonly GalleryItemRef[],
+      getPrior: (key: GalleryItemKey) => Value | undefined
+    ): Map<Value, GalleryItemRef[]> => {
+      const groups = new Map<Value, GalleryItemRef[]>();
+
+      for (const ref of refs) {
+        const prior = getPrior(toGalleryItemKey(ref));
+
+        if (prior === undefined) {
+          continue;
+        }
+
+        const group = groups.get(prior);
+
+        if (group) {
+          group.push(ref);
+        } else {
+          groups.set(prior, [ref]);
+        }
+      }
+
+      return groups;
+    };
+    // Prefer cache over store; invalidation reconciles conflicts.
+    const readKnownBoardIds = (refs: readonly GalleryItemRef[]): Map<GalleryItemKey, string> => {
+      const boardIds = new Map<GalleryItemKey, string>(
+        [...collectGalleryStoreKnownItemFields(queries.getSnapshot().projects, refs)].map(([key, fields]) => [
           key,
           fields.boardId,
         ])
       );
 
-      for (const [key, cachedBoardId] of getGalleryItemBoardIdsFromCaches(queryClient, items)) {
-        previousBoardIds.set(key, cachedBoardId);
+      for (const [key, cachedBoardId] of getGalleryItemBoardIdsFromCaches(queryClient, refs)) {
+        boardIds.set(key, cachedBoardId);
       }
+
+      return boardIds;
+    };
+    const readKnownStarred = (refs: readonly GalleryItemRef[]): Map<GalleryItemKey, boolean> => {
+      const starred = new Map<GalleryItemKey, boolean>(
+        [...collectGalleryStoreKnownItemFields(queries.getSnapshot().projects, refs)].map(([key, fields]) => [
+          key,
+          fields.starred,
+        ])
+      );
+
+      for (const [key, cachedStarred] of getGalleryItemStarredFromCaches(queryClient, refs)) {
+        starred.set(key, cachedStarred);
+      }
+
+      return starred;
+    };
+    /** Undo reverts only items still holding this action's value, so a later move or star wins. */
+    const getGalleryItemUndo = <Value>({
+      getCurrent,
+      painted,
+      previous,
+      revert,
+      succeeded,
+    }: {
+      getCurrent: (refs: readonly GalleryItemRef[]) => ReadonlyMap<GalleryItemKey, Value>;
+      painted: Value;
+      previous: ReadonlyMap<GalleryItemKey, Value>;
+      revert: (refs: GalleryItemRef[], prior: Value) => void;
+      succeeded: readonly GalleryItemRef[];
+    }): (() => void) | null => {
+      const changed = succeeded.filter((ref) => previous.get(toGalleryItemKey(ref)) !== painted);
+      const groups = groupByPrior(changed, (key) => previous.get(key));
+
+      if (groups.size === 0) {
+        return null;
+      }
+
+      return () => {
+        const restorable = [...groups.values()].flat();
+        const current = getCurrent(restorable);
+        const unchanged = new Set(
+          selectItemKeysUnchangedSince(restorable.map(toGalleryItemKey), painted, (key) => current.get(key))
+        );
+        let restored = 0;
+
+        for (const [prior, refs] of groups) {
+          const kept = refs.filter((ref) => unchanged.has(toGalleryItemKey(ref)));
+
+          if (kept.length > 0) {
+            restored += kept.length;
+            revert(kept, prior);
+          }
+        }
+
+        if (restored < changed.length) {
+          notifications.add({
+            kind: 'info',
+            title:
+              restored === 0
+                ? t('widgets.gallery.itemActions.undoStale.none', { count: changed.length })
+                : t('widgets.gallery.itemActions.undoStale.partial', { count: changed.length, restored }),
+          });
+        }
+      };
+    };
+    const moveItemsToBoard = (items: GalleryItemRef[], boardId: string, offerUndo = true): Promise<void> => {
+      const previousBoardIds = readKnownBoardIds(items);
 
       const rollbackCaches = patchGalleryItemCaches(queryClient, {
         boardId,
         kind: 'move',
         result: { failed: [], succeeded: items },
       });
-      // Partial and total failure paths share rollback; guard against applying it twice.
       let cachesRolledBack = false;
       const rollbackCachesOnce = () => {
         if (cachesRolledBack) {
@@ -584,8 +778,7 @@ export const useImageActions = ({
         cachesRolledBack = true;
         rollbackCaches();
       };
-      // Restore store boards only while they still match this move's optimistic board; group by prior board to
-      // preserve concurrent moves.
+      // Restore only boards still at this move's optimistic value, grouped by prior board, so concurrent moves survive.
       const restorePreviousBoardIds = () => {
         const currentStoreBoardIds = collectGalleryStoreKnownItemFields(queries.getSnapshot().projects, items);
         const safeKeys = new Set(
@@ -635,6 +828,16 @@ export const useImageActions = ({
           }
         },
         boardId,
+        getUndo: (succeeded) =>
+          offerUndo
+            ? getGalleryItemUndo({
+                getCurrent: readKnownBoardIds,
+                painted: boardId,
+                previous: previousBoardIds,
+                revert: (refs, previousBoardId) => void moveItemsToBoard(refs, previousBoardId, false),
+                succeeded,
+              })
+            : null,
         mutate: (signal) => galleryItemOrganization.moveToBoard(items, boardId, signal),
         requested: items,
         rollback: () => {
@@ -650,19 +853,9 @@ export const useImageActions = ({
 
       gallery.patchItems(keys, { starred });
     };
-    const setItemsStarred = (items: GalleryItemRef[], starred: boolean): Promise<void> => {
-      // Cache star changes move items between listing partitions and need snapshot/CAS rollback. Store restoration
-      // uses each actual prior flag, never blanket inversion.
-      const previousStarred = new Map<GalleryItemKey, boolean>(
-        [...collectGalleryStoreKnownItemFields(queries.getSnapshot().projects, items)].map(([key, fields]) => [
-          key,
-          fields.starred,
-        ])
-      );
-
-      for (const [key, cachedStarred] of getGalleryItemStarredFromCaches(queryClient, items)) {
-        previousStarred.set(key, cachedStarred);
-      }
+    const setItemsStarred = (items: GalleryItemRef[], starred: boolean, offerUndo = true): Promise<void> => {
+      // Star changes move items between listing partitions; restore each actual prior flag, never a blanket inversion.
+      const previousStarred = readKnownStarred(items);
 
       let rollbackCaches: (() => void) | null = patchGalleryItemCaches(queryClient, {
         kind: 'star',
@@ -678,8 +871,6 @@ export const useImageActions = ({
 
       return runItemMutation({
         action: starred ? 'star' : 'unstar',
-        // Rejected refs must reappear where they were, so restore the
-        // snapshot and re-apply only the confirmed ones.
         applyConfirmed: (result) => {
           if (result.failed.length === 0) {
             return;
@@ -693,10 +884,19 @@ export const useImageActions = ({
           });
           patchStarredStoreOnly(result.failed.map(toGalleryItemKey), !starred);
         },
+        getUndo: (succeeded) =>
+          offerUndo
+            ? getGalleryItemUndo({
+                getCurrent: readKnownStarred,
+                painted: starred,
+                previous: previousStarred,
+                revert: (refs, prior) => void setItemsStarred(refs, prior, false),
+                succeeded,
+              })
+            : null,
         mutate: (signal) => galleryItemOrganization.setStarred(items, starred, signal),
         requested: items,
-        // Restore known prior flags only where this action's painted value remains; cache rollback restores its
-        // own snapshot.
+        // Restore prior flags only where this action's painted value remains.
         rollback: () => {
           rollbackCachesOnce();
 
@@ -755,25 +955,38 @@ export const useImageActions = ({
       const loadedByKey = new Map(loadedItems.map((item) => [toGalleryItemKey(item), item]));
       const imageNames = items.filter((item) => item.kind === 'image').map((item) => item.name);
       const videoRefs = items.filter((item) => item.kind === 'video');
+      const archiveCount = Math.ceil(imageNames.length / GALLERY_REQUEST_MAX_NAMES);
       let failedCount = 0;
+      let savedFileCount = 0;
       let succeededCount = 0;
 
-      if (imageNames.length > 0) {
+      if (archiveCount > 1) {
+        notifications.add({
+          kind: 'info',
+          message: t('widgets.gallery.itemActions.download.preparingArchives', { count: archiveCount }),
+          title: t('widgets.gallery.preparingDownload'),
+        });
+      }
+
+      for (let offset = 0; offset < imageNames.length; offset += GALLERY_REQUEST_MAX_NAMES) {
+        const archiveNames = imageNames.slice(offset, offset + GALLERY_REQUEST_MAX_NAMES);
+
         try {
           const { blob, fileName } = await galleryTransfers.downloadArchive({
-            imageNames,
+            imageNames: archiveNames,
             signal: owner.signal,
           });
 
           assertAccountScopeCurrent(owner);
           downloadBlob(blob, fileName);
-          succeededCount += imageNames.length;
+          savedFileCount += 1;
+          succeededCount += archiveNames.length;
         } catch {
           if (!isAccountScopeCurrent(owner)) {
             return;
           }
 
-          failedCount += imageNames.length;
+          failedCount += archiveNames.length;
         }
       }
 
@@ -791,6 +1004,7 @@ export const useImageActions = ({
 
           assertAccountScopeCurrent(owner);
           downloadBlob(blob, item.name);
+          savedFileCount += 1;
           succeededCount += 1;
         } catch {
           if (!isAccountScopeCurrent(owner)) {
@@ -813,9 +1027,9 @@ export const useImageActions = ({
         );
       } else {
         recordSuccess(
-          t('widgets.gallery.itemActions.download.success', {
-            count: succeededCount,
-          })
+          archiveCount > 1
+            ? t('widgets.gallery.itemActions.download.successArchives', { count: savedFileCount })
+            : t('widgets.gallery.itemActions.download.success', { count: succeededCount })
         );
       }
     };
@@ -824,7 +1038,7 @@ export const useImageActions = ({
       metadata: GalleryImageMetadata | null
     ): ImageRecallCapabilities => {
       if (!currentGenerateValues) {
-        return EMPTY_IMAGE_RECALL_CAPABILITIES;
+        return { ...EMPTY_IMAGE_RECALL_CAPABILITIES, workflow: image.hasWorkflow === true };
       }
 
       return getImageRecallCapabilities({
@@ -898,43 +1112,92 @@ export const useImageActions = ({
         }
       },
       downloadImages: (imageNames) => downloadItems(imageNames.map((name) => ({ kind: 'image', name }))),
-      getImageRecallCapabilities: async (image, signal) => {
+      generatePbrMaps: async (image) => {
         const owner = captureAccountScope();
-        const requestSignal = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
-        // Grid listings do not say whether an image embeds a workflow; images that
-        // came through the record endpoints already do.
-        const hasWorkflow =
-          image.hasWorkflow !== undefined
-            ? Promise.resolve(image.hasWorkflow)
-            : galleryImages
-                .resolve(image.imageName, requestSignal)
-                .then((record) => record.hasWorkflow === true)
-                .catch(() => false);
+        const galleryValues = getLatestWidgetValues('gallery');
+        let submission: UtilityGraphSubmission;
+        const reportFailure = (error: unknown) => {
+          const message = toErrorMessage(error);
 
-        if (!currentGenerateValues) {
-          return { ...EMPTY_IMAGE_RECALL_CAPABILITIES, workflow: await hasWorkflow };
-        }
+          createLogger({ area: 'image-actions', namespace: 'gallery', projectId }, { owner }).error({ error, message });
+          notifications.add({ kind: 'error', message, title: t('widgets.gallery.itemActions.pbrMaps.failed') });
+        };
 
         try {
-          const [metadata, workflow] = await Promise.all([
-            galleryImages.metadata(image.imageName, requestSignal),
-            hasWorkflow,
-          ]);
+          const pendingBoards = ensureGalleryBoardDestinations(queryClient);
 
-          assertAccountScopeCurrent(owner);
-          return deriveImageRecallCapabilities({ ...image, hasWorkflow: workflow }, metadata);
-        } catch {
-          if (!isAccountScopeCurrent(owner)) {
-            return EMPTY_IMAGE_RECALL_CAPABILITIES;
+          if (pendingBoards) {
+            await pendingBoards;
           }
+          assertAccountScopeCurrent(owner);
+          const boardId = getGalleryAutoAddBoardId(galleryValues, (id) => canAddToCachedGalleryBoard(id, queryClient));
 
-          return {
-            ...EMPTY_IMAGE_RECALL_CAPABILITIES,
-            dimensions:
-              Number.isFinite(image.width) && image.width >= 64 && Number.isFinite(image.height) && image.height >= 64,
-            workflow: await hasWorkflow,
-          };
+          // Ahead of queued generations, as the legacy action was; the account signal ends the watch.
+          submission = await submitUtilityGraph({
+            graph: buildPbrMapsGraph({ boardId, imageName: image.imageName }),
+            hub: socketHub,
+            prepend: true,
+            signal: owner.signal,
+          });
+        } catch (error: unknown) {
+          if (isAccountScopeCurrent(owner)) {
+            void invalidateGalleryBoardDestinations(queryClient, owner);
+            reportFailure(error);
+          }
+          return;
         }
+
+        // Attach settlement before anything can throw, so an aborted watch never rejects unobserved.
+        void submission.settled.then(
+          () => {
+            if (!isAccountScopeCurrent(owner)) {
+              return;
+            }
+
+            void invalidateGallery(queryClient, owner);
+            recordSuccess(
+              t('widgets.gallery.itemActions.pbrMaps.completed'),
+              t('widgets.gallery.itemActions.pbrMaps.completedMessage', { name: image.imageName })
+            );
+          },
+          (error: unknown) => {
+            if (!isAccountScopeCurrent(owner)) {
+              return;
+            }
+            if (error instanceof UtilityQueueError && error.reason === 'canceled') {
+              notifications.add({
+                kind: 'info',
+                message: t('widgets.gallery.itemActions.pbrMaps.canceledMessage', { name: image.imageName }),
+                title: t('widgets.gallery.itemActions.pbrMaps.canceled'),
+              });
+              return;
+            }
+            // Gone without a terminal event (cleared or pruned while offline), so the gallery may hold its maps.
+            if (error instanceof UtilityQueueError && error.reason === 'removed') {
+              void invalidateGallery(queryClient, owner);
+              notifications.add({
+                kind: 'info',
+                message: t('widgets.gallery.itemActions.pbrMaps.removedMessage', { name: image.imageName }),
+                title: t('widgets.gallery.itemActions.pbrMaps.removed'),
+              });
+              return;
+            }
+            // An abort only ends the watch; the backend item keeps running.
+            if (!(error instanceof UtilityQueueError && error.reason === 'aborted')) {
+              void invalidateGalleryBoardDestinations(queryClient, owner);
+              reportFailure(error);
+            }
+          }
+        );
+
+        if (!isAccountScopeCurrent(owner)) {
+          return;
+        }
+
+        recordSuccess(
+          t('widgets.gallery.itemActions.pbrMaps.queued'),
+          t('widgets.gallery.itemActions.pbrMaps.queuedMessage', { name: image.imageName })
+        );
       },
       loadImageWorkflow: (image) =>
         executeLoadMediaWorkflow({
@@ -945,35 +1208,6 @@ export const useImageActions = ({
             openWorkbenchWidget('workflow', { preferredRegions: ['center'], requireCenterView: true }).ok,
           t,
         }),
-      getVideoRecallCapabilities: async (item, signal) => {
-        const owner = captureAccountScope();
-
-        try {
-          const requestSignal = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
-          const metadata = await galleryVideos.metadata(item.name, requestSignal);
-
-          assertAccountScopeCurrent(owner);
-          return deriveVideoRecallCapabilitiesFromMetadata(metadata);
-        } catch {
-          return EMPTY_VIDEO_RECALL_CAPABILITIES;
-        }
-      },
-      hasVideoWorkflow: async (item, signal) => {
-        if (item.hasWorkflow !== undefined) {
-          return item.hasWorkflow;
-        }
-
-        const owner = captureAccountScope();
-
-        try {
-          const requestSignal = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
-          const record = await galleryItems.resolve({ kind: 'video', name: item.name }, requestSignal);
-
-          return record.kind === 'video' && record.hasWorkflow === true;
-        } catch {
-          return false;
-        }
-      },
       loadVideoWorkflow: (item) =>
         executeLoadMediaWorkflow({
           isProjectActive: () => !projectId || queries.isActiveProject(projectId),
@@ -992,9 +1226,10 @@ export const useImageActions = ({
           kind,
           models,
           projectId,
+          queryClient,
+          t,
         });
 
-        // The value patch auto-routes invocation; the caller reveals the widget.
         if (isAccountScopeCurrent(owner) && didRecall && (!projectId || queries.isActiveProject(projectId))) {
           openWorkbenchWidget('video', { preferredRegions: ['left'] });
         }
@@ -1003,7 +1238,7 @@ export const useImageActions = ({
         const owner = captureAccountScope();
 
         try {
-          const metadata = await galleryImages.metadata(image.imageName, owner.signal);
+          const metadata = await fetchGalleryImageMetadata(queryClient, owner, image.imageName);
 
           assertAccountScopeCurrent(owner);
 
@@ -1037,13 +1272,20 @@ export const useImageActions = ({
         const owner = captureAccountScope();
         const didRecall = await executeImageRecall({
           commands,
-          generateValues,
+          canvasTarget: projectId
+            ? {
+                commands,
+                projectId,
+                getProject: () => (queries.isActiveProject(projectId) ? (getLatestProject() ?? null) : null),
+              }
+            : undefined,
           getGenerateValues: getLatestGenerateValues,
           image,
           isCanvasFrame: getLatestProject()?.invocation.sourceId === 'canvas',
           kind,
           models,
           projectId,
+          queryClient,
           t,
         });
 
@@ -1131,6 +1373,45 @@ export const useImageActions = ({
           });
         }
       },
+      sendImageAsControl: async (image) => {
+        const owner = captureAccountScope();
+
+        try {
+          const targetProjectId = projectId ?? queries.getSnapshot().activeProject.id;
+          const project = queries.getProject(targetProjectId);
+          const result = project
+            ? await sendGalleryImageAsControl({
+                applyCanvasMutation: commands.canvas.apply,
+                engine: getCanvasEngine(project.id) ?? null,
+                getProject: queries.getProject,
+                image,
+                isActiveProject: queries.isActiveProject,
+                project,
+              })
+            : ({ status: 'stale-project' } as const);
+
+          assertAccountScopeCurrent(owner);
+          const notice = getSendAsControlNotice(result);
+          notifications.add({ kind: notice.kind, title: t(notice.titleKey, notice.options ?? {}) });
+
+          if ((result.status === 'filled' || result.status === 'created') && queries.isActiveProject(targetProjectId)) {
+            // No trigger to return focus to, so the Canvas takes it.
+            openWorkbenchWidget('canvas', { preferredRegions: ['center'], requireCenterView: true });
+            revealLayerProperties(result.layerId);
+          }
+        } catch (error: unknown) {
+          if (!isAccountScopeCurrent(owner)) {
+            return;
+          }
+
+          recordCanvasImportError({
+            error,
+            localizedMessage: t('widgets.canvas.import.failed'),
+            notifications,
+            projectId,
+          });
+        }
+      },
       setImagesStarred: (imageNames, starred) =>
         setItemsStarred(
           imageNames.map((name) => ({ kind: 'image', name })),
@@ -1165,7 +1446,7 @@ export const useImageActions = ({
       useAsReferenceVideo: (item) => {
         const placement = appendReferenceVideo({ models, video: item, videoValues: getLatestVideoValues() });
 
-        // The menu offers this only when there is room; a race can still fill the last slot first.
+        // A race can still fill the last slot first.
         if (placement.status !== 'appended') {
           notifications.add({
             kind: 'info',
@@ -1185,7 +1466,7 @@ export const useImageActions = ({
       useAsConditioningClip: (item, role) => {
         const placement = placeConditioningClip({ models, role, video: item, videoValues: getLatestVideoValues() });
 
-        // The menu offers this only when the model takes the clip; the panel's model can still change first.
+        // The panel's model can still change first.
         if (placement.status !== 'placed') {
           notifications.add({
             kind: 'info',
@@ -1229,17 +1510,18 @@ export const useImageActions = ({
     currentGenerateValues,
     commands,
     gallery,
-    generateValues,
     generation,
     getItemActionContext,
     models,
     notifications,
+    notify,
     onImagesDeleted,
     openWorkbenchWidget,
     projectId,
     queryClient,
     queries,
     requestDeletionConfirmation,
+    revealLayerProperties,
     selectForCompare,
     supportedModels,
     t,

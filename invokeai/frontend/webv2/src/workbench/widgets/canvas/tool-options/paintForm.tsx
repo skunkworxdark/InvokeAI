@@ -1,6 +1,5 @@
 import type {
   ToolFormProps,
-  ToolFooterProps,
   ToolPropertyForm,
   ToolPropertyGroup,
 } from '@workbench/widgets/canvas/tool-presentation/toolFormContracts';
@@ -26,8 +25,8 @@ const usePaintOptions = (engine: ToolFormProps['engine']) => {
   const eraser = useEraserOptions(engine);
   const isEraser = activeTool === 'eraser';
   const options = isEraser ? eraser : brush;
-  // Patch the store's current options: a scrubber drag keeps the handler it started with, so options captured at
-  // its start would undo a size hotkey pressed mid-drag.
+  // Patch the store's current options: a scrubber drag keeps the handler it started with, so options captured at its
+  // start would undo a size hotkey pressed mid-drag.
   const set = useCallback(
     (changes: Partial<typeof options>) => {
       if (isEraser) {
@@ -41,7 +40,7 @@ const usePaintOptions = (engine: ToolFormProps['engine']) => {
   return { defaults: isEraser ? DEFAULT_ERASER_OPTIONS : DEFAULT_BRUSH_OPTIONS, isEraser, options, set };
 };
 
-const PaintPreview = ({ engine }: ToolFooterProps) => {
+const PaintPreview = ({ engine }: ToolFormProps) => {
   const { isEraser, options } = usePaintOptions(engine);
   const pair = useActiveColorPair();
   return (
@@ -103,10 +102,7 @@ const PaintColorSettings = ({ engine }: ToolFormProps) => {
   );
 };
 
-/**
- * Width and opacity are separate pressure responses (opacity also costs a scratch refill per frame). The eraser
- * exposes width only: pressure never modulates erase strength.
- */
+/** Separate pressure responses; the eraser exposes width only, since pressure never modulates erase strength. */
 const PaintDynamicsSettings = ({ engine }: ToolFormProps) => {
   const { t } = useTranslation();
   const { isEraser, options, set } = usePaintOptions(engine);

@@ -75,7 +75,10 @@ class _GenerationDevicePool:
             self._on_release = listener
 
     def set_generation_devices(self, devices: list[torch.device]) -> None:
-        """Register the full set of generation devices (called once at processor startup).
+        """Register the full set of generation devices, replacing those registered before (a borrow in flight is
+        dropped). The session processor's `register_generation_devices` calls it once: from the composition root
+        (`ApiDependencies.initialize`) before the invoker starts any service, or from the processor's `start` when
+        nothing did.
 
         Only GPU devices participate in idle-offload; others are ignored.
         """
@@ -175,6 +178,15 @@ class _GenerationDevicePool:
             return False
         with self._registry_lock:
             return str(TorchDevice.normalize(device)) in self._lent
+
+    def is_lent_off_queue(self, device: torch.device) -> bool:
+        """True while ``device`` is lent to work outside the session queue (:meth:`try_borrow_off_queue`).
+
+        Such work holds the GPU as a session does, but it is background work: it must not stall a session on another
+        GPU (``TorchDevice.runs_session_on``).
+        """
+        with self._registry_lock:
+            return str(TorchDevice.normalize(device)) in self._lent_off_queue
 
     def release_borrow(self, device: torch.device) -> None:
         """Release a device taken by :meth:`try_borrow` or :meth:`try_borrow_off_queue`."""

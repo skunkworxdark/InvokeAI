@@ -8,11 +8,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { ImageResolver, RasterizeDeps } from './types';
 
+import { CanvasImageMissingError, ImageUnavailableError } from './imageRasterizer';
 import { rasterizeSource } from './index';
 
 const imageRef = (imageName: string, width = 32, height = 16): CanvasImageRef => ({ height, imageName, width });
 
-/** A backend whose `createImageBitmap` is a spy returning a closable fake bitmap. */
 const createSpyBackend = () => {
   const stub = createTestStubRasterBackend();
   const createImageBitmap = vi.fn((source: ImageBitmapSource): Promise<ImageBitmap> => {
@@ -33,6 +33,30 @@ const makeDeps = (resolver: ImageResolver, backend: RasterBackend): RasterizeDep
   documentSize: { height: 200, width: 300 },
   resolver,
   store: createLayerCacheStore(backend),
+});
+
+describe('rasterizeSource — image resolution failures', () => {
+  const rasterizeWith = (resolver: ImageResolver, backend = createSpyBackend().backend) =>
+    rasterizeSource({ image: imageRef('cat'), type: 'image' }, makeDeps(resolver, backend));
+
+  it('passes a missing image on as missing, so the layer reads as unreadable', async () => {
+    const missing = new CanvasImageMissingError('cat');
+    await expect(rasterizeWith(() => Promise.reject(missing))).rejects.toBe(missing);
+  });
+
+  it('wraps any other resolver failure as unavailable, keeping the cause', async () => {
+    const outage = new Error('Failed to load canvas image "cat" (503)');
+    const rejection = rasterizeWith(() => Promise.reject(outage));
+    await expect(rejection).rejects.toBeInstanceOf(ImageUnavailableError);
+    await expect(rejection).rejects.toMatchObject({ cause: outage, imageName: 'cat' });
+  });
+
+  it('leaves an image that was fetched but does not decode as a plain failure', async () => {
+    const { backend } = createSpyBackend();
+    const corrupt = new Error('decode failed');
+    backend.createImageBitmap = vi.fn(() => Promise.reject(corrupt));
+    await expect(rasterizeWith(() => Promise.resolve(new Blob()), backend)).rejects.toBe(corrupt);
+  });
 });
 
 describe('rasterizeSource — image', () => {
@@ -78,12 +102,10 @@ describe('rasterizeSource — image', () => {
 
     const [resultA, resultB] = await Promise.all([rasterizeSource(source, deps), rasterizeSource(source, deps)]);
 
-    // Both active rasterizations share one decode; the final release closes it.
     expect(resolver).toHaveBeenCalledTimes(1);
     expect(createImageBitmap).toHaveBeenCalledTimes(1);
     expect(deps.bitmapPool?.byteSize()).toBe(0);
 
-    // Surface sized to the image ref; content rect at the origin.
     expect(resultA.surface.width).toBe(32);
     expect(resultA.surface.height).toBe(16);
     expect(resultA.rect).toEqual({ height: 16, width: 32, x: 0, y: 0 });
@@ -140,7 +162,6 @@ describe('rasterizeSource — paint', () => {
 
     const { rect, surface } = await rasterizeSource({ bitmap: null, type: 'paint' }, deps);
 
-    // Content-sized: an empty paint layer holds no pixels — a zero rect.
     expect(rect).toEqual({ height: 0, width: 0, x: 0, y: 0 });
     expect(surface.width).toBe(0);
     expect(surface.height).toBe(0);
@@ -162,7 +183,6 @@ describe('rasterizeSource — paint', () => {
       deps
     );
 
-    // Sized to the bitmap dims, placed at the persisted offset.
     expect(surface.width).toBe(32);
     expect(surface.height).toBe(16);
     expect(rect).toEqual({ height: 16, width: 32, x: 40, y: 25 });

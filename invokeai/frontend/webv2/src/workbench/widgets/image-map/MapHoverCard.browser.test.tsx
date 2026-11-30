@@ -1,7 +1,9 @@
 import { ChakraProvider } from '@chakra-ui/react';
 import { system } from '@theme/system';
+import i18next from 'i18next';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ getImageLabels: vi.fn() }));
@@ -9,6 +11,12 @@ const mocks = vi.hoisted(() => ({ getImageLabels: vi.fn() }));
 vi.mock('@workbench/image-map/imageLabelCache', () => ({ getImageLabels: mocks.getImageLabels }));
 
 import { MapHoverCard } from './MapHoverCard';
+
+await i18next.use(initReactI18next).init({
+  interpolation: { escapeValue: false },
+  lng: 'en',
+  resources: { en: { translation: await fetch('/locales/en.json').then((response) => response.json()) } },
+});
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -52,7 +60,6 @@ afterEach(async () => {
 
 describe('MapHoverCard', () => {
   it('marks a video with the gallery’s play badge and its duration', async () => {
-    // Identify videos because their still thumbnails otherwise look like images.
     const text = await render({
       clientX: 10,
       clientY: 10,
@@ -89,7 +96,6 @@ describe('MapHoverCard', () => {
     });
 
     expect(mocks.getImageLabels).toHaveBeenCalledWith({ kind: 'video', name: 'clip.mp4' });
-    // Named apart from the cluster's tags.
     expect(text).toContain('Image tags: clip, surf');
   });
 });

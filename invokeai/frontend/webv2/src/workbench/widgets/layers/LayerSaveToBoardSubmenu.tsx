@@ -1,15 +1,14 @@
 import type { GalleryBoard } from '@features/gallery';
 
-import { HStack, Icon, Menu, Portal, ScrollArea, Text } from '@chakra-ui/react';
+import { HStack, Icon, Menu, Portal, Text } from '@chakra-ui/react';
 import { getGalleryBoardLabel, getGallerySettings } from '@features/gallery/contracts';
 import { galleryBoardsOptions, getGalleryListingBoardsQuery } from '@features/gallery/queries';
 import { useHostGalleryBoards } from '@features/gallery/react';
-import { MenuContent } from '@platform/ui/Menu';
 import { MiddleTruncate } from '@platform/ui/MiddleTruncate';
+import { ScrollableMenuContent } from '@platform/ui/ScrollableMenuContent';
 import { useQuery } from '@tanstack/react-query';
 import { GalleryBoardDestinationGroups } from '@workbench/image-actions/GalleryBoardDestinationGroups';
-import { getProjectWidgetValues } from '@workbench/widgetState';
-import { useActiveProjectSelector } from '@workbench/WorkbenchContext';
+import { useWidgetValuesSelector } from '@workbench/WorkbenchContext';
 import { ChevronRightIcon } from 'lucide-react';
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -18,10 +17,7 @@ import type { LayerContextAction, LayerContextBoardChoice } from './layerContext
 
 const SUBMENU_POSITIONING = { placement: 'right-start' } as const;
 
-/**
- * A `picker: 'board'` layer action as a submenu of the boards the caller can add to, Uncategorized first. The list
- * mounts only while the submenu is open, so a layer menu never reads boards it does not show.
- */
+/** Boards the caller can add to, Uncategorized first, read only while the submenu is open. */
 export const LayerSaveToBoardSubmenu = ({
   action,
   onSelect,
@@ -56,18 +52,9 @@ export const LayerSaveToBoardSubmenu = ({
       </Menu.TriggerItem>
       <Portal>
         <Menu.Positioner>
-          <MenuContent maxH="18rem" minW="13rem" py="1">
-            <ScrollArea.Root maxH="inherit" variant="hover" w="full">
-              <ScrollArea.Viewport maxH="inherit" w="full">
-                <ScrollArea.Content>
-                  <BoardChoices onSelect={handleSelect} />
-                </ScrollArea.Content>
-              </ScrollArea.Viewport>
-              <ScrollArea.Scrollbar>
-                <ScrollArea.Thumb />
-              </ScrollArea.Scrollbar>
-            </ScrollArea.Root>
-          </MenuContent>
+          <ScrollableMenuContent minW="13rem" py="1">
+            <BoardChoices onSelect={handleSelect} />
+          </ScrollableMenuContent>
         </Menu.Positioner>
       </Portal>
     </Menu.Root>
@@ -77,7 +64,7 @@ export const LayerSaveToBoardSubmenu = ({
 const BoardChoices = ({ onSelect }: { onSelect: (board: LayerContextBoardChoice) => void }) => {
   const { t } = useTranslation();
   // The Gallery panel's own listing (same key, shared cache), so the boards read as the panel shows them.
-  const galleryValues = useActiveProjectSelector((project) => getProjectWidgetValues(project, 'gallery'));
+  const galleryValues = useWidgetValuesSelector('gallery', (values) => values);
   const { data, isError, isPending, refetch } = useQuery(
     galleryBoardsOptions(getGalleryListingBoardsQuery(getGallerySettings(galleryValues)))
   );

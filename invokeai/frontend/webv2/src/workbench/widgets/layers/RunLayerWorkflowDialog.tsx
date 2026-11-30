@@ -58,11 +58,7 @@ export interface LayerWorkflowAvailability {
   templatesSnapshot: InvocationTemplatesSnapshot;
 }
 
-/**
- * Every layer row observes the same immutable graph/template objects. Cache the
- * expensive injected-graph readiness probes by those identities so a long
- * layer list does the work once, while each row still gets live eligibility.
- */
+/** Readiness probes cached by the shared graph/template identities, so a long layer list does them once. */
 const availabilityCache = new WeakMap<
   ProjectGraphState,
   WeakMap<InvocationTemplatesSnapshot, LayerWorkflowAvailability>
@@ -178,6 +174,7 @@ const FAILURE_KEYS: Record<
   'not-ready': 'widgets.layers.runWorkflow.notReady',
   'over-budget': 'widgets.layers.runWorkflow.overBudget',
   stale: 'widgets.layers.runWorkflow.stale',
+  unreadable: 'widgets.layers.runWorkflow.unreadable',
   unsupported: 'widgets.layers.runWorkflow.unsupported',
 };
 

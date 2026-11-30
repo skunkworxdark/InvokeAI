@@ -42,8 +42,8 @@ const HydratedSessionController = ({ search }: { search: WorkbenchSearch }) => {
 
     if (projectIds.includes(requestedProjectId)) {
       commands.projects.switchTo(requestedProjectId);
-      // The link is a one-time open request. Keeping it would override later
-      // project selections (including a new project) on reload.
+      // The link is a one-time open request. Keeping it would override later project selections (including a new
+      // project) on reload.
       void navigate({ replace: true, search: {}, to: '/app' });
       return;
     }
@@ -62,8 +62,10 @@ const HydratedSessionController = ({ search }: { search: WorkbenchSearch }) => {
       } else {
         commands.notifications.add({
           kind: 'info',
-          message: 'The linked project does not exist on this account — it may have been deleted.',
+          message: 'The linked project does not exist on this account. It may have been deleted.',
+          messageKey: 'projects.notFoundDescription',
           title: 'Project not found',
+          titleKey: 'projects.notFound',
         });
       }
     });

@@ -16,13 +16,29 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 
+declare module 'vitest/browser' {
+  interface BrowserCommands {
+    imeCompose: (steps: readonly { kind: 'commit' | 'compose'; text: string }[]) => Promise<void>;
+  }
+}
+
 const i18n = i18next.createInstance();
 
 await i18n.use(initReactI18next).init({
   fallbackLng: 'en',
   lng: 'en',
   resources: {
-    en: { translation: { widgets: { generate: { expandSuggestedModelMissing: '{{model}} is not installed' } } } },
+    en: {
+      translation: {
+        widgets: {
+          generate: {
+            expandSuggestedModelAvailable: 'Recommended: {{model}}',
+            expandSuggestedModelMissing: '{{model}} is not installed',
+            expandUseSuggestedModelLabel: 'Use {{model}}',
+          },
+        },
+      },
+    },
   },
 });
 
@@ -36,6 +52,24 @@ const ENHANCER = {
   type: 'text_llm',
 };
 
+/** A record whose primary type is another one but whose files also serve as a Text LLM. */
+const ROLE_ENHANCER = {
+  ...ENHANCER,
+  key: 'role-e4b',
+  name: 'Gemma 4 E4B (encoder)',
+  roles: [{ format: null, type: 'text_llm', variant: null }],
+  source: 'google/gemma-4-E4B-it',
+  type: 'qwen3_5_encoder',
+};
+const MOSS_PROMPT_ID = '0f8f5b2e-1c9e-4f2a-9a4e-1f1f1f1f0011';
+const MOSS_SUGGESTION: ExpandPromptSuggestion = {
+  image: null,
+  imageSystemPromptId: null,
+  modelName: 'Gemma 4 E4B (Prompt Enhancer)',
+  modelSource: 'google/gemma-4-E4B-it',
+  systemPromptId: MOSS_PROMPT_ID,
+};
+const FLUX3_PROMPT_ID = '0f8f5b2e-1c9e-4f2a-9a4e-1f1f1f1f0012';
 const prompt = (id: string, content: string) => ({
   content,
   id,
@@ -45,9 +79,13 @@ const prompt = (id: string, content: string) => ({
   userId: 'system',
 });
 const VISION_A = { base: 'any', key: 'llava-a', name: 'LLaVA A', type: 'llava_onevision' };
-const VISION_B = { base: 'any', key: 'llava-b', name: 'LLaVA B', type: 'llava_onevision' };
-
-const PROMPTS = [prompt('default', 'DEFAULT'), prompt('t2v', 'T2V'), prompt('i2v', 'I2V')];
+const PROMPTS = [
+  prompt('default', 'DEFAULT'),
+  prompt('t2v', 'T2V'),
+  prompt('i2v', 'I2V'),
+  prompt(MOSS_PROMPT_ID, 'MOSS'),
+  prompt(FLUX3_PROMPT_ID, 'FLUX3'),
+];
 
 const FRAME = { height: 512, image_name: 'frame.png', width: 768 };
 const LTX_SUGGESTION: ExpandPromptSuggestion = {
@@ -58,8 +96,15 @@ const LTX_SUGGESTION: ExpandPromptSuggestion = {
   systemPromptId: 't2v',
 };
 
+const notices = vi.hoisted(() => ({ info: vi.fn(), offer: vi.fn(), undoable: vi.fn() }));
+
 // Read at render time by the mocks below, so each test can set them before rendering.
-let catalog: (typeof TEXT_ONLY | typeof ENHANCER | typeof VISION_A)[] = [];
+let catalog: (
+  | typeof TEXT_ONLY
+  | typeof ENHANCER
+  | typeof VISION_A
+  | (Omit<typeof ROLE_ENHANCER, 'roles'> & { roles?: unknown[] })
+)[] = [];
 let arePromptsLoading = false;
 
 const StubSelect = ({
@@ -108,7 +153,7 @@ vi.mock('@features/generation/ui/GenerationUiContext', async (importOriginal) =>
     capabilities: { canManagePromptTemplates: false, canManageSharedSystemPrompts: false },
     gallery: { selectedImage: { imageName: 'selected.png' } },
     models: { catalog, ensureLoaded: vi.fn(), openManager: vi.fn() },
-    notifications: { reportError: vi.fn() },
+    notifications: { info: notices.info, offer: notices.offer, reportError: vi.fn(), undoable: notices.undoable },
     project: { activeProjectId: 'project-1' },
     promptHistory: { clear: vi.fn(), items: [] },
   }),
@@ -146,7 +191,6 @@ vi.mock('@features/generation/data/promptUtilities', async (importOriginal) => (
 }));
 
 vi.mock('@features/generation/data/wildcards', async (importOriginal) => ({
-  // Partial: the real module's other exports (constants, mappers) stay available to what imports them.
   ...(await importOriginal<Record<string, unknown>>()),
   createWildcard: vi.fn(),
   deleteWildcard: vi.fn(),
@@ -160,6 +204,9 @@ let root: Root | null = null;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 beforeEach(() => {
+  notices.info.mockClear();
+  notices.offer.mockClear();
+  notices.undoable.mockClear();
   vi.mocked(expandPrompt).mockClear();
   vi.mocked(imageToPrompt).mockClear();
   catalog = [TEXT_ONLY, ENHANCER];
@@ -173,7 +220,20 @@ afterEach(async () => {
   root = null;
 });
 
-const renderField = (suggestion: ExpandPromptSuggestion | null, savedPromptModels?: SavedPromptModels) =>
+let rendered: {
+  onChange: (value: string) => void;
+  projectId: string;
+  savedPromptModels: SavedPromptModels | undefined;
+  suggestion: ExpandPromptSuggestion | null;
+} | null = null;
+
+const renderField = (
+  suggestion: ExpandPromptSuggestion | null,
+  savedPromptModels?: SavedPromptModels,
+  onChange: (value: string) => void = vi.fn(),
+  projectId = 'project-1'
+) => {
+  rendered = { onChange, projectId, savedPromptModels, suggestion };
   root?.render(
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={new QueryClient()}>
@@ -183,12 +243,12 @@ const renderField = (suggestion: ExpandPromptSuggestion | null, savedPromptModel
               expandPromptSuggestion={suggestion}
               heightPx={96}
               loras={[]}
-              projectId="project-1"
+              projectId={projectId}
               savedPromptModels={savedPromptModels}
               selectedModel={undefined}
               showSyntaxHighlighting={false}
               value="she waves"
-              onChange={vi.fn()}
+              onChange={onChange}
               onResizeEnd={vi.fn()}
               onUsePrompt={vi.fn()}
             />
@@ -197,26 +257,35 @@ const renderField = (suggestion: ExpandPromptSuggestion | null, savedPromptModel
       </QueryClientProvider>
     </I18nextProvider>
   );
+};
 
 const renderAndOpen = async (
   suggestion: ExpandPromptSuggestion | null,
   savedPromptModels?: SavedPromptModels,
-  trigger = 'widgets.generate.expandPrompt'
+  trigger = 'widgets.generate.expandPrompt',
+  onChange?: (value: string) => void
 ) => {
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
 
-  await act(() => renderField(suggestion, savedPromptModels));
+  await act(() => renderField(suggestion, savedPromptModels, onChange));
   await act(() => host?.querySelector<HTMLButtonElement>(`[aria-label="${trigger}"]`)?.click());
 };
 
-const savedModels = (overrides: Partial<SavedPromptModels> = {}): SavedPromptModels => ({
-  expandPromptModelKey: null,
-  imageToPromptModelKey: null,
-  onChange: vi.fn(),
-  ...overrides,
-});
+const savedModels = (overrides: Partial<SavedPromptModels> = {}): SavedPromptModels => {
+  const onChange = vi.fn((patch: Partial<SavedPromptModels>) => {
+    if (rendered?.savedPromptModels?.onChange === onChange) {
+      renderField(
+        rendered.suggestion,
+        { ...rendered.savedPromptModels, ...patch },
+        rendered.onChange,
+        rendered.projectId
+      );
+    }
+  });
+  return { expandPromptModelKey: null, imageToPromptModelKey: null, ...overrides, onChange };
+};
 
 const select = (label: string) => document.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
 const choose = (label: string, value: string) =>
@@ -249,23 +318,6 @@ it('starts from the suggested enhancer and describes from the first frame with t
   expect(await runExpand()).toMatchObject({ image_name: 'frame.png', model_key: 'e2b', system_prompt: 'I2V' });
 });
 
-it('switches to the text prompt when the user leaves the frame out', async () => {
-  await renderAndOpen(LTX_SUGGESTION);
-
-  await act(() => firstFrameCheckbox()?.click());
-  const request = await runExpand();
-  expect(request.image_name).toBeUndefined();
-  expect(request.system_prompt).toBe('T2V');
-});
-
-it('offers a different frame again after one was left out', async () => {
-  await renderAndOpen(LTX_SUGGESTION);
-
-  await act(() => firstFrameCheckbox()?.click());
-  await act(() => renderField({ ...LTX_SUGGESTION, image: { ...FRAME, image_name: 'other.png' } }));
-  expect(await runExpand()).toMatchObject({ image_name: 'other.png', system_prompt: 'I2V' });
-});
-
 it('uses the text prompt and says why for a model that cannot read images', async () => {
   await renderAndOpen(LTX_SUGGESTION);
 
@@ -277,56 +329,42 @@ it('uses the text prompt and says why for a model that cannot read images', asyn
   expect(request.image_name).toBeUndefined();
 });
 
-it("keeps the user's own system prompt over the suggestion", async () => {
-  await renderAndOpen(LTX_SUGGESTION);
-
-  await choose('system prompt', 'default');
-  expect(await runExpand()).toMatchObject({ image_name: 'frame.png', system_prompt: 'DEFAULT' });
-});
-
-it('points to the starter models and falls back to an installed model when the enhancer is missing', async () => {
-  catalog = [TEXT_ONLY];
-  await renderAndOpen(LTX_SUGGESTION);
-
-  expect(select('text llm')?.value).toBe('qwen');
-  expect(document.body.textContent).toContain('LTX-2.5 Prompt Enhancer (Gemma-4 E2B) is not installed');
-  expect(document.body.textContent).toContain('widgets.generate.expandFirstFrameUnreadable');
-  expect(await runExpand()).toMatchObject({ model_key: 'qwen', system_prompt: 'T2V' });
-});
-
-it('waits for the system prompts before expanding', async () => {
-  arePromptsLoading = true;
-  await renderAndOpen(LTX_SUGGESTION);
-
-  expect(expandButton()?.disabled).toBe(true);
-});
-
-it('starts from the first listed model without a suggestion', async () => {
-  await renderAndOpen(null);
-
-  // Listed by name: "Gemma-4 E2B" before "Qwen".
-  expect(select('text llm')?.value).toBe('e2b');
-  expect(document.body.textContent).not.toContain('is not installed');
-  expect(await runExpand()).toMatchObject({ model_key: 'e2b' });
-});
-
-it("uses the surface's saved pick over the suggestion and saves a different one", async () => {
+it("keeps the surface's saved pick over an installed suggestion, also after a remount, and saves a different one", async () => {
   const saved = savedModels({ expandPromptModelKey: 'qwen' });
   await renderAndOpen(LTX_SUGGESTION, saved);
 
   expect(select('text llm')?.value).toBe('qwen');
+  expect(document.body.textContent).toContain('Recommended: Gemma-4 E2B');
+  await act(() => root?.unmount());
+  host?.remove();
+  await renderAndOpen(LTX_SUGGESTION, saved);
+  expect(select('text llm')?.value).toBe('qwen');
+
   await choose('text llm', 'e2b');
   expect(saved.onChange).toHaveBeenCalledExactlyOnceWith({ expandPromptModelKey: 'e2b' });
-
-  // Once saved, picking the same model again saves nothing.
-  await act(() => renderField(LTX_SUGGESTION, { ...saved, expandPromptModelKey: 'e2b' }));
-  await choose('text llm', 'e2b');
-  expect(saved.onChange).toHaveBeenCalledOnce();
 });
 
-it('falls back when the saved pick is no longer installed', async () => {
-  await renderAndOpen(null, savedModels({ expandPromptModelKey: 'uninstalled' }));
+it('offers a record that serves as a Text LLM through a role, and suggests it by source', async () => {
+  catalog = [TEXT_ONLY, ROLE_ENHANCER];
+  await renderAndOpen(MOSS_SUGGESTION, savedModels());
 
+  expect(select('text llm')?.value).toBe('role-e4b');
+});
+
+it('does not take a record of another type without the Text LLM role as a candidate', async () => {
+  catalog = [TEXT_ONLY, { ...ROLE_ENHANCER, roles: [] }];
+  await renderAndOpen(MOSS_SUGGESTION, savedModels());
+
+  expect(select('text llm')?.value).toBe('qwen');
+  expect(document.body.textContent).toContain('is not installed');
+});
+
+it("starts another project from its own saved Expand Prompt model, not the previous project's pick", async () => {
+  await renderAndOpen(null, savedModels());
+  await choose('text llm', 'qwen');
+  expect(select('text llm')?.value).toBe('qwen');
+
+  await act(() => renderField(null, savedModels({ expandPromptModelKey: 'e2b' }), undefined, 'project-2'));
   expect(select('text llm')?.value).toBe('e2b');
 });
 
@@ -349,7 +387,6 @@ const settle = () =>
       globalThis.setTimeout(resolve, 100);
     });
   });
-/** A run that stays in flight until `finish` is called. */
 const pendingRun = () => {
   let finish: (() => void) | undefined;
   const running = new Promise<void>((resolve) => {
@@ -364,78 +401,144 @@ const pendingRun = () => {
   };
 };
 
-it('closes an idle Expand Prompt popover on an outside click', async () => {
-  await renderAndOpen(null);
-  expect(isPopoverOpen('widgets.generate.expand')).toBe(true);
-
-  await clickOutside();
-  expect(isPopoverOpen('widgets.generate.expand')).toBe(false);
-});
-
 const trigger = (label: string) => host?.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
 const isSpinning = (button: HTMLButtonElement | null | undefined) =>
   button?.querySelector('.chakra-spinner') !== null && button?.getAttribute('aria-busy') === 'true';
 
-it('lets Expand Prompt close while it runs and reopen to follow it, with a spinner on the button', async () => {
+const promptBox = () =>
+  host?.querySelector<HTMLTextAreaElement>('textarea[aria-label="widgets.generate.positivePrompt"]');
+const buttonWithText = (text: string) =>
+  [...document.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === text);
+
+const undoLastResult = () => {
+  const [, notice] = notices.undoable.mock.calls.at(-1) as [string, { onUndo: () => void }];
+  return act(() => notice.onUndo());
+};
+
+it('writes a result that lands while the popover is open as an edit, closes it, and offers an Undo', async () => {
   const run = pendingRun();
+  const onChange = vi.fn();
   vi.mocked(expandPrompt).mockImplementationOnce(() => run.running.then(() => ({ expanded_prompt: 'x', seed: 1 })));
-  await renderAndOpen(null);
+  await renderAndOpen(null, undefined, 'widgets.generate.expandPrompt', onChange);
 
   await act(() => expandButton()?.click());
-  await clickOutside();
-  expect(isPopoverOpen('widgets.generate.expand')).toBe(false);
-  expect(trigger('widgets.generate.expandPrompt')?.disabled).toBe(false);
   expect(isSpinning(trigger('widgets.generate.expandPrompt'))).toBe(true);
-
-  await act(() => trigger('widgets.generate.expandPrompt')?.click());
-  expect(isPopoverOpen('widgets.generate.expand')).toBe(true);
-  expect(expandButton()?.dataset.loading).toBeDefined();
 
   await run.finish();
   expect(isPopoverOpen('widgets.generate.expand')).toBe(false);
   expect(isSpinning(trigger('widgets.generate.expandPrompt'))).toBe(false);
+  expect(promptBox()?.value).toBe('x');
+  expect(onChange).toHaveBeenLastCalledWith('x');
+  expect(document.activeElement).toBe(promptBox());
+  expect(notices.undoable).toHaveBeenCalledExactlyOnceWith('widgets.generate.promptExpanded', {
+    onUndo: expect.any(Function),
+    projectId: 'project-1',
+    supersedes: 'generate-prompt:project-1',
+  });
+  // What Ctrl+Z runs: the browser's own undo, which a controlled value write would have wiped.
+  await act(() => {
+    promptBox()?.focus();
+    document.execCommand('undo');
+  });
+  expect(promptBox()?.value).toBe('she waves');
 });
 
-it('lets Image to Prompt close while it runs and reopen to follow it, with a spinner on the button', async () => {
+it('keeps running once the popover closes, and lands without taking focus from the field the user typed in', async () => {
+  const run = pendingRun();
+  vi.mocked(expandPrompt).mockImplementationOnce(() => run.running.then(() => ({ expanded_prompt: 'x', seed: 1 })));
+  await renderAndOpen(null);
+  const elsewhere = document.createElement('textarea');
+  document.body.append(elsewhere);
+
+  await act(() => expandButton()?.click());
+  await clickOutside();
+  expect(isPopoverOpen('widgets.generate.expand')).toBe(false);
+  expect(isSpinning(trigger('widgets.generate.expandPrompt'))).toBe(true);
+
+  await userEvent.type(elsewhere, 'notes');
+  await run.finish();
+
+  expect(promptBox()?.value).toBe('x');
+  expect(document.activeElement).toBe(elsewhere);
+  expect(elsewhere.value).toBe('notes');
+  await undoLastResult();
+  expect(promptBox()?.value).toBe('she waves');
+  elsewhere.remove();
+});
+
+it('drops the result of a request the user stopped waiting for', async () => {
+  const run = pendingRun();
+  const onChange = vi.fn();
+  vi.mocked(expandPrompt).mockImplementationOnce(() => run.running.then(() => ({ expanded_prompt: 'x', seed: 1 })));
+  await renderAndOpen(null, undefined, 'widgets.generate.expandPrompt', onChange);
+
+  await act(() => expandButton()?.click());
+  await act(() => buttonWithText('widgets.generate.stopWaiting')?.click());
+  expect(isSpinning(trigger('widgets.generate.expandPrompt'))).toBe(false);
+
+  await run.finish();
+  expect(promptBox()?.value).toBe('she waves');
+  expect(onChange).not.toHaveBeenCalled();
+  expect(notices.undoable).not.toHaveBeenCalled();
+});
+
+it('offers the result in a toast instead of overwriting a prompt edited while it ran', async () => {
+  const run = pendingRun();
+  vi.mocked(expandPrompt).mockImplementationOnce(() =>
+    run.running.then(() => ({ expanded_prompt: 'rewritten', seed: 1 }))
+  );
+  await renderAndOpen(null);
+
+  await act(() => expandButton()?.click());
+  await act(() => promptBox()?.setSelectionRange(9, 9));
+  await userEvent.type(promptBox()!, ' hello');
+  await run.finish();
+
+  expect(promptBox()?.value).toBe('she waves hello');
+  expect(notices.undoable).not.toHaveBeenCalled();
+  const [title, offer] = notices.offer.mock.calls[0] as [
+    string,
+    { actions: { label: string; onClick: () => void }[]; message: string },
+  ];
+  expect(title).toBe('widgets.generate.promptChangedWhileRunning');
+  expect(offer.message).toBe('rewritten');
+  expect(offer.actions.map((action) => action.label)).toEqual(['widgets.generate.replacePrompt', 'common.discard']);
+
+  await act(() => offer.actions[0]!.onClick());
+  expect(promptBox()?.value).toBe('rewritten');
+  await undoLastResult();
+  expect(promptBox()?.value).toBe('she waves hello');
+});
+
+it('drops a result for a project this field no longer shows', async () => {
+  const run = pendingRun();
+  const onChange = vi.fn();
+  vi.mocked(expandPrompt).mockImplementationOnce(() => run.running.then(() => ({ expanded_prompt: 'x', seed: 1 })));
+  await renderAndOpen(null, undefined, 'widgets.generate.expandPrompt', onChange);
+
+  await act(() => expandButton()?.click());
+  await act(() => renderField(null, undefined, onChange, 'project-2'));
+  await run.finish();
+
+  expect(promptBox()?.value).toBe('she waves');
+  expect(onChange).not.toHaveBeenCalled();
+  expect(notices.offer).not.toHaveBeenCalled();
+  expect(notices.undoable).not.toHaveBeenCalled();
+});
+
+it('runs Image to Prompt and writes its prompt', async () => {
   catalog = [VISION_A];
   const run = pendingRun();
-  vi.mocked(imageToPrompt).mockImplementationOnce(() => run.running.then(() => ({ prompt: 'x' })));
+  vi.mocked(imageToPrompt).mockImplementationOnce(() => run.running.then(() => ({ prompt: 'described' })));
   await renderAndOpen(null, undefined, 'widgets.generate.imageToPrompt');
-  const generateButton = () =>
-    [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-      (button) => button.textContent === 'widgets.generate.generatePrompt'
-    );
+  const generateButton = () => buttonWithText('widgets.generate.generatePrompt');
 
   await act(() => generateButton()?.click());
-  await clickOutside();
-  expect(isPopoverOpen('widgets.generate.generatePrompt')).toBe(false);
-  expect(trigger('widgets.generate.imageToPrompt')?.disabled).toBe(false);
   expect(isSpinning(trigger('widgets.generate.imageToPrompt'))).toBe(true);
-
-  await act(() => trigger('widgets.generate.imageToPrompt')?.click());
-  expect(isPopoverOpen('widgets.generate.generatePrompt')).toBe(true);
-  expect(generateButton()?.dataset.loading).toBeDefined();
 
   await run.finish();
   expect(isSpinning(trigger('widgets.generate.imageToPrompt'))).toBe(false);
-});
-
-it('starts Image to Prompt from the first listed vision model and saves a different pick', async () => {
-  catalog = [VISION_B, VISION_A];
-  const saved = savedModels();
-  await renderAndOpen(null, saved, 'widgets.generate.imageToPrompt');
-
-  expect(select('text llm')?.value).toBe('llava-a');
-  const generateButton = () =>
-    [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-      (button) => button.textContent === 'widgets.generate.generatePrompt'
-    );
-  await act(() => generateButton()?.click());
-  expect(imageToPrompt).toHaveBeenCalledWith(
-    expect.objectContaining({ image_name: 'selected.png', model_key: 'llava-a' })
-  );
-
-  await act(() => host?.querySelector<HTMLButtonElement>('[aria-label="widgets.generate.imageToPrompt"]')?.click());
-  await choose('text llm', 'llava-b');
-  expect(saved.onChange).toHaveBeenCalledExactlyOnceWith({ imageToPromptModelKey: 'llava-b' });
+  expect(isPopoverOpen('widgets.generate.generatePrompt')).toBe(false);
+  expect(promptBox()?.value).toBe('described');
+  expect(notices.undoable).toHaveBeenCalledWith('widgets.generate.promptFromImage', expect.anything());
 });

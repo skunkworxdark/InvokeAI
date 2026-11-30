@@ -3,8 +3,9 @@ import type { ShortcutHint, ShortcutHintSnapshot } from '@workbench/hotkeys/hint
 import type { ResolvedShortcutHint } from '@workbench/hotkeys/shortcutHints';
 import type { WidgetViewProps } from '@workbench/widgetContracts';
 
-import { Box, Flex, Icon, Popover, Stack, Text, usePopoverContext } from '@chakra-ui/react';
+import { Box, Flex, Icon, Popover, Stack, Text, usePopoverContext, VisuallyHidden } from '@chakra-ui/react';
 import { Button } from '@platform/ui';
+import { chipLabelStyles } from '@theme/recipes';
 import { useCurrentWorkbenchFocusTarget } from '@workbench/focusRegions';
 import { firstPartyHotkeyCatalog } from '@workbench/hotkeys/catalog';
 import { useExtensionHotkeyDefinitions } from '@workbench/hotkeys/extensionHotkeys';
@@ -20,7 +21,10 @@ import {
 import { getHotkeyTargetWidget, resolveHotkeyTarget } from '@workbench/hotkeys/targetWidget';
 import { openWorkbenchSettings } from '@workbench/settings/settingsDialogStore';
 import { useWorkbenchPreferenceSelector } from '@workbench/settings/store';
-import { useCompactWidgetCapacity } from '@workbench/widget-frame/compactWidgetCapacity';
+import {
+  useCompactWidgetCapacity,
+  useCompactWidgetCapacityResource,
+} from '@workbench/widget-frame/compactWidgetCapacity';
 import { areWidgetPlacementProjectsEqual, getWidgetPlacementProject } from '@workbench/widgetPlacementMeta';
 import { useActiveProjectSelector } from '@workbench/WorkbenchContext';
 import { KeyboardIcon } from 'lucide-react';
@@ -48,6 +52,12 @@ const SURFACE_HINTS: Record<string, ShortcutHintSnapshot> = {
     titleKey: 'widgets.labels.workflow',
     hints: [
       { commandId: 'workflows.addNode', labelKey: 'workbench.shortcuts.actions.addNode' },
+      // The editor pans on a middle or right drag; a left drag selects.
+      {
+        labelKey: 'workbench.shortcuts.actions.pan',
+        parts: [],
+        pointerKey: 'workbench.shortcuts.pointer.middleOrRightDrag',
+      },
       { commandId: 'workflows.selectAll', labelKey: 'workbench.shortcuts.actions.selectNodes' },
     ],
   },
@@ -126,14 +136,22 @@ const ConnectedShortcutGuide = ({
 const Hint = ({ hint, compact = false }: { hint: ResolvedShortcutHint; compact?: boolean }) => {
   const { t } = useTranslation();
   return (
-    <Flex align="center" flexShrink={0} gap="1" whiteSpace={compact ? 'nowrap' : undefined}>
+    // Compact hints are a visual preview inside the status-bar chip, whose name stays "Shortcuts"; the popover lists
+    // the same hints for assistive technology.
+    <Flex
+      aria-hidden={compact || undefined}
+      align="center"
+      flexShrink={0}
+      gap="1"
+      whiteSpace={compact ? 'nowrap' : undefined}
+    >
       {hint.parts.length > 0 ? <ShortcutKeycaps parts={hint.parts} /> : null}
       {hint.pointerKey ? (
-        <Text as="span" fontSize="xs">
+        <Text as="span" css={compact ? chipLabelStyles : undefined} fontSize="xs">
           {t(hint.pointerKey)}
         </Text>
       ) : null}
-      <Text as="span" fontSize="xs">
+      <Text as="span" css={compact ? chipLabelStyles : undefined} fontSize="xs">
         {hint.labelKey ? t(hint.labelKey) : hint.title}
       </Text>
     </Flex>
@@ -161,6 +179,7 @@ export const ShortcutGuideContent = ({
   // The bottom-only manifest guarantees both presentations are hosted by the same Popover.Root.
   const popover = usePopoverContext();
   const capacity = useCompactWidgetCapacity();
+  const capacityResource = useCompactWidgetCapacityResource();
   const title = onCanvas ? t('workbench.shortcuts.onCanvas', { tool: t(titleKey) }) : t(titleKey);
   const measurementRoot = useRef<HTMLDivElement>(null);
   // Keycap/text changes need a pre-paint measurement; only this widget's own root is observed.
@@ -176,18 +195,20 @@ export const ShortcutGuideContent = ({
       if (!heading || !probe) {
         return;
       }
+      // Capacity is the chip's outer width, so its padding comes out of what the content may use.
+      const inset = capacityResource?.measureInset(root) ?? 0;
       const available = Math.max(24, Math.min(capacity, probe.getBoundingClientRect().width));
       const widths = items.map((item) => item.getBoundingClientRect().width + 8);
-      setCapacityWidth(available - 12);
-      setVisibleCount(getVisibleShortcutHintCount(available, heading.getBoundingClientRect().width + 12, widths));
+      setCapacityWidth(available - inset);
+      setVisibleCount(getVisibleShortcutHintCount(available, heading.getBoundingClientRect().width + inset, widths));
       const fallback = root.querySelector('[data-hint-fallback]');
-      setShowFallbackLabel((fallback?.getBoundingClientRect().width ?? 0) + 12 <= available);
+      setShowFallbackLabel((fallback?.getBoundingClientRect().width ?? 0) + inset <= available);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(root);
     measure();
     return () => observer.disconnect();
-  }, [capacity, hints, title]);
+  }, [capacity, capacityResource, hints, title]);
   const stopKeyPropagation = useCallback((event: KeyboardEvent) => {
     if (isShortcutGuideSessionKey(event)) {
       event.stopPropagation();
@@ -246,13 +267,15 @@ export const ShortcutGuideContent = ({
         aria-hidden="true"
         data-hint-fallback
         align="center"
-        gap="1"
+        gap="2"
         position="absolute"
         visibility="hidden"
         w="max-content"
       >
         <Icon as={KeyboardIcon} boxSize="3" />
-        <Text fontSize="xs">{t('workbench.shortcuts.title')}</Text>
+        <Text css={chipLabelStyles} fontSize="xs" fontWeight="500">
+          {t('workbench.shortcuts.title')}
+        </Text>
       </Flex>
       <Flex
         aria-hidden="true"
@@ -263,20 +286,31 @@ export const ShortcutGuideContent = ({
         visibility="hidden"
         w="max-content"
       >
-        <Text fontSize="xs">{title}</Text>
+        <Text css={chipLabelStyles} fontSize="xs">
+          {title}
+        </Text>
         {hints.map((hint) => (
           <Hint key={hint.id} compact hint={hint} />
         ))}
       </Flex>
       <Flex align="center" gap="2" h="full" justify="flex-start" minW="0">
+        {/* The status-bar chip takes its name from this content: the guide's name, whether its visible label, the
+            preview hints, or only the icon show. */}
+        {visibleCount > 0 || !showFallbackLabel ? (
+          <VisuallyHidden>{t('workbench.shortcuts.title')}</VisuallyHidden>
+        ) : null}
         {visibleCount > 0 ? (
-          <Text color="fg.muted" flexShrink={0} fontSize="xs">
+          <Text aria-hidden color="fg.muted" css={chipLabelStyles} flexShrink={0} fontSize="xs">
             {title}
           </Text>
         ) : (
-          <Flex align="center" gap="1">
+          <Flex align="center" gap="2">
             <Icon as={KeyboardIcon} boxSize="3" />
-            {showFallbackLabel ? <Text fontSize="xs">{t('workbench.shortcuts.title')}</Text> : null}
+            {showFallbackLabel ? (
+              <Text css={chipLabelStyles} fontSize="xs" fontWeight="500">
+                {t('workbench.shortcuts.title')}
+              </Text>
+            ) : null}
           </Flex>
         )}
         {hints.slice(0, visibleCount).map((hint) => (

@@ -1,5 +1,4 @@
 import type { GenerateModelConfig } from '@features/generation/contracts';
-import type { GenerateModelSelectionResult } from '@features/generation/settings';
 import type { ModelConfig } from '@features/models';
 import type { QueueReadModel } from '@features/queue/contracts';
 import type { PromptHistoryItem } from '@workbench/projectContracts';
@@ -8,11 +7,7 @@ import type { TFunction } from 'i18next';
 import { getGalleryBoardLabel, type GalleryBoard, type GalleryImage } from '@features/gallery/contracts';
 import { ALL_READABLE_BOARDS_ID, listPaletteImages, listPaletteSemanticImages } from '@features/gallery/paletteSearch';
 import { galleryBoardsOptions, imageIndexAvailabilityOptions } from '@features/gallery/queries';
-import {
-  focusPositivePrompt,
-  notifyGenerateDimensionsAdjusted,
-  notifyGenerateModelSelectionCleared,
-} from '@features/generation/react';
+import { focusPositivePrompt } from '@features/generation/react';
 import { isGenerateModelSelectable } from '@features/generation/settings';
 import { ensureModelsLoaded, getModelBaseLabel, getModelsSnapshot } from '@features/models';
 import { extractGenerationMeta, getResultImageName } from '@features/queue/contracts';
@@ -26,29 +21,16 @@ import { absolutizeApiUrl, ApiError } from '@platform/transport/http';
 import type { PaletteEntry, PaletteSearchProvider } from './entries';
 
 import { getPaletteContributionKey } from './contributionKey';
-import { PaletteSearchUnavailableError } from './entries';
+import { createTermsMatcher, PaletteSearchUnavailableError } from './entries';
 import { getObjectIdentity } from './objectIdentity';
 
 /** Factories receive host-owned workbench callbacks; extension searches adapt to the same provider contract. */
 
 const PROVIDER_PAGE_SIZE = 8;
 
-/**
- * Boards back two providers on every debounced keystroke; read them through the
- * query cache (60s staleTime) instead of refetching per search.
- */
+/** Boards back two providers per keystroke; read through the query cache instead of refetching. */
 const loadActiveBoards = (): Promise<GalleryBoard[]> =>
   queryClient.fetchQuery(galleryBoardsOptions({ includeArchived: false }));
-
-const createTermsMatcher = (query: string): ((haystack: string) => boolean) => {
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-
-  return (haystack) => {
-    const lower = haystack.toLowerCase();
-
-    return terms.every((term) => lower.includes(term));
-  };
-};
 
 export const createWorkflowsProvider = ({
   openWorkflowWidget,
@@ -108,8 +90,8 @@ export const createBoardsProvider = ({
       .filter(
         (board: GalleryBoard) =>
           matchesQuery(getGalleryBoardLabel(board, t)) &&
-          // Boards without a creation date (uncategorized, date virtual
-          // boards) are excluded only while a date range is active.
+          // Boards without a creation date (uncategorized, date virtual boards) are excluded only while a date range is
+          // active.
           (query.range === undefined || isTimestampInRange(board.createdAt ?? '', query.range))
       )
       .map<PaletteEntry>((board) => ({
@@ -152,8 +134,8 @@ export const createPromptHistoryProvider = ({
     for (const [index, item] of promptHistory.entries()) {
       const dedupeKey = `${item.positivePrompt}\n${item.negativePrompt ?? ''}`;
 
-      // Prompt history items carry no timestamp, so this provider is text-only
-      // (not range-capable); it never sees pure-date queries.
+      // Prompt history items carry no timestamp, so this provider is text-only (not range-capable); it never sees
+      // pure-date queries.
       if (seen.has(dedupeKey) || !matchesQuery(`${item.positivePrompt} ${item.negativePrompt ?? ''}`)) {
         continue;
       }
@@ -179,20 +161,16 @@ export const createPromptHistoryProvider = ({
   },
 });
 
-/** Picking a model switches Generate to it, reports what the switch cleared or resized, then opens the widget. */
+/** Picking a model switches Generate to it the way the model picker does, then opens the widget. */
 export const createModelsProvider = ({
-  locale,
-  notifications,
   openGenerateWidget,
   openModelManager,
   selectModel,
   t,
 }: {
-  locale: string | undefined;
-  notifications: { info(title: string, message?: string): void };
   openGenerateWidget: () => void;
   openModelManager: () => void;
-  selectModel: (model: GenerateModelConfig, models: readonly ModelConfig[]) => GenerateModelSelectionResult;
+  selectModel: (model: GenerateModelConfig, models: readonly ModelConfig[]) => void;
   t: TFunction;
 }): PaletteSearchProvider => ({
   contextKey: 'global',
@@ -216,16 +194,7 @@ export const createModelsProvider = ({
         isPersistentRecent: false,
         keywords: model.base,
         run: () => {
-          const result = selectModel(model, models);
-
-          notifyGenerateModelSelectionCleared({
-            clearedLabels: result.clearedLabels,
-            locale,
-            modelName: model.name,
-            notifications,
-            t,
-          });
-          notifyGenerateDimensionsAdjusted({ modelName: model.name, notifications, result, t });
+          selectModel(model, models);
           openGenerateWidget();
         },
         secondary: { label: t('commandPalette.actions.openModelManager'), run: openModelManager },
@@ -253,9 +222,8 @@ export const createQueueItemsProvider = ({
   providerKey: getPaletteContributionKey('provider', 'queue-items'),
   supportsCreatedAtRange: true,
   search: async (query, { signal }) => {
-    // The queue read model is a recent window with no server-side text search;
-    // filter the fetched window client-side. Items without a timestamp fail
-    // closed while a date range is active.
+    // The queue read model is a recent window with no server-side text search; filter the fetched window client-side.
+    // Items without a timestamp fail closed while a date range is active.
     signal.throwIfAborted();
     const model = await loadQueue();
     const matchesQuery = createTermsMatcher(query.text);
@@ -347,8 +315,7 @@ export const createImagesProvider = (deps: ImageEntryDeps): PaletteSearchProvide
     providerKey: getPaletteContributionKey('provider', 'images'),
     supportsCreatedAtRange: true,
     search: async (query, { signal }) => {
-      // Search the explicit all-readable scope. The endpoint excludes archived
-      // and inaccessible boards; the active board list supplies display labels.
+      // Search the explicit all-readable scope.
       const [page, boards] = await Promise.all([
         listPaletteImages({
           boardId: ALL_READABLE_BOARDS_ID,
@@ -367,10 +334,7 @@ export const createImagesProvider = (deps: ImageEntryDeps): PaletteSearchProvide
   };
 };
 
-/**
- * Ranks every accessible image by meaning, unlike the gallery's search, which stays within its board. Scoped-only:
- * each search runs the server's text encoder, and cosine ranking matches any query, so root typing never triggers it.
- */
+/** Ranks images by meaning; scoped-only, since each search runs the server's text encoder. */
 export const createSemanticImagesProvider = (deps: ImageEntryDeps): PaletteSearchProvider => {
   const toEntries = createImageEntryMapper(deps);
 

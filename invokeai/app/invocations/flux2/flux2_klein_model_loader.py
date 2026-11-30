@@ -39,7 +39,7 @@ from invokeai.backend.model_manager.taxonomy import (
 # Variants sharing a Qwen3 entry (`klein_9b` and `klein_9b_base`) are valid encoder sources for
 # each other. [dev] is deliberately absent: it uses a Mistral encoder, so it can never satisfy a
 # Klein transformer, and `.get()` returning None is what makes the guards below fail closed.
-_KLEIN_TO_QWEN3_VARIANT: dict[Flux2VariantType, Qwen3VariantType] = {
+KLEIN_TO_QWEN3_VARIANT: dict[Flux2VariantType, Qwen3VariantType] = {
     Flux2VariantType.Klein4B: Qwen3VariantType.Qwen3_4B,
     Flux2VariantType.Klein4BBase: Qwen3VariantType.Qwen3_4B,
     Flux2VariantType.Klein9B: Qwen3VariantType.Qwen3_8B,
@@ -168,9 +168,11 @@ class Flux2KleinModelLoaderInvocation(BaseInvocation):
         # Determine Qwen3 Encoder source
         if self.qwen3_encoder_model is not None:
             # Use standalone Qwen3 Encoder - validate it matches the FLUX.2 Klein variant
-            self._validate_qwen3_encoder_variant(context, main_config)
-            qwen3_tokenizer = self.qwen3_encoder_model.model_copy(update={"submodel_type": SubModelType.Tokenizer})
-            qwen3_encoder = self.qwen3_encoder_model.model_copy(update={"submodel_type": SubModelType.TextEncoder})
+            # Asked for as an encoder: a Text LLM holding a Qwen3 folder serves as one.
+            encoder = self.qwen3_encoder_model.model_copy(update={"type": ModelType.Qwen3Encoder})
+            self._validate_qwen3_encoder_variant(context, main_config, encoder)
+            qwen3_tokenizer = encoder.model_copy(update={"submodel_type": SubModelType.Tokenizer})
+            qwen3_encoder = encoder.model_copy(update={"submodel_type": SubModelType.TextEncoder})
         elif main_is_diffusers:
             # Extract from main model (recommended for FLUX.2 Klein)
             qwen3_tokenizer = self.model.model_copy(update={"submodel_type": SubModelType.Tokenizer})
@@ -236,7 +238,7 @@ class Flux2KleinModelLoaderInvocation(BaseInvocation):
         """
         config = self._validate_diffusers_format(context, model, model_name)
         source_variant = getattr(config, "variant", None)
-        source_qwen3 = _KLEIN_TO_QWEN3_VARIANT.get(source_variant)
+        source_qwen3 = KLEIN_TO_QWEN3_VARIANT.get(source_variant)
 
         # An allowlist, not "reject [dev]": a future third FLUX.2 variant has to fail closed here
         # the way the [dev] loader's guard already makes it, rather than being silently accepted.
@@ -249,7 +251,7 @@ class Flux2KleinModelLoaderInvocation(BaseInvocation):
                 "(Its VAE is compatible - this only blocks encoder extraction.)"
             )
 
-        required_qwen3 = _KLEIN_TO_QWEN3_VARIANT.get(getattr(main_config, "variant", None))
+        required_qwen3 = KLEIN_TO_QWEN3_VARIANT.get(getattr(main_config, "variant", None))
         if required_qwen3 is not None and source_qwen3 != required_qwen3:
             raise ValueError(
                 f"Qwen3 encoder variant mismatch: FLUX.2 Klein {main_config.variant.value} requires a "
@@ -258,23 +260,28 @@ class Flux2KleinModelLoaderInvocation(BaseInvocation):
                 "Select a Klein pipeline from the same family - 4B pairs with 4B, 9B with 9B."
             )
 
-    def _validate_qwen3_encoder_variant(self, context: InvocationContext, main_config: AnyModelConfig) -> None:
+    def _validate_qwen3_encoder_variant(
+        self, context: InvocationContext, main_config: AnyModelConfig, encoder: ModelIdentifierField
+    ) -> None:
         """Validate that the standalone Qwen3 encoder variant matches the FLUX.2 Klein variant.
 
         - FLUX.2 Klein 4B (and 4B Base) require the Qwen3 4B encoder
         - FLUX.2 Klein 9B (and 9B Base) require the Qwen3 8B encoder
         """
-        if self.qwen3_encoder_model is None:
-            return
-
         # `getattr(..., None)` rather than `hasattr`: the field can exist and still be None, and
         # comparing None against the expected variant would then raise `AttributeError` on
         # `.value` in the error path instead of the intended `ValueError`.
-        qwen3_variant = getattr(context.models.get_config(self.qwen3_encoder_model), "variant", None)
+        encoder_config = context.models.get_config(encoder)
+        if encoder_config.type is not ModelType.Qwen3Encoder:
+            raise ValueError(
+                f"'{encoder_config.name}' is not a Qwen3 encoder. Select a Qwen3 encoder or a Text LLM that serves "
+                "as one, or clear it and set 'Qwen3 Source' to a Diffusers FLUX.2 Klein model."
+            )
+        qwen3_variant = getattr(encoder_config, "variant", None)
         if qwen3_variant is None:
             return
 
-        expected_qwen3_variant = _KLEIN_TO_QWEN3_VARIANT.get(getattr(main_config, "variant", None))
+        expected_qwen3_variant = KLEIN_TO_QWEN3_VARIANT.get(getattr(main_config, "variant", None))
         if expected_qwen3_variant is not None and qwen3_variant != expected_qwen3_variant:
             raise ValueError(
                 f"Qwen3 encoder variant mismatch: FLUX.2 Klein {main_config.variant.value} requires "

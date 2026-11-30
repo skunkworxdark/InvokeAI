@@ -7,7 +7,7 @@ import { updateLoadedWorkflowNodes } from '@features/workflow/data/templates';
 import { useProjectGraphCommands } from '@features/workflow/ui/useProjectGraphCommands';
 import { useWorkflowNotifications, useWorkflowUi } from '@features/workflow/ui/WorkflowUiContext';
 import { requestLibraryCopyChoice } from '@features/workflow/ui/workflowUiStore';
-import { parseWorkflowJson } from '@features/workflow/utility';
+import { parseWorkflowJson, summarizeWorkflowLoadWarnings } from '@features/workflow/utility';
 import { useMountEffect } from '@platform/react/useMountEffect';
 import {
   assertAccountScopeCurrent,
@@ -21,9 +21,9 @@ import { planLibraryWorkflowOpen } from './library/useOpenLibraryWorkflow';
 import { startWorkflowUiPendingLoadRuntime } from './pendingLibraryWorkflowLoadRuntime';
 
 /**
- * Apply external library or embedded-workflow requests through the same collection commands as the library
- * dialog: a template becomes the project's first copy, or the copy-choice host asks what to do once it has one;
- * an embedded document becomes a new workflow.
+ * Apply external library or embedded-workflow requests through the same collection commands as the library dialog: a
+ * template becomes the project's first copy, or the copy-choice host asks what to do once it has one; an embedded
+ * document becomes a new workflow.
  */
 export const PendingWorkflowLoader = () => {
   const { t } = useTranslation();
@@ -84,8 +84,8 @@ export const PendingWorkflowLoader = () => {
         addWorkflow(document, {
           label,
           reusePlaceholder: true,
-          // An embedded document may carry the id of the record it was saved from; that id is provenance, never
-          // a write target.
+          // An embedded document may carry the id of the record it was saved from; that id is provenance, never a write
+          // target.
           ...(source.kind === 'library'
             ? {
                 source: {
@@ -103,8 +103,10 @@ export const PendingWorkflowLoader = () => {
           });
         }
 
-        for (const warning of warnings) {
-          notify.info(t('commandPalette.workflowLoad.warning'), warning);
+        const warningSummary = summarizeWorkflowLoadWarnings(warnings);
+
+        if (warningSummary) {
+          notify.info(t('commandPalette.workflowLoad.warning'), warningSummary);
         }
       } catch (error) {
         if (!isAccountScopeCurrent(owner)) {

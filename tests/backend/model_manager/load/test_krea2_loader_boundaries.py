@@ -21,7 +21,8 @@ from invokeai.backend.model_manager.load.model_loaders.krea2 import (
     Qwen3VLEncoderLoader,
 )
 from invokeai.backend.model_manager.taxonomy import Krea2VariantType, Qwen3VLVariantType, SubModelType
-from invokeai.backend.quantization.int8_convrot import Int8ConvrotLinear
+from invokeai.backend.quantization.int8_convrot import Int4ConvrotLinear, Int8ConvrotLinear
+from tests.fixtures.safetensors_files import record_reads, served_checkpoint
 
 
 class _TinyVisionTowerHost(torch.nn.Module):
@@ -48,7 +49,6 @@ class _TinyKrea2Transformer(torch.nn.Module):
 
 def test_single_file_loader_constructs_and_materializes_model(monkeypatch, tmp_path) -> None:
     import diffusers
-    import safetensors.torch
 
     checkpoint_path = tmp_path / "krea2.safetensors"
     checkpoint_path.touch()
@@ -66,7 +66,10 @@ def test_single_file_loader_constructs_and_materializes_model(monkeypatch, tmp_p
     loader._apply_fp8_layerwise_casting = lambda model, _config, _submodel: model
 
     monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", _TinyKrea2Transformer, raising=False)
-    monkeypatch.setattr(safetensors.torch, "load_file", lambda _path: {"weight": torch.ones(2, 2)})
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+        served_checkpoint({"weight": torch.ones(2, 2)}),
+    )
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -95,7 +98,6 @@ def test_single_file_loader_decodes_an_int8_convrot_checkpoint(monkeypatch, tmp_
     import json
 
     import diffusers
-    import safetensors.torch
 
     from invokeai.backend.quantization.int8_convrot import CONVROT_GROUP_SIZE, build_regular_hadamard
 
@@ -135,7 +137,10 @@ def test_single_file_loader_decodes_an_int8_convrot_checkpoint(monkeypatch, tmp_
     loader._apply_fp8_layerwise_casting = lambda model, _config, _submodel: model
 
     monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", _TinyInt8Krea2Transformer, raising=False)
-    monkeypatch.setattr(safetensors.torch, "load_file", lambda _path: state_dict)
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+        served_checkpoint(state_dict),
+    )
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -173,9 +178,86 @@ def test_single_file_loader_decodes_an_int8_convrot_checkpoint(monkeypatch, tmp_
     assert torch.corrcoef(torch.stack([dequantized, rotated.flatten()]))[0, 1].abs() < 0.2
 
 
+def test_single_file_loader_keeps_a_mixed_int4_build_named_only_in_its_header_packed(monkeypatch, tmp_path) -> None:
+    """The Starnodes converter deletes every per-tensor marker and names its layers in `_quantization_metadata`
+    alone, and most published int4 builds mix int8 layers in. Both have to be read, each layer installed as it is
+    stored, and the reservation has to charge the packed layer the half byte per weight it actually occupies."""
+    import json
+
+    import diffusers
+
+    from invokeai.backend.quantization.int8_convrot import CONVROT_GROUP_SIZE
+    from tests.fixtures.quantized_payloads import (
+        comfy_quant_marker,
+        convrot_w4a4_marker,
+        quantize_convrot,
+        quantize_convrot_int4,
+    )
+
+    torch.manual_seed(0)
+    original = torch.randn(4, CONVROT_GROUP_SIZE)
+    int4 = quantize_convrot_int4(original)
+    int8 = quantize_convrot(torch.randn(4, CONVROT_GROUP_SIZE))
+    int8_marker = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": CONVROT_GROUP_SIZE}
+    state_dict = {
+        "packed.weight": int4.packed,
+        "packed.weight_scale": int4.scale.view(-1),
+        "wide.weight": int8.codes,
+        "wide.weight_scale": int8.scale,
+        "wide.comfy_quant": comfy_quant_marker(int8_marker),
+    }
+    header = {
+        "_quantization_metadata": json.dumps({"format_version": "1.0", "layers": {"packed": convrot_w4a4_marker()}})
+    }
+
+    class _TinyMixedKrea2Transformer(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+            self.packed = torch.nn.Linear(CONVROT_GROUP_SIZE, 4, bias=False)
+            self.wide = torch.nn.Linear(CONVROT_GROUP_SIZE, 4, bias=False)
+
+    checkpoint_path = tmp_path / "krea2Int4Convrot_v10Turbo.safetensors"
+    checkpoint_path.touch()
+    config = Main_Checkpoint_Krea2_Config.model_construct(
+        path=str(checkpoint_path), variant=Krea2VariantType.Turbo, fp8_storage=None
+    )
+    loader = object.__new__(Krea2CheckpointModel)
+    loader._ram_cache = SimpleNamespace(make_room=MagicMock())
+    loader._logger = MagicMock()
+    loader._torch_device = torch.device("cpu")
+    loader._apply_fp8_layerwise_casting = lambda model, _config, _submodel: model
+
+    monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", _TinyMixedKrea2Transformer, raising=False)
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+        served_checkpoint(state_dict),
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.read_safetensors_metadata", lambda *_args: header
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
+        lambda: torch.device("cpu"),
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_bfloat16_safe_dtype",
+        lambda _device: torch.float32,
+    )
+
+    model = loader._load_from_singlefile(config)
+
+    (reserved,), _ = loader._ram_cache.make_room.call_args
+    assert reserved == (4 * CONVROT_GROUP_SIZE // 2 + 4 * 4) + (4 * CONVROT_GROUP_SIZE + 4 * 4)
+    assert type(model.packed) is Int4ConvrotLinear and type(model.wide) is Int8ConvrotLinear
+    decoded = model.packed._dequantized_weight(torch.device("cpu"), torch.float32)
+    assert torch.allclose(decoded, int4.dequantized, atol=1e-5)
+    assert torch.corrcoef(torch.stack([decoded.flatten(), original.flatten()]))[0, 1] > 0.98
+
+
 def test_diffusers_loader_reaches_transformer_from_pretrained(monkeypatch, tmp_path) -> None:
     config = Main_Diffusers_Krea2_Config.model_construct(path=str(tmp_path), repo_variant=None)
     loader = object.__new__(Krea2DiffusersModel)
+    loader._torch_device = torch.device("cpu")
     loaded_model = object()
     load_class = SimpleNamespace(from_pretrained=MagicMock(return_value=loaded_model))
     loader.get_hf_load_class = lambda _path, _submodel: load_class
@@ -226,6 +308,35 @@ def test_gguf_loader_constructs_and_materializes_model(monkeypatch, tmp_path) ->
     assert torch.equal(model.weight, torch.ones(2, 2))
 
 
+@pytest.mark.parametrize(("device_type", "expected"), [("mps", torch.float32), ("cpu", torch.bfloat16)])
+def test_gguf_loader_dequantizes_to_the_dtype_denoise_feeds_it(monkeypatch, tmp_path, device_type, expected) -> None:
+    """Denoise picks its inference dtype from the same policy; a GGUF loader that disagrees breaks every matmul."""
+    config = Main_GGUF_Krea2_Config.model_construct(path=str(tmp_path / "krea2.gguf"), variant=Krea2VariantType.Turbo)
+    compute_dtypes: list[torch.dtype] = []
+
+    class _Stop(Exception):
+        pass
+
+    def _record(_path, *, compute_dtype, **_kwargs):
+        compute_dtypes.append(compute_dtype)
+        raise _Stop
+
+    monkeypatch.setattr("invokeai.backend.model_manager.load.model_loaders.krea2.gguf_sd_loader", _record)
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
+        lambda: torch.device(device_type),
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_bfloat16_safe_dtype",
+        lambda _device: torch.bfloat16,
+    )
+
+    with pytest.raises(_Stop):
+        object.__new__(Krea2GGUFCheckpointModel)._load_from_gguf(config)
+
+    assert compute_dtypes == [expected]
+
+
 def _gguf_driver(monkeypatch, path, model_class):
     import diffusers
 
@@ -273,6 +384,35 @@ def test_gguf_loader_keeps_a_q8_cr_layer_int8_through_the_native_rename(monkeypa
     assert to_q.weight.dtype is torch.int8
     assert torch.allclose(to_q._dequantized_weight(torch.device("cpu"), torch.float32), payload.dequantized, atol=1e-5)
     assert isinstance(model.img_in.weight, GGMLTensor)
+
+
+def test_gguf_loader_keeps_a_q4_cr_layer_packed_through_the_native_rename(monkeypatch, tmp_path) -> None:
+    """Q4_CR's codes are stored packed and its scale in fp16; both have to reach an `Int4ConvrotLinear` under the
+    weight's diffusers name, decoding to the round trip with the scale ComfyUI-GGUF actually stored."""
+    from tests.fixtures.quantized_payloads import q4_cr_marker, quantize_convrot_int4, write_gguf
+
+    width = _TinyNativeKrea2.WIDTH
+    group_size = 4
+    torch.manual_seed(8)
+    payload = quantize_convrot_int4(torch.randn(width, width), group_size=group_size)
+    stored_scale = payload.scale.view(-1).half()
+    tensors = {
+        **_native_block(width),
+        "blocks.0.attn.wq.weight": payload.packed,
+        "blocks.0.attn.wq.weight_scale": stored_scale,
+    }
+    path = tmp_path / "krea2TurboINT4GGUF.gguf"
+    write_gguf(path, tensors, quant={"blocks.0.attn.wq.weight": q4_cr_marker(width, width, group_size=group_size)})
+    loader, config = _gguf_driver(monkeypatch, path, _TinyNativeKrea2)
+
+    model = loader._load_from_gguf(config)
+
+    to_q = model.transformer_blocks[0].attn.to_q
+    assert isinstance(to_q, Int4ConvrotLinear)
+    assert to_q.weight.shape == (width, width // 2)
+    # Each row of the round trip is proportional to its scale, so the fp16 rounding of the stored scale is exact.
+    expected = payload.dequantized * (stored_scale.float() / payload.scale.view(-1)).unsqueeze(1)
+    assert torch.allclose(to_q._dequantized_weight(torch.device("cpu"), torch.float32), expected, atol=1e-5)
 
 
 def test_gguf_loader_refuses_an_i8_tensor_no_metadata_claims(monkeypatch, tmp_path) -> None:
@@ -335,7 +475,7 @@ def test_checkpoint_encoder_loader_decodes_int8_and_does_not_call_it_fp8(monkeyp
             return cls()
 
     checkpoint_path = tmp_path / "qwen3vl_int8_convrot.safetensors"
-    checkpoint_path.touch()
+    safetensors_torch.save_file(state_dict, str(checkpoint_path))
     config = Qwen3VLEncoder_Checkpoint_Config.model_construct(path=str(checkpoint_path), name="encoder")
 
     fp8_calls: list = []
@@ -347,7 +487,6 @@ def test_checkpoint_encoder_loader_decodes_int8_and_does_not_call_it_fp8(monkeyp
     loader._apply_fp8_to_nn_module = lambda *a, **k: fp8_calls.append(a)
 
     monkeypatch.setattr(transformers, "Qwen3VLModel", _TinyEncoder, raising=False)
-    monkeypatch.setattr(safetensors_torch, "load_file", lambda _path: state_dict)
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -357,7 +496,7 @@ def test_checkpoint_encoder_loader_decodes_int8_and_does_not_call_it_fp8(monkeyp
         lambda _device: torch.float32,
     )
     monkeypatch.setattr(
-        "invokeai.backend.model_manager.load.model_loaders.krea2._device_supports_fp8_storage",
+        "invokeai.backend.model_manager.load.load_default._device_supports_fp8_storage",
         lambda _device, _logger: True,
     )
 
@@ -431,7 +570,6 @@ def test_an_int8_weight_without_a_marker_is_refused(monkeypatch, tmp_path) -> No
     import json
 
     import diffusers
-    import safetensors.torch
 
     class _TinyInt8Krea2Transformer(torch.nn.Module):
         def __init__(self, **_kwargs) -> None:
@@ -458,7 +596,11 @@ def test_an_int8_weight_without_a_marker_is_refused(monkeypatch, tmp_path) -> No
     loader._logger = MagicMock()
 
     monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", _TinyInt8Krea2Transformer, raising=False)
-    monkeypatch.setattr(safetensors.torch, "load_file", lambda _path: state_dict)
+    loader._torch_device = torch.device("cpu")
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+        served_checkpoint(state_dict),
+    )
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -496,9 +638,10 @@ def _int8_marker_blob(**overrides) -> torch.Tensor:
     return torch.frombuffer(bytearray(json.dumps(marker).encode("utf-8")), dtype=torch.uint8).clone()
 
 
-def _int8_transformer_driver(monkeypatch, tmp_path, model_class, state_dict):
+def _int8_transformer_driver(monkeypatch, tmp_path, model_class, state_dict, *, written: bool = False):
+    """The loader over ``state_dict``, served in place of the file read, or with ``written`` over a real file."""
     import diffusers
-    import safetensors.torch
+    from safetensors import torch as safetensors_torch
 
     checkpoint_path = tmp_path / "krea2_int8_convrot.safetensors"
     checkpoint_path.touch()
@@ -508,10 +651,17 @@ def _int8_transformer_driver(monkeypatch, tmp_path, model_class, state_dict):
     loader = object.__new__(Krea2CheckpointModel)
     loader._ram_cache = SimpleNamespace(make_room=MagicMock())
     loader._logger = MagicMock()
+    loader._torch_device = torch.device("cpu")
     loader._apply_fp8_layerwise_casting = lambda model, _config, _submodel: model
 
     monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", model_class, raising=False)
-    monkeypatch.setattr(safetensors.torch, "load_file", lambda _path: state_dict)
+    if written:
+        safetensors_torch.save_file(state_dict, str(checkpoint_path))
+    else:
+        monkeypatch.setattr(
+            "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+            served_checkpoint(state_dict),
+        )
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -587,7 +737,7 @@ def test_a_checkpoint_mixing_int8_and_fp8_is_refused(monkeypatch, tmp_path) -> N
     }
     loader, config = _int8_transformer_driver(monkeypatch, tmp_path, _TinyMixedKrea2, state_dict)
 
-    with pytest.raises(ValueError, match=r"weight scale\(s\) that no `int8_tensorwise` marker claims"):
+    with pytest.raises(ValueError, match=r"weight scale\(s\) that no int8 or int4 convrot marker claims"):
         loader._load_from_singlefile(config)
 
 
@@ -611,7 +761,7 @@ def test_the_encoder_names_itself_when_refusing_an_unmarked_int8_weight(monkeypa
             return cls()
 
     checkpoint_path = tmp_path / "qwen3vl_int8_convrot.safetensors"
-    checkpoint_path.touch()
+    safetensors_torch.save_file(state_dict, str(checkpoint_path))
     config = Qwen3VLEncoder_Checkpoint_Config.model_construct(path=str(checkpoint_path), name="encoder")
 
     loader = object.__new__(Qwen3VLEncoderCheckpointLoader)
@@ -621,7 +771,6 @@ def test_the_encoder_names_itself_when_refusing_an_unmarked_int8_weight(monkeypa
     loader._load_te_config = lambda _config: SimpleNamespace()
 
     monkeypatch.setattr(transformers, "Qwen3VLModel", _TinyEncoder, raising=False)
-    monkeypatch.setattr(safetensors_torch, "load_file", lambda _path: state_dict)
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -685,7 +834,7 @@ def test_a_merged_encoder_checkpoint_is_not_mistaken_for_a_mixed_format_one(
             return cls()
 
     checkpoint_path = tmp_path / "qwen3vl_int8_convrot.safetensors"
-    checkpoint_path.touch()
+    safetensors_torch.save_file(state_dict, str(checkpoint_path))
     config = Qwen3VLEncoder_Checkpoint_Config.model_construct(path=str(checkpoint_path), name="encoder")
 
     loader = object.__new__(Qwen3VLEncoderCheckpointLoader)
@@ -696,7 +845,6 @@ def test_a_merged_encoder_checkpoint_is_not_mistaken_for_a_mixed_format_one(
     loader._apply_fp8_to_nn_module = lambda *a, **k: None
 
     monkeypatch.setattr(transformers, "Qwen3VLModel", _TinyEncoder, raising=False)
-    monkeypatch.setattr(safetensors_torch, "load_file", lambda _path: state_dict)
     monkeypatch.setattr(
         "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
         lambda: torch.device("cpu"),
@@ -784,7 +932,6 @@ class _TinyNativeKrea2(torch.nn.Module):
 
 def _native_fp8_driver(monkeypatch, tmp_path, state_dict, observe: tuple[str, ...] = ()):
     import diffusers
-    import safetensors.torch
 
     from invokeai.backend.model_manager.load.model_loaders import krea2
     from tests.fixtures.loader_seams import Seam, prepare
@@ -794,7 +941,7 @@ def _native_fp8_driver(monkeypatch, tmp_path, state_dict, observe: tuple[str, ..
     config = Main_Checkpoint_Krea2_Config.model_construct(
         path=str(checkpoint), variant=Krea2VariantType.Turbo, fp8_storage=None
     )
-    seam = Seam(loader=Krea2CheckpointModel, module=krea2, load_file_host=safetensors.torch, patches_device=True)
+    seam = Seam(loader=Krea2CheckpointModel, module=krea2, patches_device=True)
     run = prepare(
         seam,
         monkeypatch,
@@ -926,7 +1073,7 @@ def test_an_nvfp4_layer_missing_its_global_scale_is_refused_before_the_cache_is_
 
     A packed uint8 weight with a block-scale grid and no `weight_scale_2` is the state a guard keyed
     on `weight_scale_2` -- the key the decode itself keys on -- lets straight through.
-    `_find_nvfp4_layers` refuses it and `test_nvfp4.py` pins that; what only a seam can answer is
+    `find_nvfp4_layers` refuses it and `test_nvfp4.py` pins that; what only a seam can answer is
     whether this loader reaches the detector before it asks the cache for room. Krea-2 pops on the
     *native* keys, before the conversion that remaps the payload paths, so the refusal has to survive
     being upstream of the rename as well as upstream of the reservation.
@@ -946,3 +1093,112 @@ def test_an_nvfp4_layer_missing_its_global_scale_is_refused_before_the_cache_is_
         run.load(config)
 
     assert run.reserved == []
+
+
+def test_gguf_loader_holds_rms_norm_weights_in_fp32_as_stored(monkeypatch, tmp_path) -> None:
+    """#10117: a bf16 norm weight against Krea2RMSNorm's float32 input rounds `1 + weight` and skips the fused kernel."""
+    import gguf
+    from diffusers.models.transformers.transformer_krea2 import Krea2RMSNorm
+
+    from invokeai.backend.quantization.gguf.ggml_tensor import GGMLTensor
+
+    class _NormHost(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+            self.norm = Krea2RMSNorm(4)
+
+    stored = torch.tensor([0.1234567, -0.0101, 0.5, 3e-4])  # not representable in bf16
+    checkpoint_path = tmp_path / "krea2.gguf"
+    loader, config = _gguf_driver(monkeypatch, checkpoint_path, _NormHost)
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_krea2_transformer_dtype",
+        lambda **_kwargs: torch.bfloat16,
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.gguf_sd_loader",
+        lambda _path, *, compute_dtype, **_kwargs: {
+            "norm.weight": GGMLTensor(
+                stored.clone(),
+                ggml_quantization_type=gguf.GGMLQuantizationType.F32,
+                tensor_shape=stored.shape,
+                compute_dtype=compute_dtype,
+            )
+        },
+    )
+
+    model = loader._load_from_gguf(config)
+
+    assert type(model.norm.weight.data) is torch.Tensor
+    assert model.norm.weight.dtype == torch.float32
+    assert torch.equal(model.norm.weight.data, stored)
+
+
+@pytest.mark.parametrize("stored_dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+def test_single_file_loader_holds_rms_norm_weights_in_fp32_as_stored(monkeypatch, tmp_path, stored_dtype) -> None:
+    """#10117: the bf16 state-dict cast must not round a norm weight before it is widened to float32."""
+    import diffusers
+    from diffusers.models.transformers.transformer_krea2 import Krea2RMSNorm
+
+    class _NormHost(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+            self.norm = Krea2RMSNorm(4)
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+
+    stored = torch.tensor([0.1234567, -0.0101, 0.5, 3e-4]).to(stored_dtype)  # not representable in bf16
+    assert not torch.equal(stored.to(torch.bfloat16).to(stored_dtype), stored)
+    served_norm = stored.clone()
+    checkpoint_path = tmp_path / "krea2.safetensors"
+    checkpoint_path.touch()
+    config = Main_Checkpoint_Krea2_Config.model_construct(
+        path=str(checkpoint_path), variant=Krea2VariantType.Turbo, fp8_storage=None
+    )
+    loader = object.__new__(Krea2CheckpointModel)
+    loader._ram_cache = SimpleNamespace(make_room=MagicMock())
+    loader._logger = MagicMock()
+    loader._torch_device = torch.device("cpu")
+    loader._apply_fp8_layerwise_casting = lambda model, _config, _submodel: model
+    monkeypatch.setattr(diffusers, "Krea2Transformer2DModel", _NormHost, raising=False)
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.load_safetensors_checkpoint",
+        served_checkpoint({"norm.weight": served_norm, "proj.weight": torch.ones(4, 4, dtype=stored_dtype)}),
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_torch_device",
+        lambda: torch.device("cpu"),
+    )
+    monkeypatch.setattr(
+        "invokeai.backend.model_manager.load.model_loaders.krea2.TorchDevice.choose_bfloat16_safe_dtype",
+        lambda _device: torch.bfloat16,
+    )
+
+    model = loader._load_from_singlefile(config)
+
+    assert model.norm.weight.dtype == torch.float32
+    assert torch.equal(model.norm.weight.data, stored.to(torch.float32))
+    assert model.proj.weight.dtype == torch.bfloat16
+    # A checkpoint tensor is an mmap view of the file; keeping it would pin the file for the model's lifetime.
+    assert model.norm.weight.untyped_storage().data_ptr() != served_norm.untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize("prefix", ["", "model.diffusion_model."], ids=["bare", "comfyui-prefixed"])
+def test_the_final_layers_the_conversion_discards_are_never_read(monkeypatch, tmp_path, prefix: str) -> None:
+    """`last.up` and `last.down` of a native checkpoint have no module in the diffusers model. Read through ``pread``
+    they would cost their size in process memory only to be dropped."""
+    from invokeai.backend.model_manager.configs.main import KREA2_DISCARDED_NATIVE_FINAL_LAYERS
+
+    class _TinyKrea2(torch.nn.Module):
+        def __init__(self, **_kwargs) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 4, bias=False)
+
+    state_dict = {f"{prefix}proj.weight": torch.ones(4, 4)}
+    for layer in KREA2_DISCARDED_NATIVE_FINAL_LAYERS:
+        state_dict[f"{prefix}{layer}.weight"] = torch.ones(8, 8).to(torch.float8_e4m3fn)
+        state_dict[f"{prefix}{layer}.weight_scale"] = torch.tensor(1.0)
+    loader, config = _int8_transformer_driver(monkeypatch, tmp_path, _TinyKrea2, state_dict, written=True)
+    log = record_reads(monkeypatch)
+
+    loader._load_from_singlefile(config)
+
+    assert set(log.tensors) == {f"{prefix}proj.weight"}

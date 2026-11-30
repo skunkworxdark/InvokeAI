@@ -3,11 +3,9 @@ import type { GenerateWidgetValues } from '@features/generation/contracts';
 import type { ModelConfig } from '@features/models';
 
 import {
+  addReferenceImages,
   createReferenceImageId,
   generatedImageToReferenceImage,
-  getDefaultReferenceImageConfig,
-  getMaxReferenceImages,
-  isReferenceImageSupported,
   isSupportedGenerateModel,
 } from '@features/generation/settings';
 
@@ -27,20 +25,24 @@ export const appendReferenceImage = ({
   models: ModelConfig[];
 }): AppendReferenceImageResult => {
   const supportedModels = models.filter(isSupportedGenerateModel);
-  const currentValues = getCurrentGenerateValues({ generateValues, supportedModels });
+  const currentValues = getCurrentGenerateValues({ generateValues, models, supportedModels });
 
-  if (!currentValues || !isReferenceImageSupported(currentValues.model)) {
+  if (!currentValues) {
     return { status: 'unsupported' };
   }
-  if (currentValues.referenceImages.length >= getMaxReferenceImages(currentValues.model)) {
-    return { status: 'full' };
+
+  const { referenceImages, refusal } = addReferenceImages({
+    additions: [{ id: createReferenceImageId(), image: generatedImageToReferenceImage(image) }],
+    components: currentValues,
+    mode: 'strict',
+    model: currentValues.model,
+    models,
+    referenceImages: currentValues.referenceImages,
+  });
+
+  if (refusal) {
+    return { status: refusal === 'full' ? 'full' : 'unsupported' };
   }
 
-  const referenceImage = {
-    config: getDefaultReferenceImageConfig(currentValues.model, models, generatedImageToReferenceImage(image)),
-    id: createReferenceImageId(),
-    isEnabled: true,
-  };
-
-  return { referenceImages: [...currentValues.referenceImages, referenceImage], status: 'appended' };
+  return { referenceImages, status: 'appended' };
 };

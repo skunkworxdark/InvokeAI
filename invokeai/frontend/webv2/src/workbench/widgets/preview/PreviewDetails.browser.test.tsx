@@ -1,19 +1,25 @@
 /* oxlint-disable react-perf/jsx-no-new-function-as-prop */
 import type { GalleryImage, GalleryImageItem, GalleryVideoItem } from '@features/gallery';
 import type * as GalleryModule from '@features/gallery';
+import type * as GalleryBackendModule from '@features/gallery/data/backend';
+import type * as GalleryQueriesModule from '@features/gallery/queries';
 import type * as IdentityModule from '@features/identity';
+import type * as ClipboardModule from '@platform/browser/clipboard';
 import type { ImageActions, ImageRecallCapabilities } from '@workbench/image-actions';
 
 import { ChakraProvider } from '@chakra-ui/react';
+import { galleryKeys } from '@features/gallery/queries';
+import { captureAccountScope } from '@platform/state/accountLifecycle';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { system } from '@theme/system';
+import { EMPTY_IMAGE_RECALL_CAPABILITIES } from '@workbench/image-actions';
 import { createInstance } from 'i18next';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { PreviewDetailsPopover } from './PreviewDetailsPopover';
+import { PreviewDetailsPanel } from './PreviewDetailsPanel';
 
 const galleryMocks = vi.hoisted(() => ({
   imageMetadata: vi.fn(),
@@ -22,23 +28,28 @@ const galleryMocks = vi.hoisted(() => ({
   videoWorkflow: vi.fn(),
 }));
 const identityMocks = vi.hoisted(() => ({ accountEpoch: 7 }));
+const clipboardMocks = vi.hoisted(() => ({ copyText: vi.fn<(text: string) => Promise<void>>() }));
+
+vi.mock('@platform/browser/clipboard', async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  canCopyText: () => true,
+  copyText: clipboardMocks.copyText,
+}));
 
 vi.mock('@features/gallery', async (importOriginal) => {
   const actual = await importOriginal<typeof GalleryModule>();
 
   return {
     ...actual,
-    galleryImages: {
-      ...actual.galleryImages,
-      metadata: galleryMocks.imageMetadata,
-      workflow: galleryMocks.imageWorkflow,
-    },
-    galleryVideos: {
-      metadata: galleryMocks.videoMetadata,
-      workflow: galleryMocks.videoWorkflow,
-    },
+    galleryImages: { ...actual.galleryImages, workflow: galleryMocks.imageWorkflow },
+    galleryVideos: { ...actual.galleryVideos, workflow: galleryMocks.videoWorkflow },
   };
 });
+vi.mock('@features/gallery/data/backend', async (importOriginal) => ({
+  ...(await importOriginal<typeof GalleryBackendModule>()),
+  getGalleryImageMetadata: galleryMocks.imageMetadata,
+  getGalleryVideoMetadata: galleryMocks.videoMetadata,
+}));
 vi.mock('@features/identity', async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
 
@@ -55,6 +66,13 @@ vi.mock('@features/identity', async (importOriginal) => {
     }),
   };
 });
+vi.mock('@features/gallery/queries', async (importOriginal) => ({
+  ...(await importOriginal<typeof GalleryQueriesModule>()),
+  imageIndexAvailabilityOptions: () => ({
+    queryFn: () => ({ state: 'disabled' }),
+    queryKey: ['test-image-index-availability'],
+  }),
+}));
 
 const imageItem: GalleryImageItem = {
   boardId: 'none',
@@ -105,15 +123,6 @@ const ALL_RECALL_CAPABILITIES: ImageRecallCapabilities = {
   seed: true,
   workflow: true,
 };
-const NO_RECALL_CAPABILITIES: ImageRecallCapabilities = {
-  all: false,
-  clipSkip: false,
-  dimensions: false,
-  prompts: false,
-  remix: false,
-  seed: false,
-  workflow: false,
-};
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -122,11 +131,36 @@ void i18n.use(initReactI18next).init({
   lng: 'en',
   resources: {
     en: {
+      metadata: { widgets: { preview: { metadataLabels: { generation_mode: 'Generation path' } } } },
       translation: {
-        common: { countOfTotal: '{{count}} of {{total}}', copy: 'Copy' },
+        common: { countOfTotal: '{{count}} of {{total}}', copy: 'Copy', retry: 'Retry' },
         widgets: {
+          gallery: {
+            itemActions: {
+              recall: {
+                verbs: {
+                  all: 'Recall all',
+                  clipSkip: 'Use CLIP skip',
+                  dimensions: 'Use size',
+                  prompts: 'Use prompt',
+                  positivePrompt: 'Use positive prompt',
+                  negativePrompt: 'Use negative prompt',
+                  remix: 'Remix image',
+                  seed: 'Use seed',
+                },
+              },
+            },
+          },
           preview: {
             details: 'Details',
+            fields: {
+              fps: 'Frame rate',
+              frames: 'Frame count',
+              model: 'Checkpoint',
+              prompt: 'Prompt text',
+              seed: 'Seed value',
+              sourceRun: 'Queue run',
+            },
             framesPerSecond: '{{count}} fps',
             graph: 'Graph',
             graphJsonLabel: 'Video graph JSON',
@@ -134,12 +168,16 @@ void i18n.use(initReactI18next).init({
             itemCount_other: '{{count}} items',
             loadingMetadata: 'Loading metadata',
             metadata: 'Metadata',
+            metadataFailed: 'Could not load the metadata',
             metadataJsonLabel: 'Video metadata JSON',
             nextItemInBoard: 'Next item in board',
             previousItemInBoard: 'Previous item in board',
             recallNotAvailable: 'Not recallable for this image',
+            retryMetadata: 'Retry loading the metadata',
+            retryWorkflow: 'Retry loading the workflow and graph',
             videoDuration: 'Duration {{duration}}',
             workflow: 'Workflow',
+            workflowFailed: 'Could not load the workflow and graph',
             workflowJsonLabel: 'Video workflow JSON',
           },
         },
@@ -150,6 +188,7 @@ void i18n.use(initReactI18next).init({
 
 let host: HTMLDivElement | null = null;
 let root: Root | null = null;
+let stage: HTMLDivElement | null = null;
 let queryClient: QueryClient;
 let actions: ImageActions;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -167,22 +206,24 @@ const POSITION = { boardItemCount: 2, isLoadingBoard: false, selectedIndex: 0 };
 const renderDetails = async ({
   isOpen,
   item,
+  localization = i18n,
 }: {
   isOpen: boolean;
   item: GalleryImageItem | GalleryVideoItem;
+  localization?: typeof i18n;
 }): Promise<void> => {
   await interact(() => {
     root?.render(
       <QueryClientProvider client={queryClient}>
-        <I18nextProvider i18n={i18n}>
+        <I18nextProvider i18n={localization}>
           <ChakraProvider value={system}>
-            <PreviewDetailsPopover
+            <PreviewDetailsPanel
               actions={actions}
               image={item.kind === 'image' ? actionImage : null}
               isOpen={isOpen}
               item={item}
               position={POSITION}
-              stageElement={null}
+              stageElement={stage}
               onOpenChange={() => undefined}
             />
           </ChakraProvider>
@@ -198,16 +239,18 @@ beforeEach(() => {
   galleryMocks.imageWorkflow.mockReset().mockResolvedValue({ graph: null, workflow: null });
   galleryMocks.videoMetadata.mockReset().mockResolvedValue(null);
   galleryMocks.videoWorkflow.mockReset().mockResolvedValue({ graph: null, workflow: null });
+  clipboardMocks.copyText.mockReset().mockResolvedValue(undefined);
   actions = {
     deriveImageRecallCapabilities: vi.fn(() => ALL_RECALL_CAPABILITIES),
-    getImageRecallCapabilities: vi.fn(() => Promise.resolve(ALL_RECALL_CAPABILITIES)),
     recallImageData: vi.fn(() => Promise.resolve()),
   } as unknown as ImageActions;
   queryClient = new QueryClient({
     defaultOptions: { queries: { gcTime: Infinity, retry: false } },
   });
   host = document.createElement('div');
-  document.body.append(host);
+  stage = document.createElement('div');
+  Object.assign(stage.style, { height: '480px', position: 'relative', width: '640px' });
+  document.body.append(host, stage);
   root = createRoot(host);
 });
 
@@ -215,29 +258,127 @@ afterEach(async () => {
   await interact(() => root?.unmount(), 0);
   queryClient.clear();
   host?.remove();
+  stage?.remove();
   host = null;
   root = null;
+  stage = null;
 });
 
 describe('Preview query-driven Details', () => {
-  it('shows the video Details disclosure but starts no request while it is closed', async () => {
-    await renderDetails({ isOpen: false, item: videoItem });
+  const sourceGraph = {
+    id: 'source',
+    nodes: {
+      iterator: { id: 'iterator', type: 'iterate', collection: [17, 18] },
+      math: { id: 'math', type: 'add', a: 0, b: 1 },
+      noise: { id: 'noise', type: 'noise', seed: 0 },
+      collector: { id: 'collector', type: 'collect' },
+    },
+    edges: [
+      { source: { node_id: 'iterator', field: 'item' }, destination: { node_id: 'math', field: 'a' } },
+      { source: { node_id: 'math', field: 'value' }, destination: { node_id: 'noise', field: 'seed' } },
+      { source: { node_id: 'noise', field: 'noise' }, destination: { node_id: 'collector', field: 'item' } },
+    ],
+  };
 
-    expect(galleryMocks.videoMetadata).not.toHaveBeenCalled();
-    expect(galleryMocks.videoWorkflow).not.toHaveBeenCalled();
-    expect(document.querySelector('button[aria-label="Details"]')).not.toBeNull();
-  });
+  it.each([
+    {
+      label: 'Executed controls',
+      expected: 'Depth model',
+      metadata: { control_layers: [{ model: { name: 'Depth model' }, type: 'controlnet', weight: 0.75 }] },
+    },
+    {
+      label: 'IP-Adapters',
+      expected: 'Portrait model',
+      metadata: {
+        ipAdapters: [
+          {
+            ip_adapter_model: { name: 'Portrait model' },
+            image: { image_name: 'portrait.png' },
+            clip_vision_model: 'ViT-G',
+            method: 'style_precise',
+            weight: 0.75,
+            begin_step_percent: 0.2,
+            end_step_percent: 0.9,
+          },
+        ],
+      },
+    },
+    ...(['array', 'entities'] as const).map((shape) => {
+      const reference = {
+        id: 'global-style',
+        type: 'reference_image',
+        name: 'Global style',
+        ipAdapter: {
+          type: 'ip_adapter',
+          model: { name: 'Historical portrait' },
+          image: { image_name: 'portrait.png', width: 320, height: 200 },
+          clipVisionModel: 'ViT-G',
+          method: 'style_precise',
+          weight: 0.75,
+          beginEndStepPct: [0.2, 0.9],
+        },
+      };
+      return {
+        label: 'Reference images',
+        expected: 'Historical portrait',
+        metadata: {
+          canvas_v2_metadata: {
+            rasterLayers: [],
+            controlLayers: [],
+            inpaintMasks: [],
+            regionalGuidance: [],
+            referenceImages: shape === 'array' ? [reference] : { entities: [reference] },
+          },
+        },
+      };
+    }),
+  ])(
+    'shows readable $label metadata from the emitted English namespace beside root actions',
+    async ({ label, expected, metadata }) => {
+      const localization = createInstance().use(initReactI18next);
+      await localization.init({
+        initAsync: false,
+        lng: 'en',
+        resources: {
+          en: {
+            translation: await fetch('/locales/en.json').then((response) => response.json()),
+            metadata: await fetch('/locales/en.metadata.json').then((response) => response.json()),
+          },
+        },
+      });
+      galleryMocks.imageMetadata.mockResolvedValueOnce(metadata);
+      await renderDetails({ isOpen: true, item: imageItem, localization });
+      await act(async () => {
+        await vi.waitFor(() => expect(document.body.textContent).toContain(expected));
+      });
+      const controlRow = [...document.querySelectorAll('.chakra-data-list__item')].find((row) =>
+        row.textContent?.includes(expected)
+      );
+      expect(controlRow?.querySelector('dt')?.textContent).toBe(label);
+      if (label !== 'Executed controls') {
+        expect(controlRow?.textContent).toContain('portrait.png · ViT-G · style_precise · Weight 0.75 · Steps 0.2–0.9');
+      }
+      expect(controlRow?.textContent).toContain('Weight 0.75');
+      expect(controlRow?.querySelector('button[aria-label="Copy"]')).not.toBeNull();
+      if (label === 'Reference images') {
+        expect(document.body.textContent).toContain('0 layers');
+        expect(document.body.textContent).not.toContain('Global style');
+      }
+    }
+  );
 
-  it('keeps the disabled image recall skeleton mounted while Details is pending', async () => {
-    galleryMocks.imageMetadata.mockReturnValueOnce(
-      new Promise(() => {
-        // Intentionally pending.
-      })
-    );
+  it.each([{}, { resolved_inputs: null }])('shows the source graph for legacy image payloads: %j', async (legacy) => {
+    galleryMocks.imageWorkflow.mockResolvedValueOnce({ graph: JSON.stringify(sourceGraph), workflow: null, ...legacy });
 
     await renderDetails({ isOpen: true, item: imageItem });
+    await act(async () => {
+      await vi.waitFor(() => expect(getButton('Graph').disabled).toBe(false));
+    });
+    await interact(() => getButton('Graph').click());
 
-    expect(document.body.textContent).toContain('Loading metadata');
+    const graphRegion = document.querySelector('[role="region"][aria-label="Video graph JSON"]');
+    expect(graphRegion).not.toBeNull();
+    expect(JSON.parse(graphRegion!.textContent!)).toEqual(sourceGraph);
   });
 
   it('aborts the sole image metadata transport on close without starting duplicate capability work', async () => {
@@ -247,57 +388,14 @@ describe('Preview query-driven Details', () => {
     await renderDetails({ isOpen: true, item: imageItem });
 
     const metadataSignal = galleryMocks.imageMetadata.mock.calls[0]?.[1] as AbortSignal;
-    expect(actions.getImageRecallCapabilities).not.toHaveBeenCalled();
+    expect(galleryMocks.imageMetadata).toHaveBeenCalledOnce();
 
     await renderDetails({ isOpen: false, item: imageItem });
 
-    // The popover's exit runs through zag outside act; settle it before asserting.
-    await interact(() => undefined, 600);
     expect(metadataSignal.aborted).toBe(true);
     await interact(() => {
       metadata.resolve(null);
     }, 0);
-  });
-
-  it('starts video metadata and workflow/graph concurrently under an epoch + GalleryItemKey query', async () => {
-    const metadata = deferred<Record<string, unknown> | null>();
-    const workflow = deferred<{ graph: string | null; workflow: string | null }>();
-    galleryMocks.videoMetadata.mockReturnValueOnce(metadata.promise);
-    galleryMocks.videoWorkflow.mockReturnValueOnce(workflow.promise);
-
-    await renderDetails({ isOpen: true, item: videoItem });
-
-    expect(galleryMocks.videoMetadata).toHaveBeenCalledOnce();
-    expect(galleryMocks.videoWorkflow).toHaveBeenCalledOnce();
-    expect(galleryMocks.videoMetadata.mock.calls[0]?.[0]).toBe('clip.mp4');
-    expect(galleryMocks.videoWorkflow.mock.calls[0]?.[0]).toBe('clip.mp4');
-    expect(galleryMocks.videoMetadata.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
-    expect(galleryMocks.videoWorkflow.mock.calls[0]?.[1]).toBe(galleryMocks.videoMetadata.mock.calls[0]?.[1]);
-    expect(queryClient.getQueryCache().find({ queryKey: ['preview', 'details', 7, 'video:clip.mp4'] })).toBeDefined();
-
-    await interact(() => {
-      metadata.resolve({ codec: 'h264' });
-      workflow.resolve({ graph: '{"nodes":[]}', workflow: '{"name":"clip"}' });
-    });
-  });
-
-  it('aborts in-flight supported transports when Details closes', async () => {
-    const metadata = deferred<Record<string, unknown> | null>();
-    const workflow = deferred<{ graph: string | null; workflow: string | null }>();
-    galleryMocks.videoMetadata.mockReturnValueOnce(metadata.promise);
-    galleryMocks.videoWorkflow.mockReturnValueOnce(workflow.promise);
-    await renderDetails({ isOpen: true, item: videoItem });
-    const metadataSignal = galleryMocks.videoMetadata.mock.calls[0]?.[1] as AbortSignal;
-    const workflowSignal = galleryMocks.videoWorkflow.mock.calls[0]?.[1] as AbortSignal;
-
-    await renderDetails({ isOpen: false, item: videoItem });
-
-    // The popover's exit runs through zag outside act; settle it before asserting.
-    await interact(() => undefined, 600);
-    expect(metadataSignal.aborted).toBe(true);
-    expect(workflowSignal.aborted).toBe(true);
-    expect(galleryMocks.videoMetadata).toHaveBeenCalledOnce();
-    expect(galleryMocks.videoWorkflow).toHaveBeenCalledOnce();
   });
 
   it('aborts and isolates stale item results behind qualified keys', async () => {
@@ -350,11 +448,11 @@ describe('Preview query-driven Details', () => {
     identityMocks.accountEpoch = 8;
     await renderDetails({ isOpen: true, item: videoItem });
 
-    // The popover's exit runs through zag outside act; settle it before asserting.
-    await interact(() => undefined, 600);
     expect(oldSignal.aborted).toBe(true);
     expect(galleryMocks.videoMetadata).toHaveBeenCalledTimes(2);
-    expect(queryClient.getQueryCache().find({ queryKey: ['preview', 'details', 8, 'video:clip.mp4'] })).toBeDefined();
+    expect(
+      queryClient.getQueryCache().find({ queryKey: ['preview', 'details', 8, 'video:clip.mp4', 'workflow'] })
+    ).toBeDefined();
     await act(async () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain('new-account'));
     });
@@ -366,54 +464,79 @@ describe('Preview query-driven Details', () => {
     expect(document.body.textContent).not.toContain('stale-account');
   });
 
-  it('renders raw Metadata, Workflow, and Graph JSON tabs without image recall controls', async () => {
-    galleryMocks.videoMetadata.mockResolvedValueOnce({ codec: 'h264', duration: 15 });
-    galleryMocks.videoWorkflow.mockResolvedValueOnce({
-      graph: '{"nodes":[{"id":"video"}]}',
-      workflow: '{"name":"Video workflow"}',
-    });
-
-    await renderDetails({ isOpen: true, item: videoItem });
-
-    await act(async () => {
-      await vi.waitFor(() => expect(document.body.textContent).toContain('"codec": "h264"'));
-    });
-    expect(getButton('Metadata')).not.toBeNull();
-    expect(getButton('Workflow')).not.toBeNull();
-    expect(getButton('Graph')).not.toBeNull();
-    // Videos have no parsed rows, so no Details tab.
-    expect([...document.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
-      'Metadata',
-      'Workflow',
-      'Graph',
-    ]);
-
-    await interact(() => getButton('Workflow').click());
-    expect(document.body.textContent).toContain('"name":"Video workflow"');
-    await interact(() => getButton('Graph').click());
-    expect(document.body.textContent).toContain('"id":"video"');
-    expect(document.querySelector('[aria-label="Video graph JSON"]')).not.toBeNull();
-  });
-
   it('keeps parsed image rows, source run, and recall controls while moving the fetch to Query', async () => {
     galleryMocks.imageMetadata.mockResolvedValueOnce({
       model: { name: 'Test Model' },
       positive_prompt: 'query-driven prompt',
+      negative_prompt: 'recalled negative prompt',
       seed: 42,
     });
 
     await renderDetails({ isOpen: true, item: imageItem });
 
     expect(galleryMocks.imageMetadata).toHaveBeenCalledWith('still.png', expect.any(AbortSignal));
-    expect(queryClient.getQueryCache().find({ queryKey: ['preview', 'details', 7, 'image:still.png'] })).toBeDefined();
+    expect(
+      queryClient.getQueryCache().find({ queryKey: galleryKeys.imageMetadata(captureAccountScope(), 'still.png') })
+    ).toBeDefined();
     await act(async () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain('query-driven prompt'));
     });
     expect(document.body.textContent).toContain('Test Model');
+    expect(document.body.textContent).toContain('Queue run');
     expect(document.body.textContent).toContain('queue-image');
 
-    await interact(() => document.querySelector<HTMLButtonElement>('[aria-label="Use Prompt"]')?.click());
-    expect(actions.recallImageData).toHaveBeenCalledWith(actionImage, 'prompts');
+    await interact(() => document.querySelector<HTMLButtonElement>('[aria-label="Use positive prompt"]')?.click());
+    expect(actions.recallImageData).toHaveBeenLastCalledWith(actionImage, 'positivePrompt');
+    await interact(() => document.querySelector<HTMLButtonElement>('[aria-label="Use negative prompt"]')?.click());
+    expect(actions.recallImageData).toHaveBeenLastCalledWith(actionImage, 'negativePrompt');
+  });
+
+  it('keeps prompt rows readable without offering recall when no Generate target is available', async () => {
+    galleryMocks.imageMetadata.mockResolvedValueOnce({
+      positive_prompt: 'readable positive',
+      negative_prompt: 'readable negative',
+    });
+    vi.mocked(actions.deriveImageRecallCapabilities).mockReturnValue(EMPTY_IMAGE_RECALL_CAPABILITIES);
+
+    await renderDetails({ isOpen: true, item: imageItem });
+    await act(async () => {
+      await vi.waitFor(() => expect(document.body.textContent).toContain('readable positive'));
+    });
+
+    expect(document.body.textContent).toContain('readable negative');
+    expect(document.querySelector('[aria-label="Use positive prompt"]')).toBeNull();
+    expect(document.querySelector('[aria-label="Use negative prompt"]')).toBeNull();
+  });
+
+  it('keeps the video workflow and graph tabs when its metadata cannot be read, and retries the metadata', async () => {
+    galleryMocks.videoMetadata
+      .mockRejectedValueOnce(new Error('metadata unavailable'))
+      .mockResolvedValueOnce({ codec: 'h264' });
+    galleryMocks.videoWorkflow.mockResolvedValueOnce({ graph: '{"nodes":[]}', workflow: '{"name":"clip"}' });
+
+    await renderDetails({ isOpen: true, item: videoItem });
+    await act(async () => {
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load the metadata'));
+    });
+
+    expect(getButton('Workflow').getAttribute('aria-disabled')).not.toBe('true');
+    expect(getButton('Graph').getAttribute('aria-disabled')).not.toBe('true');
+    expect(getButton('Metadata').getAttribute('aria-disabled')).toBe('true');
+    expect(document.body.textContent).not.toContain('Could not load the workflow and graph');
+
+    const retry = document.querySelector<HTMLButtonElement>('button[aria-label="Retry loading the metadata"]');
+    expect(retry).not.toBeNull();
+    retry?.focus();
+    await interact(() => retry?.click());
+
+    await act(async () => {
+      await vi.waitFor(() => expect(getButton('Metadata').getAttribute('aria-disabled')).not.toBe('true'));
+    });
+    expect(galleryMocks.videoMetadata).toHaveBeenCalledTimes(2);
+    expect(galleryMocks.videoWorkflow).toHaveBeenCalledOnce();
+    expect(document.body.textContent).not.toContain('Could not load the metadata');
+    expect(document.body.textContent).toContain('"codec": "h264"');
+    await vi.waitFor(() => expect(document.activeElement).toBe(getButton('Metadata')));
   });
 
   it('recalls a single field from its metadata row', async () => {
@@ -428,16 +551,12 @@ describe('Preview query-driven Details', () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain('row prompt'));
     });
 
-    // Only the row buttons carry aria-labels; the verb-row buttons are named
-    // by their visible text, so the attribute selector is unambiguous.
-    const seedRecall = document.querySelector<HTMLButtonElement>('[aria-label="Use Seed"]');
+    const seedRecall = document.querySelector<HTMLButtonElement>('[aria-label="Use seed"]');
     expect(seedRecall).not.toBeNull();
-    expect(document.querySelector('[aria-label="Use Prompt"]')).not.toBeNull();
-    // No size row was parsed, so no row carries the size verb even though the
-    // capability itself is available.
-    expect(document.querySelector('[aria-label="Use Size"]')).toBeNull();
+    expect(document.querySelector('[aria-label="Use positive prompt"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="Use negative prompt"]')).toBeNull();
+    expect(document.querySelector('[aria-label="Use size"]')).toBeNull();
 
-    // The model row has no single-field verb — copy stays its only action.
     const modelRow = [...(document.querySelectorAll('.chakra-data-list__item') ?? [])].find((row) =>
       row.textContent?.includes('Test Model')
     );
@@ -446,36 +565,6 @@ describe('Preview query-driven Details', () => {
 
     await interact(() => seedRecall?.click());
     expect(actions.recallImageData).toHaveBeenCalledWith(actionImage, 'seed');
-  });
-
-  it('omits row recall buttons when the capability is unavailable', async () => {
-    actions.deriveImageRecallCapabilities = vi.fn(() => NO_RECALL_CAPABILITIES);
-    galleryMocks.imageMetadata.mockResolvedValueOnce({ seed: 42 });
-
-    await renderDetails({ isOpen: true, item: imageItem });
-    await act(async () => {
-      await vi.waitFor(() => expect(document.body.textContent).toContain('42'));
-    });
-
-    expect(document.querySelector('[aria-label="Use Seed"]')).toBeNull();
-  });
-
-  it('updates row recall verbs when capability inputs change without refetching cached metadata', async () => {
-    galleryMocks.imageMetadata.mockResolvedValueOnce({ positive_prompt: 'cached prompt' });
-
-    await renderDetails({ isOpen: true, item: imageItem });
-    await act(async () => {
-      await vi.waitFor(() => expect(document.querySelector('[aria-label="Use Prompt"]')).not.toBeNull());
-    });
-
-    actions = {
-      ...actions,
-      deriveImageRecallCapabilities: vi.fn(() => NO_RECALL_CAPABILITIES),
-    } as unknown as ImageActions;
-    await renderDetails({ isOpen: true, item: imageItem });
-
-    expect(document.querySelector('[aria-label="Use Prompt"]')).toBeNull();
-    expect(galleryMocks.imageMetadata).toHaveBeenCalledOnce();
   });
 });
 

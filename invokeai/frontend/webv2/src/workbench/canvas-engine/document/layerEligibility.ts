@@ -18,10 +18,16 @@ export const isLayerPaintable = (layer: CanvasLayerContract): boolean =>
   isLayerEditable(layer) && layer.type !== 'control';
 
 /** Overlay layers show where an effect applies, so they can be hidden on screen without leaving generation. */
-export type HideableLayer = Extract<CanvasLayerContract, { type: 'control' | 'inpaint_mask' | 'regional_guidance' }>;
+export type HideableLayer = Extract<
+  CanvasLayerContract,
+  { type: 'control' | 'inpaint_mask' | 'regional_guidance' | 'vector' }
+>;
 
 export const isHideableLayer = (layer: CanvasLayerContract): layer is HideableLayer =>
-  layer.type === 'control' || layer.type === 'inpaint_mask' || layer.type === 'regional_guidance';
+  layer.type === 'control' ||
+  layer.type === 'inpaint_mask' ||
+  layer.type === 'regional_guidance' ||
+  layer.type === 'vector';
 
 /** Display only: generation and export never consult it. Groups are hideable in overlay stacks. */
 export const isLayerHidden = (layer: CanvasLayerContract): boolean => isHideableLayer(layer) && layer.isHidden === true;
@@ -49,3 +55,10 @@ export const isLeafPaintable = (leaf: SemanticLeaf | null | undefined): leaf is 
 /** {@link isMergeableRasterLayer} with the leaf's ancestors applied. */
 export const isMergeableRasterLeaf = (leaf: SemanticLeaf | null | undefined): leaf is SemanticLeaf =>
   isLeafEditable(leaf) && leaf.layer.type === 'raster' && isPixelBackedLayer(leaf.layer);
+
+/**
+ * Why a tool cannot edit `leaf`, folding its ancestors: hidden (disabled) before locked, since a layer the user cannot
+ * see is the first thing to fix. Null when it can be edited.
+ */
+export const leafEditRefusal = (leaf: SemanticLeaf): 'layer-hidden' | 'layer-locked' | null =>
+  !leaf.contributionEnabled ? 'layer-hidden' : leaf.effectiveLocked ? 'layer-locked' : null;

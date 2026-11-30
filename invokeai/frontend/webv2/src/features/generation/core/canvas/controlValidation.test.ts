@@ -1,4 +1,4 @@
-import { seedArchitectureCapabilities } from '@features/generation/core/architectureCapabilities.testing';
+import { seedArchitectureCapabilities } from '@features/models/core/architectureCapabilities.testing';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -177,7 +177,6 @@ describe('getControlValidationReason', () => {
   it.each(['klein_4b', 'klein_9b', 'klein_9b_base', undefined])(
     'refuses the FLUX.2 control on variant %s before asking for a model or valid values',
     (mainVariant) => {
-      // Capabilities are per base, so the variant is the policy's to judge; the denoise refuses everything but dev.
       const klein = {
         adapterModel: { base: 'flux2', type: 'controlnet' },
         beginEndStepPct: [0, 1] as [number, number],
@@ -266,7 +265,6 @@ describe('Anima ControlNet-LLLite validation', () => {
     expect(isAnimaInpaintAdapterModel({ ...adapter, cond_in_channels: 3 })).toBe(false);
     expect(isAnimaInpaintAdapterModel({ ...adapter, base: 'sdxl' })).toBe(false);
     expect(isAnimaInpaintAdapterModel({ ...adapter, type: 'lora' })).toBe(false);
-    // The two slots partition the installed Anima LLLite models.
     expect(isControlModelUsableForKind(adapter, 'anima_lllite')).toBe(false);
     expect(isControlModelUsableForKind({ ...adapter, cond_in_channels: 3 }, 'anima_lllite')).toBe(true);
   });
@@ -277,8 +275,32 @@ describe('Anima ControlNet-LLLite validation', () => {
     expect(isControlModelUsableForKind({ ...control, cond_in_channels: 4 }, 'anima_lllite')).toBe(false);
     expect(isControlModelUsableForKind({ ...control, cond_in_channels: null }, 'anima_lllite')).toBe(false);
     expect(isControlModelUsableForKind({ ...control, type: 'lora' }, 'anima_lllite')).toBe(false);
-    // Channel count is LLLite policy only.
     expect(isControlModelUsableForKind({ base: 'sdxl', type: 'controlnet' }, 'controlnet')).toBe(true);
+  });
+});
+
+describe('unresolved control models', () => {
+  it('reports why resolution found no model in place of missing_model, after kind and value checks', () => {
+    expect(getControlValidationReason({ ...valid, adapterModel: null, unresolvedModel: 'choose_model' })).toBe(
+      'choose_model'
+    );
+    expect(getControlValidationReason({ ...valid, adapterModel: null, unresolvedModel: null })).toBe('missing_model');
+    expect(
+      getControlValidationReason({ ...valid, adapterModel: null, unresolvedModel: 'no_model_for_type', weight: 5 })
+    ).toBe('invalid_adapter_values');
+    expect(getControlValidationReason({ ...valid, unresolvedModel: 'no_control_models' })).toBeNull();
+  });
+
+  it('carries the reason through the sequence without claiming a slot', () => {
+    const validate = createControlValidationSequence({ base: 'flux' });
+    const controlLora = {
+      adapterModel: { base: 'flux', key: 'lora', type: 'control_lora' },
+      beginEndStepPct: [0, 1] as [number, number],
+      kind: 'control_lora' as const,
+      weight: 1,
+    };
+    expect(validate({ ...controlLora, adapterModel: null, unresolvedModel: 'missing_type' })).toBe('missing_type');
+    expect(validate(controlLora)).toBeNull();
   });
 });
 
@@ -339,7 +361,6 @@ describe('createControlValidationSequence', () => {
     expect(generate(qwen)).toBeNull();
     expect(generate(qwen)).toBe('qwen_image_control_limit');
 
-    // A refused layer claims no slot, so every layer on an Edit model reports the same reason.
     const edit = createControlValidationSequence({ base: 'qwen-image', variant: 'edit' });
     expect(edit(qwen)).toBe('qwen_image_edit_control');
     expect(edit(qwen)).toBe('qwen_image_edit_control');
@@ -356,7 +377,6 @@ describe('createControlValidationSequence', () => {
     expect(generate(flux2)).toBeNull();
     expect(generate(flux2)).toBe('flux2_control_limit');
 
-    // A refused layer claims no slot, so every layer on a Klein model reports the same reason.
     const klein = createControlValidationSequence({ base: 'flux2', variant: 'klein_9b' });
     expect(klein(flux2)).toBe('flux2_klein_control');
     expect(klein(flux2)).toBe('flux2_klein_control');

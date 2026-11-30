@@ -1,8 +1,8 @@
-import { HStack, Menu, Portal, Text } from '@chakra-ui/react';
+import { Menu, Portal, Text } from '@chakra-ui/react';
 import { Button } from '@platform/ui/Button';
 import { MenuActionItem, MenuContent } from '@platform/ui/Menu';
 import { Tooltip, useTooltipTriggerIds } from '@platform/ui/Tooltip';
-import { ChevronDownIcon } from 'lucide-react';
+import { ChevronDownIcon, ZoomInIcon } from 'lucide-react';
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -11,35 +11,40 @@ import { getActualZoomLimits, type PreviewZoomControls } from './previewHeaderSt
 const ZOOM_PRESETS = [100, 200, 400] as const;
 const MENU_POSITIONING = { placement: 'bottom-start' } as const;
 
-/**
- * Expose fitted/actual zoom and keyboard presets in the header; the stage owns wheel, pinch, and double-click
- * gestures.
- */
-export const PreviewZoomMenu = ({ zoom }: { zoom: PreviewZoomControls }) => {
+/** Header zoom presets; the stage owns wheel, pinch and double-click gestures. */
+export const PreviewZoomMenu = ({
+  density = 'full',
+  zoom,
+}: {
+  density?: 'compact' | 'full';
+  zoom: PreviewZoomControls;
+}) => {
   const { t } = useTranslation();
   const percent = zoom.percent;
   const label = percent === null ? '—' : t('widgets.preview.zoomPercent', { percent });
   const ids = useTooltipTriggerIds();
+  const accessibleLabel = percent === null ? t('widgets.preview.zoom') : t('widgets.preview.zoomLevel', { percent });
+  const showsReadout = density === 'compact' || zoom.isZoomed;
 
   return (
     <Menu.Root ids={ids} positioning={MENU_POSITIONING}>
-      <Tooltip content={t('widgets.preview.zoom')} ids={ids}>
+      <Tooltip content={accessibleLabel} ids={ids}>
         <Menu.Trigger asChild>
           <Button
-            aria-label={percent === null ? t('widgets.preview.zoom') : t('widgets.preview.zoomLevel', { percent })}
+            aria-label={accessibleLabel}
             color="fg.muted"
             fontVariantNumeric="tabular-nums"
-            minW="0"
-            px="1.5"
             size="sm"
             variant="ghost"
           >
-            <HStack gap="1">
-              <Text fontSize="md" fontWeight="600">
+            {density === 'full' ? <ZoomInIcon aria-hidden /> : null}
+            {/* Wide enough for "1600%" in tabular digits, so the trigger keeps its width as the zoom changes. */}
+            {showsReadout ? (
+              <Text fontSize="md" minW={density === 'full' ? '6ch' : undefined} textAlign="center">
                 {label}
               </Text>
-              <ChevronDownIcon size={12} />
-            </HStack>
+            ) : null}
+            <ChevronDownIcon size={12} />
           </Button>
         </Menu.Trigger>
       </Tooltip>
@@ -68,11 +73,7 @@ export const PreviewZoomMenu = ({ zoom }: { zoom: PreviewZoomControls }) => {
   );
 };
 
-/**
- * A preset outside the loupe's zoom limits cannot be reached, and the preset equal to fit is fit itself, its own menu
- * item. Below an enlarging fit, presets down to 100% stay offered. Judged on the unrounded fit: a 100.2% fit reads as
- * 100% yet is not the image's own size.
- */
+/** Presets inside the loupe's limits, excluding fit; judged on the unrounded fit (100.2% is not 100%). */
 const isPresetUnreachable = (preset: number, fitPercent: number | null): boolean => {
   if (fitPercent === null) {
     return false;

@@ -20,7 +20,7 @@ import type {
 import type { ProjectEvent } from './projectEventContracts';
 import type { ProjectWorkflowCollection, ProjectWorkflowHistories } from './projectWorkflows';
 import type { WorkbenchQueueState } from './queueHistoryContracts';
-import type { ProjectSettings } from './settings/contracts';
+import type { ProjectSettings, ScopedDefaults } from './settings/contracts';
 import type { WidgetFailure, WidgetInstanceContract, WidgetInstanceId, WidgetTypeId } from './widgetContracts';
 
 export type { ProjectEvent, ProjectEventType } from './projectEventContracts';
@@ -31,7 +31,6 @@ export interface Project {
   settings: ProjectSettings;
   layout: ProjectLayoutState;
   invocation: InvocationControllerState;
-  /** The project's workflows and which one is active; the active document compiles to a `GraphContract` at invoke time. */
   workflows: ProjectWorkflowCollection;
   /** Session-only graph edit histories by workflow id; never persisted. */
   workflowHistories: ProjectWorkflowHistories;
@@ -39,16 +38,9 @@ export interface Project {
   widgetRegions: Record<WidgetRegion, WidgetRegionState>;
   /** Floating instances leave their region's instanceIds; absent in older projects means no floating windows. */
   floatingWidgets?: Record<WidgetInstanceId, FloatingWidgetState>;
-  /**
-   * The last window geometry of instances that are not floating now. It is a convenience, not layout: presets,
-   * layout drift, and undo leave it out. Absent means nothing is remembered.
-   */
+  /** Convenience, not layout: presets, layout drift and undo leave it out. */
   lastFloatingGeometry?: Record<WidgetInstanceId, FloatingWidgetGeometry>;
-  /**
-   * This project's arrangement of each preset it switched away from while that arrangement differed from the saved
-   * one, oldest first, at most one per preset. Arrangement only (no widget state), and never the active preset: the
-   * live layout is its working copy. Absent means every inactive preset opens as saved.
-   */
+  /** Inactive presets' differing arrangements, oldest first, one per preset; never the active preset's. */
   presetWorkingLayouts?: LayoutPresetWorkingCopy[];
   widgetGraphs: Partial<Record<WidgetTypeId, GraphContract>>;
   canvas: CanvasStateContractV3;
@@ -58,10 +50,7 @@ export interface Project {
   events: ProjectEvent[];
 }
 
-/**
- * A persisted project document that was not loaded: written by a newer version, or structurally damaged. `raw` is
- * the untouched document, kept for recovery; nothing is written back over it.
- */
+/** `raw` is the untouched document, kept for recovery; nothing is written back over it. */
 export type ProjectDocumentLoadRefusal =
   | { raw: unknown; scope: 'project-document'; status: 'unsupported-version'; version: number }
   | { raw: unknown; scope: 'project-document'; status: 'malformed'; reason: string };
@@ -91,6 +80,11 @@ export interface WorkbenchState {
   autosave: AutosaveState;
   account: AccountState;
   widgetFailures: WidgetFailure[];
+  scopedDefaults: ScopedDefaults;
+  /** Transient: never persisted, synced across tabs or undone. */
+  canvasStagingFollow?: Readonly<
+    Record<string, { readonly framedSlotIds: readonly string[]; readonly pinnedSlotId: string | null }>
+  >;
 }
 
 export interface BackendConnectionState {
@@ -102,24 +96,34 @@ export interface BackendConnectionState {
 
 export type WorkbenchNotificationKind = 'error' | 'success' | 'info';
 
-/** Machine categories for toast policy. Absent category = always toast. */
-/** `run-outcome`: a queue item the user submitted failed or was cancelled. */
 export type WorkbenchNotificationCategory = 'enqueue' | 'run-outcome';
+
+/** Plain data, never a closure: notifications live in workbench state. */
+export type WorkbenchNotificationAction =
+  | { kind: 'open-widget'; widgetId: WidgetTypeId }
+  | { kind: 'reveal-queue-item'; itemId: number }
+  /** `canvasProjectId`: a Canvas run's project, whose rerun is staged only by a tab with it open. */
+  | { kind: 'retry-queue-item'; itemIds: readonly number[]; canvasProjectId?: string }
+  /** Runs `useNotify().undoable`'s session-only closure at most once; with `projectId`, only while it is open. */
+  | { kind: 'undo'; undoId: string; projectId?: string; label?: string };
 
 export interface WorkbenchNotification {
   id: string;
   kind: WorkbenchNotificationKind;
   title: string;
   titleKey?: string;
+  titleValues?: Readonly<Record<string, string | number>>;
   message?: string;
   messageKey?: string;
+  messageValues?: Readonly<Record<string, string | number>>;
   createdAt: string;
   projectId?: string;
   isRead: boolean;
   /** Machine category for toast policy; absent = always toast. */
   category?: WorkbenchNotificationCategory;
-  /** Coalesced repeat count (see addNotification); absent = 1. */
   occurrenceCount?: number;
+  actions?: readonly WorkbenchNotificationAction[];
+  persistent?: boolean;
 }
 
 export interface PromptHistoryItem {
@@ -127,14 +131,19 @@ export interface PromptHistoryItem {
   negativePrompt: string | null;
 }
 
+export type LayoutUndoNotice =
+  | { kind: 'revert'; presetId: LayoutPresetId }
+  | { kind: 'discardCopy'; presetId: LayoutPresetId }
+  | { kind: 'switchPreset'; presetId: LayoutPresetId }
+  | { kind: 'removeWidget'; instanceId: WidgetInstanceId };
+
 export interface UndoRedoEntry {
   id: string;
   createdAt: string;
   label: string;
   project: ProjectUndoSnapshot;
-  /** Edits that arrive as a stream (typing, dragging) share a key so they fold into one step. */
+  notice?: LayoutUndoNotice;
   mergeKey?: string;
-  /** When the entry last absorbed a same-key edit; the merge window runs from here. */
   mergedAt?: string;
 }
 
@@ -157,11 +166,7 @@ export interface UndoRedoHistory {
 }
 
 export interface AutosaveState {
-  /**
-   * `pending`: persisted content changed since the last acknowledged save and its save has not started yet, or a save
-   * that could not finish will retry. `attention`: the last save finished for every other project, but an open project
-   * awaits a user decision (a sync conflict or an unsupported schema); the project sync snapshot says which.
-   */
+  /** `attention`: every other project saved, but an open project awaits a user decision. */
   status: 'idle' | 'pending' | 'saving' | 'saved' | 'attention' | 'error';
   lastSavedAt?: string;
   error?: string;
@@ -170,12 +175,8 @@ export interface AutosaveState {
 export interface AccountState {
   activeLayoutPresetId: LayoutPresetId;
   customLayoutPresets?: LayoutPreset[];
-  /** One account-wide order shared by every layout-preset surface. */
   layoutPresetOrder?: LayoutPresetId[];
-  /** Saved name and icon edits for built-in presets. */
   layoutPresetMetadataOverrides?: LayoutPresetMetadataOverrides;
-  /** Saved edits to a built-in preset's arrangement; see {@link LayoutPresetOverrides}. */
   layoutPresetOverrides?: LayoutPresetOverrides;
-  /** Saved edits to built-in preset routes, kept separate from spatial layout drift. */
   layoutPresetRouteOverrides?: LayoutPresetRouteOverrides;
 }

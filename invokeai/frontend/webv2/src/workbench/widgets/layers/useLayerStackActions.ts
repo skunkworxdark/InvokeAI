@@ -9,10 +9,14 @@ import {
   getDocumentLeaves,
   isAdjustmentRefusal,
 } from '@workbench/canvas-engine/api';
-import { useCanvasEngineRead } from '@workbench/widgets/canvas/engineStoreHooks';
-import { describeAdjustmentRefusal, usePreparedCommit } from '@workbench/widgets/canvas/useStructuralCommit';
+import { useCanvasEngineRead, usePsdExportStatus } from '@workbench/widgets/canvas/engineStoreHooks';
+import {
+  describeAdjustmentRefusal,
+  describeNamedRefusal,
+  usePreparedCommit,
+} from '@workbench/widgets/canvas/useStructuralCommit';
 import { useActiveProjectName } from '@workbench/WorkbenchContext';
-import { EyeIcon, EyeOffIcon, FileDownIcon, LayersIcon, PlusIcon } from 'lucide-react';
+import { EyeIcon, EyeOffIcon, FileDownIcon, LayersIcon, PlusIcon, XIcon } from 'lucide-react';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -25,7 +29,7 @@ import {
   stackVisibilityAxis,
   type StackActionId,
 } from './layerStackActions';
-import { getPsdExportNoticeKey } from './psdExportNotice';
+import { getPsdExportNotice } from './psdExportNotice';
 import { useAddLayer } from './useAddLayer';
 
 export type LayerStackActionsEngine = Pick<CanvasEngineHandle, 'document' | 'exports' | 'interaction' | 'layers'>;
@@ -36,6 +40,7 @@ export interface LayerStackAction {
   readonly label: string;
   readonly icon: LucideIcon;
   readonly disabled: boolean;
+  readonly status?: string;
   run(): void;
 }
 
@@ -70,16 +75,26 @@ export const useLayerStackActions = (
       canMergeVisibleRasters(engine.document.model()?.compileLeaves() ?? [], engine.exports.hasExportableLayerContent)
   );
   const canExport = !!engine && exportable;
+  const exportStatus = usePsdExportStatus(engine);
+  const exporting = exportStatus !== 'idle';
 
   return useMemo(() => {
     const actions: Record<StackActionId, LayerStackAction> = {
+      cancelExportPsd: {
+        disabled: exportStatus === 'downloading' || exportStatus === 'cancelling',
+        icon: XIcon,
+        id: 'cancelExportPsd',
+        label: t('widgets.layers.groupActions.cancelExportPsd'),
+        run: () => engine?.exports.cancelPsdExport(),
+      },
       exportPsd: {
-        disabled: editingLocked || !canExport,
+        disabled: editingLocked || !canExport || exporting,
         icon: FileDownIcon,
         id: 'exportPsd',
         label: t('widgets.layers.groupActions.exportPsd'),
+        status: exporting ? t(`widgets.layers.groupActions.psdExportStatus.${exportStatus}`) : undefined,
         run: () => {
-          if (!engine) {
+          if (!engine || exporting) {
             return;
           }
           void engine.exports
@@ -93,12 +108,14 @@ export const useLayerStackActions = (
                 });
                 return;
               }
-              const noticeKey = getPsdExportNoticeKey(result);
-              if (noticeKey) {
-                toaster.create({ title: t(noticeKey), type: 'warning' });
+              const notice = getPsdExportNotice(result);
+              if (notice) {
+                toaster.create({ title: t(notice.key, notice.options), type: 'warning' });
               }
             })
-            .catch(() => toaster.create({ title: t('widgets.layers.groupActions.exportFailed'), type: 'error' }));
+            .catch(() => {
+              toaster.create({ title: t('widgets.layers.groupActions.exportFailed'), type: 'error' });
+            });
         },
       },
       mergeVisible: {
@@ -111,11 +128,11 @@ export const useLayerStackActions = (
             return;
           }
           void engine.layers.mergeVisibleRasterLayers().then((result) => {
-            if (isAdjustmentRefusal(result)) {
+            if (typeof result === 'object') {
               toaster.create({
-                description: describeAdjustmentRefusal(result, t),
+                description: describeNamedRefusal(result, t),
                 title: t('widgets.layers.actions.actionFailed'),
-                type: 'warning',
+                type: isAdjustmentRefusal(result) ? 'warning' : 'error',
               });
             } else if (result === 'not-ready') {
               toaster.create({ title: t('widgets.layers.groupActions.mergeNotReady'), type: 'warning' });
@@ -138,15 +155,30 @@ export const useLayerStackActions = (
         disabled: editingLocked,
         icon: allVisible ? EyeIcon : EyeOffIcon,
         id: 'toggleVisibility',
-        label: t(allVisible ? 'widgets.layers.groupActions.hideAll' : 'widgets.layers.groupActions.showAll'),
+        // Overlay stacks hide on the canvas only (the stack still shapes generation), and say so.
+        label: t(
+          axis === 'hidden'
+            ? allVisible
+              ? 'widgets.layers.groupActions.hideAllOnCanvas'
+              : 'widgets.layers.groupActions.showAllOnCanvas'
+            : allVisible
+              ? 'widgets.layers.groupActions.hideAll'
+              : 'widgets.layers.groupActions.showAll'
+        ),
         run: () => {
           const { ids, nextVisible } = planStackVisibilityToggle(nodes, axis);
           if (ids.length === 0) {
             return;
           }
           if (axis === 'hidden') {
-            commitPrepared(t('widgets.layers.groupActions.toggleHidden'), (model) =>
-              model.prepare({ type: 'set-hidden', updates: ids.map((id) => ({ id, isHidden: !nextVisible })) })
+            commitPrepared(
+              t(
+                nextVisible
+                  ? 'widgets.layers.groupActions.showAllOnCanvas'
+                  : 'widgets.layers.groupActions.hideAllOnCanvas'
+              ),
+              (model) =>
+                model.prepare({ type: 'set-hidden', updates: ids.map((id) => ({ id, isHidden: !nextVisible })) })
             );
             return;
           }
@@ -156,7 +188,9 @@ export const useLayerStackActions = (
         },
       },
     };
-    return getStackActions(stack).map((id) => actions[id]);
+    return getStackActions(stack).flatMap((id) =>
+      id === 'exportPsd' && exporting ? [actions[id], actions.cancelExportPsd] : [actions[id]]
+    );
   }, [
     addLayer,
     allVisible,
@@ -166,6 +200,8 @@ export const useLayerStackActions = (
     commitPrepared,
     editingLocked,
     engine,
+    exporting,
+    exportStatus,
     nodes,
     projectName,
     stack,

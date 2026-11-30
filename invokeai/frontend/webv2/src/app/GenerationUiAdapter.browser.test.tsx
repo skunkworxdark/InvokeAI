@@ -11,6 +11,7 @@ import { createQueueItemDTO, createQueueServer } from '@features/queue/data/queu
 import { accountLifecycle } from '@platform/state/accountLifecycle';
 import { shallowEqual, useExternalStoreSelector } from '@platform/state/selectors';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
+import { getWorkbenchPreferences, patchWorkbenchPreferences } from '@workbench/settings/store';
 import { createInitialWorkbenchState } from '@workbench/workbenchState';
 import { createWorkbenchStore } from '@workbench/workbenchStore';
 import { act } from 'react';
@@ -31,6 +32,7 @@ let root: Root;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 vi.mock('@features/generation/react', () => ({
+  clearGenerateModelSwitchConfirmation: () => undefined,
   GenerationUiProvider: ({ adapter: next, children }: { adapter: GenerationUiAdapter; children: ReactNode }) => {
     adapter = next;
     return children;
@@ -84,7 +86,11 @@ const completedRun = (itemId: number, seed: number): QueueServerItemDTO =>
   });
 
 const setGenerateSeed = (seed: number) => {
-  backendItems[GENERATE_ID - 1] = completedRun(GENERATE_ID, seed);
+  // Replacing the backend result must not discard the submitting project's origin.
+  backendItems[GENERATE_ID - 1] = {
+    ...completedRun(GENERATE_ID, seed),
+    origin: backendItems[GENERATE_ID - 1]?.origin,
+  };
 };
 
 const itemIdReads = () => server.requests.filter((request) => request.startsWith('GET item_ids'));
@@ -119,6 +125,11 @@ beforeEach(() => {
   const project = state.projects[0]!;
   // The newest item is this project's Generate run; the 50 before it came from elsewhere.
   backendItems = Array.from({ length: GENERATE_ID }, (_, index) => completedRun(index + 1, 900 + index));
+  // Queue reads now honor origin_prefix, as the real backend does.
+  backendItems[GENERATE_ID - 1] = {
+    ...backendItems[GENERATE_ID - 1]!,
+    origin: `${buildProjectQueueItemOriginPrefix(project.id)}${LOCAL_RUN_ID}`,
+  };
   setGenerateSeed(1234);
   project.queue = {
     items: [
@@ -237,8 +248,8 @@ describe('Generation adapter queue insights', () => {
     const { queryKey } = getQueueReadModelOptions({
       originPrefix: buildProjectQueueItemOriginPrefix(store.getSnapshot().activeProject.id),
     });
-    // Another observer of the same query is notified first and reads the insights store in its callback, as a
-    // render driven by that observer would, before the store's own observer delivers the change.
+    // Another observer of the same query is notified first and reads the insights store in its callback, as a render
+    // driven by that observer would, before the store's own observer delivers the change.
     const stopEarlierReader = new QueryObserver(queryClient, { enabled: false, queryKey }).subscribe(() => {
       adapter.queueInsights.getSnapshot();
     });
@@ -323,5 +334,38 @@ describe('Generation adapter upload board', () => {
     await expect(adapter.gallery.getUploadBoardId()).resolves.toBe('inbox');
     // Both were judged from the cached listing: nothing was read for them.
     expect(server.requests).toEqual([]);
+  });
+});
+
+describe('Generation adapter presets', () => {
+  const preset = (id: string) => ({ id, label: id, values: { steps: 12 } });
+  const savedIds = () => getWorkbenchPreferences().generatePresets.map((saved) => saved.id);
+
+  afterEach(() => patchWorkbenchPreferences({ generatePresets: [] }));
+
+  it('restores a deleted preset at its old position, appends past the end, and ignores one still saved', async () => {
+    await patchWorkbenchPreferences({ generatePresets: [preset('a'), preset('c')] });
+    await render(null);
+
+    act(() => adapter.presets.restore(preset('b'), 1));
+    expect(savedIds()).toEqual(['a', 'b', 'c']);
+
+    // Still saved (an Undo after it came back another way): nothing moves or doubles.
+    act(() => adapter.presets.restore({ ...preset('b'), label: 'stale' }, 0));
+    expect(getWorkbenchPreferences().generatePresets.map((saved) => saved.label)).toEqual(['a', 'b', 'c']);
+
+    // Presets deleted since leave its old index past the end.
+    act(() => adapter.presets.restore(preset('d'), 9));
+    expect(savedIds()).toEqual(['a', 'b', 'c', 'd']);
+
+    // Labels are not keys: a preset saved since under the same name keeps it, and the deleted one comes back too.
+    act(() => adapter.presets.restore({ ...preset('e'), label: 'a' }, 1));
+    expect(getWorkbenchPreferences().generatePresets.map((saved) => `${saved.id}:${saved.label}`)).toEqual([
+      'a:a',
+      'e:a',
+      'b:b',
+      'c:c',
+      'd:d',
+    ]);
   });
 });

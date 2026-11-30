@@ -30,7 +30,6 @@ const adjusted = (id: string, x = 0): CanvasLayerContract =>
     transform: { rotation: 0, scaleX: 1, scaleY: 1, x, y: 0 },
   } as Partial<CanvasLayerContract>);
 
-// Two base caches fit by default; their derived and group artifacts are steady overage.
 const scene = (budgetBytes = SURFACE_BYTES * 2) => {
   const backend = createTestStubRasterBackend();
   const diagnostics = createCanvasDiagnostics(true);
@@ -53,8 +52,11 @@ const scene = (budgetBytes = SURFACE_BYTES * 2) => {
     diagnostics,
     getAdjustedSurface: (layer, entry) => raster.getAdjustedSurface(layer, entry),
     getCheckerboardTile: () => backend.createSurface(1, 1),
+    getControlView: () => null,
     getGroupSurface: (scope, members, matrices, content) => raster.groups.get(scope, members, matrices, content),
     getMaskPatternTile: () => null,
+    maskScratch: { getMaskScratch: backend.createSurface, releaseMaskScratch: () => undefined },
+    isEditingStagingHiddenStack: () => false,
     layerCache: raster.layers,
     previews: new PreviewStateController(),
     raster,
@@ -122,8 +124,11 @@ describe('frame description over 2,000 nodes', () => {
       diagnostics: createCanvasDiagnostics(true),
       getAdjustedSurface: () => null,
       getCheckerboardTile: () => backend.createSurface(1, 1),
+      getControlView: () => null,
       getGroupSurface: () => null,
       getMaskPatternTile: () => null,
+      maskScratch: { getMaskScratch: backend.createSurface, releaseMaskScratch: () => undefined },
+      isEditingStagingHiddenStack: () => false,
       layerCache: raster.layers,
       previews: new PreviewStateController(),
       raster,

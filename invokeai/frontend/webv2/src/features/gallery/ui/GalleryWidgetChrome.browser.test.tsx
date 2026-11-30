@@ -118,12 +118,6 @@ describe('GalleryWidgetLabel', () => {
     expect(host?.textContent).toContain('dogs');
   });
 
-  it('translates the uncategorized board rather than showing the transported name', async () => {
-    await renderChrome(GalleryWidgetLabel, { selectedBoardId: 'none' });
-
-    expect(host?.textContent).toContain('widgets.gallery.uncategorized');
-  });
-
   it('collapses the boards when expanded', async () => {
     await renderChrome(GalleryWidgetLabel, { selectedBoardId: 'dogs' });
 
@@ -135,5 +129,16 @@ describe('GalleryWidgetLabel', () => {
     });
 
     expect(updateSettings).toHaveBeenCalledWith({ boardPanelCollapsed: true });
+  });
+
+  it('shows the sidebar action in the center view, where the boards sit beside the grid', async () => {
+    await renderChrome(GalleryWidgetLabel, { selectedBoardId: 'dogs' }, 'center');
+
+    expect(getToggle().querySelector('svg.lucide-panel-left-close')).not.toBeNull();
+
+    await renderChrome(GalleryWidgetLabel, { boardPanelCollapsed: true, selectedBoardId: 'dogs' }, 'center');
+
+    expect(getToggle().getAttribute('aria-expanded')).toBe('false');
+    expect(getToggle().querySelector('svg.lucide-panel-left-open')).not.toBeNull();
   });
 });

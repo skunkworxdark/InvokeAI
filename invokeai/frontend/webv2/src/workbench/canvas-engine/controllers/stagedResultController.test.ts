@@ -26,27 +26,28 @@ const selection = { candidate, selectedImageIndex: 0 } as const;
 interface HarnessOptions {
   readonly byteBudget?: number;
   readonly gestureActive?: boolean;
+  readonly sessionStuck?: boolean;
   readonly locked?: boolean;
-  /** The reducer keeps the project unchanged, as when the candidate moved on. */
   readonly rejectDispatch?: boolean;
-  /** Mirror refresh fails, so an accepted mutation can never be mirrored. */
   readonly mirrorBroken?: boolean;
   readonly staged?: boolean;
-  /** Overrides the initial project's selection (its default inpaint mask). */
+  readonly unstagedBySettle?: boolean;
   readonly selectedLayerId?: string | null;
 }
 
-/** A real reducer, history and transaction protocol around the controller; the mirror follows the reducer. */
 const createHarness = (options: HarnessOptions = {}) => {
   const base = createInitialWorkbenchState().projects[0]!;
   let project: Project = {
     ...base,
     canvas: {
       ...base.canvas,
-      document:
-        options.selectedLayerId === undefined
-          ? base.canvas.document
-          : { ...base.canvas.document, selectedLayerId: options.selectedLayerId },
+      document: {
+        ...base.canvas.document,
+        selectedLayerId:
+          options.selectedLayerId === undefined
+            ? (getDocumentLeaves(base.canvas.document)[0]?.id ?? null)
+            : options.selectedLayerId,
+      },
       stagingArea: {
         ...base.canvas.stagingArea,
         isVisible: true,
@@ -101,11 +102,19 @@ const createHarness = (options: HarnessOptions = {}) => {
       return () => listeners.delete(listener);
     },
   });
+  const settleEditSessions = vi.fn(() => {
+    if (options.unstagedBySettle) {
+      const stagingArea = { ...project.canvas.stagingArea, pendingImageIds: [], pendingImages: [] };
+      project = { ...project, canvas: { ...project.canvas, stagingArea } };
+    }
+    return !options.sessionStuck;
+  });
   const controller = new StagedResultController({
     createEventId: () => 'event-1',
     ctx,
     getCanvasState: () => project.canvas,
     now: () => '2026-07-16T01:00:00.000Z',
+    settleEditSessions,
   });
   return {
     breakMirror: (broken: boolean) => {
@@ -115,6 +124,7 @@ const createHarness = (options: HarnessOptions = {}) => {
     dispatched,
     history,
     project: () => project,
+    settleEditSessions,
   };
 };
 
@@ -122,7 +132,6 @@ describe('StagedResultController', () => {
   it('commits the selected candidate as one undo step that replays both ways', async () => {
     const h = createHarness();
     const initial = h.project().canvas.document;
-    // The new project's inpaint mask stays the editing target throughout.
     expect(getDocumentLayer(initial, initial.selectedLayerId)?.type).toBe('inpaint_mask');
 
     expect(h.controller.commit(selection)).toEqual({ layerId: 'layer-1', status: 'committed' });
@@ -178,14 +187,23 @@ describe('StagedResultController', () => {
   });
 
   it.each([
-    { name: 'editing is locked', options: { locked: true } },
-    { name: 'a gesture is active', options: { gestureActive: true } },
-  ])('returns busy without mutation when $name', ({ options }) => {
+    { name: 'editing is locked, landing no session', options: { locked: true }, settleCalls: 0 },
+    { name: 'a gesture is active, landing no session', options: { gestureActive: true }, settleCalls: 0 },
+    { name: 'an edit session cannot land', options: { sessionStuck: true }, settleCalls: 1 },
+  ])('returns busy without mutation when $name', ({ options, settleCalls }) => {
     const h = createHarness(options);
 
     expect(h.controller.commit(selection)).toEqual({ status: 'busy' });
     expect(h.dispatched).toEqual([]);
     expect(h.history.canUndo()).toBe(false);
+    expect(h.settleEditSessions).toHaveBeenCalledTimes(settleCalls);
+  });
+
+  it('lands open edit sessions before the accepted result goes on top', () => {
+    const h = createHarness();
+
+    expect(h.controller.commit(selection).status).toBe('committed');
+    expect(h.settleEditSessions).toHaveBeenCalledOnce();
   });
 
   it('refuses before mutating when history could never retain the step', () => {
@@ -220,24 +238,21 @@ describe('StagedResultController', () => {
     expect(h.history.canRedo()).toBe(false);
   });
 
-  it.each([
-    ['edits are locked', { locked: true }],
-    ['a gesture is active', { gestureActive: true }],
-  ])('refuses without mutating staging or history while %s', (_, options) => {
-    const h = createHarness(options);
-    const before = h.project();
-
-    expect(h.controller.commit(selection).status).not.toBe('committed');
-    expect(h.dispatched).toEqual([]);
-    expect(h.project()).toBe(before);
-    expect(h.history.canUndo()).toBe(false);
-  });
-
-  it('returns missing without mutation when the candidate is no longer staged', () => {
+  it('returns missing without mutation, and lands no session, when the candidate is no longer staged', () => {
     const h = createHarness({ staged: false });
 
     expect(h.controller.commit(selection)).toEqual({ status: 'missing' });
     expect(h.dispatched).toEqual([]);
+    expect(h.settleEditSessions).not.toHaveBeenCalled();
+  });
+
+  it('returns missing when landing the open sessions takes the candidate off staging', () => {
+    const h = createHarness({ unstagedBySettle: true });
+
+    expect(h.controller.commit(selection)).toEqual({ status: 'missing' });
+    expect(h.settleEditSessions).toHaveBeenCalledOnce();
+    expect(h.dispatched).toEqual([]);
+    expect(h.history.canUndo()).toBe(false);
   });
 
   it('rejects retained commit capabilities after disposal', () => {

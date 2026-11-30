@@ -1,13 +1,13 @@
 /**
- * Edit-step building blocks shared by the layer controllers: byte accounting, replay reservations, the steps that
- * add, replace and remove layers with their pixels, and how a publication's outcome is reported to each kind of
- * caller.
+ * Edit-step building blocks shared by the layer controllers: byte accounting, replay reservations, the steps that add,
+ * replace and remove layers with their pixels, and how a publication's outcome is reported to each kind of caller.
  */
 
 import type { CanvasDocumentContractV3, CanvasLayerContract } from '@workbench/canvas-engine/contracts';
 import type { CanvasNodeInsertionAnchor } from '@workbench/canvas-engine/document/insertionAnchors';
 import type { CanvasTransactionOutcome, SubsetOf } from '@workbench/canvas-engine/editConcurrency';
 import type { HeldAssetRefs } from '@workbench/canvas-engine/history/history';
+import type { LayerUnreadable } from '@workbench/canvas-engine/layerExportGuards';
 import type { CanvasProjectMutation } from '@workbench/canvas-engine/mutationContracts';
 import type { PreparedLayerCacheReplacement } from '@workbench/canvas-engine/render/layerCache';
 import type { RasterSurface } from '@workbench/canvas-engine/render/raster';
@@ -15,6 +15,7 @@ import type { Rect } from '@workbench/canvas-engine/types';
 
 import { getDocumentLayer, isNodeAbsent } from '@workbench/canvas-engine/document/documentIndex';
 import { collectHistoryMediaRefs, HISTORY_ENTRY_OVERHEAD_BYTES } from '@workbench/canvas-engine/history/history';
+import { isLayerUnreadable } from '@workbench/canvas-engine/layerExportGuards';
 
 import type {
   CanvasMutationContext,
@@ -32,7 +33,16 @@ export interface LayerPixels {
 
 export const rgbaBytes = (rect: Rect): number => Math.max(0, rect.width) * Math.max(0, rect.height) * 4;
 
-// ---- Publication outcomes ----------------------------------------------------------------------------------
+/**
+ * Whether a layer operation can read a layer's cache now: `not-ready` while its pixels load or cannot be fetched for
+ * now (waiting helps), {@link LayerUnreadable} once rasterizing its current source failed (waiting does not; the
+ * operation refuses and names the layer).
+ */
+export type LayerCacheReadiness = 'ready' | 'not-ready' | LayerUnreadable;
+
+/** Layers read together: the first that cannot be read refuses the set even while others still load. */
+export const readinessOfAll = (readiness: readonly LayerCacheReadiness[]): LayerCacheReadiness =>
+  readiness.find(isLayerUnreadable) ?? (readiness.includes('not-ready') ? 'not-ready' : 'ready');
 
 /** A refused admission as callers report it; a gesture in progress reads as contention. */
 export type LayerEditRefusal = SubsetOf<CanvasTransactionOutcome, 'busy' | 'not-ready' | 'over-budget'>;
@@ -60,8 +70,8 @@ export const layerOperationStatus = (result: EditPublishResult): LayerOperationS
 export type GuardedResultRefusal = LayerEditRefusal | SubsetOf<CanvasTransactionOutcome, 'stale'>;
 
 /**
- * Guarded result operations (generated, filter, mask and staged results, mask edits, duplicate) were prepared
- * against a guard, so a step that did not land means the target moved on: `stale`.
+ * Guarded result operations (generated, filter, mask and staged results, mask edits, duplicate) were prepared against a
+ * guard, so a step that did not land means the target moved on: `stale`.
  */
 export const guardedResultRefusal = (
   result: Exclude<EditPublishResult, { status: 'committed' }>
@@ -74,8 +84,6 @@ export const guardedResultRefusal = (
       return layerEditRefusal(result.status);
   }
 };
-
-// ---- Replays -------------------------------------------------------------------------------------------------
 
 export type ReplayContext = Pick<CanvasMutationContext, 'reserveRaster'>;
 
@@ -114,7 +122,42 @@ export const replayWithPixels = (
   );
 };
 
-// ---- Steps ---------------------------------------------------------------------------------------------------
+/** Options shared by the in-place replace steps. */
+export interface ReplaceLayerStepOptions {
+  readonly persist?: boolean;
+  /** Runs just before each layer's pixels install, once the document accepted the contracts. */
+  readonly beforeInstall?: (layerId: string) => void;
+  readonly notify?: () => void;
+}
+
+/** Whether `document` holds exactly these contracts, by identity. */
+const holdsContracts =
+  (contracts: readonly CanvasLayerContract[]) =>
+  (document: CanvasDocumentContractV3 | null): boolean =>
+    contracts.every((contract) => getDocumentLayer(document, contract.id) === contract);
+
+/** Installs each replacement's prepared pixels in order, after its `beforeInstall`; nothing to do yields undefined. */
+const installReplacements = (
+  ctx: Pick<CanvasMutationContext, 'installPrepared'>,
+  replacements: readonly LayerReplacement[],
+  options: ReplaceLayerStepOptions
+): (() => void) | undefined =>
+  options.beforeInstall || replacements.some(({ prepared }) => prepared)
+    ? () => {
+        for (const { contract, prepared } of replacements) {
+          options.beforeInstall?.(contract.id);
+          if (prepared) {
+            ctx.installPrepared(prepared, options.persist);
+          }
+        }
+      }
+    : undefined;
+
+/** A layer's replacement contract and the pixels that land with it. */
+export interface LayerReplacement {
+  readonly contract: CanvasLayerContract;
+  readonly prepared: PreparedLayerCacheReplacement | null;
+}
 
 /**
  * Swaps `contract` in for its layer and, once the document accepted it, installs the prepared pixels. A step with a
@@ -124,33 +167,47 @@ export const replaceLayerStep = (
   ctx: Pick<CanvasMutationContext, 'installPrepared'>,
   contract: CanvasLayerContract,
   prepared: PreparedLayerCacheReplacement | null,
-  options: {
-    readonly restore: CanvasLayerContract | undefined;
-    readonly persist?: boolean;
-    /** Runs just before the pixels install, once the document accepted the contract. */
-    readonly beforeInstall?: () => void;
-    readonly notify?: () => void;
-  }
+  options: ReplaceLayerStepOptions & { readonly restore: CanvasLayerContract | undefined }
 ): EditStep => ({
-  accepted: (document) => getDocumentLayer(document, contract.id) === contract,
-  install:
-    prepared || options.beforeInstall
-      ? () => {
-          options.beforeInstall?.();
-          if (prepared) {
-            ctx.installPrepared(prepared, options.persist);
-          }
-        }
-      : undefined,
+  accepted: holdsContracts([contract]),
+  install: installReplacements(ctx, [{ contract, prepared }], options),
   mutation: { layer: contract, layerId: contract.id, type: 'replaceCanvasLayer' },
   notify: options.notify,
   rollback: options.restore
     ? {
         mutation: { layer: options.restore, layerId: contract.id, type: 'replaceCanvasLayer' },
-        restored: (document) => getDocumentLayer(document, contract.id) === options.restore,
+        restored: holdsContracts([options.restore]),
       }
     : undefined,
 });
+
+/**
+ * {@link replaceLayerStep} for several same-type leaves at once, as one `replaceCanvasLayers`. Failed postconditions
+ * roll back to `restore` (one contract per replaced layer); an incomplete restore set means no rollback.
+ */
+export const replaceLayersStep = (
+  ctx: Pick<CanvasMutationContext, 'installPrepared'>,
+  replacements: readonly LayerReplacement[],
+  options: ReplaceLayerStepOptions & { readonly restore: readonly CanvasLayerContract[] | undefined }
+): EditStep => {
+  const contracts = replacements.map(({ contract }) => contract);
+  const restore = options.restore?.length === contracts.length ? options.restore : undefined;
+  return {
+    accepted: holdsContracts(contracts),
+    install: installReplacements(ctx, replacements, options),
+    mutation: { replacements: contracts.map((layer) => ({ layer, layerId: layer.id })), type: 'replaceCanvasLayers' },
+    notify: options.notify,
+    rollback: restore
+      ? {
+          mutation: {
+            replacements: restore.map((layer) => ({ layer, layerId: layer.id })),
+            type: 'replaceCanvasLayers',
+          },
+          restored: holdsContracts(restore),
+        }
+      : undefined,
+  };
+};
 
 const removeLayerMutation = (layerId: string, selectedLayerId: string | null) =>
   ({ enabledUpdates: [], removeIds: [layerId], selectedLayerId, type: 'applyCanvasLayerStackMutation' }) as const;
@@ -178,8 +235,6 @@ export const removeLayerStep = (layerId: string, selectedLayerId: string | null)
   mutation: removeLayerMutation(layerId, selectedLayerId),
 });
 
-// ---- New paint layers ----------------------------------------------------------------------------------------
-
 /** A raster paint layer placing pixels at `rect` with an identity transform. */
 export const paintLayerAt = (id: string, name: string, rect: Rect): CanvasLayerContract => ({
   blendMode: 'normal',
@@ -205,6 +260,8 @@ export interface AddedRasterLayerEdit {
   readonly anchor: CanvasNodeInsertionAnchor;
   /** The selection undo restores. */
   readonly selectedLayerId: string | null;
+  /** Keep the existing selection when inserting and replaying this edit. Defaults to selecting the new layer. */
+  readonly preserveSelection?: boolean;
   /** Enabled flags the edit sets on other layers, and the values undo restores. */
   readonly enabled?: { readonly before: EnabledUpdates; readonly after: EnabledUpdates };
   readonly heldAssetRefs?: HeldAssetRefs;
@@ -214,8 +271,8 @@ export interface AddedRasterLayerEdit {
 export const addedLayerHistoryBytes = (rect: Rect): number => rgbaBytes(rect) + HISTORY_ENTRY_OVERHEAD_BYTES;
 
 /**
- * Inserts the layer with its prepared pixels as one undo step. The cache replacement is reserved and prepared
- * before the document changes; replays prepare again under their own reservation.
+ * Inserts the layer with its prepared pixels as one undo step. The cache replacement is reserved and prepared before
+ * the document changes; replays prepare again under their own reservation.
  */
 export const publishAddedRasterLayer = (
   ctx: LayerStepContext,
@@ -223,12 +280,13 @@ export const publishAddedRasterLayer = (
   edit: AddedRasterLayerEdit
 ): EditPublishResult => {
   const { anchor, layer, pixels, rect, selectedLayerId } = edit;
+  const nextSelectedLayerId = edit.preserveSelection ? selectedLayerId : layer.id;
   const after = edit.enabled?.after ?? [];
   const before = edit.enabled?.before ?? [];
   const forward: CanvasProjectMutation = {
     add: [{ anchor, nodes: [layer] }],
     enabledUpdates: after,
-    selectedLayerId: layer.id,
+    selectedLayerId: nextSelectedLayerId,
     type: 'applyCanvasLayerStackMutation',
   };
   const inverse: CanvasProjectMutation = {
@@ -240,7 +298,7 @@ export const publishAddedRasterLayer = (
   const hasEnabled = (document: CanvasDocumentContractV3 | null, updates: EnabledUpdates): boolean =>
     updates.every((update) => getDocumentLayer(document, update.id)?.isEnabled === update.isEnabled);
   const added = (document: CanvasDocumentContractV3 | null): boolean =>
-    document?.selectedLayerId === layer.id &&
+    document?.selectedLayerId === nextSelectedLayerId &&
     getDocumentLayer(document, layer.id) === layer &&
     hasEnabled(document, after);
   const removed = (document: CanvasDocumentContractV3 | null): boolean =>
@@ -268,3 +326,24 @@ export const publishAddedRasterLayer = (
       ctx.applyStep({ accepted: removed, mutation: inverse, rollback: { mutation: forward, restored: added } }),
   });
 };
+
+/** Structural pair for a newly created vector layer. Callers choose whether insertion selects it. */
+export const addedVectorLayerMutations = (
+  layer: Extract<CanvasLayerContract, { type: 'vector' }>,
+  anchor: CanvasNodeInsertionAnchor,
+  selectedBefore: string | null,
+  selectNew = true
+): { forward: CanvasProjectMutation; inverse: CanvasProjectMutation } => ({
+  forward: {
+    type: 'applyCanvasLayerStackMutation',
+    enabledUpdates: [],
+    add: [{ anchor, nodes: [layer] }],
+    selectedLayerId: selectNew ? layer.id : selectedBefore,
+  },
+  inverse: {
+    type: 'applyCanvasLayerStackMutation',
+    enabledUpdates: [],
+    removeIds: [layer.id],
+    selectedLayerId: selectedBefore,
+  },
+});

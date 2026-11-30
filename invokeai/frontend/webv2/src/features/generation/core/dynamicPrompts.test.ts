@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  expandsDynamicPrompts,
+  findDynamicPromptComment,
   getWildcardNameError,
   getWildcardValuesError,
   hasDynamicPromptSyntax,
   matchesKnownWildcard,
   normalizeWildcardValues,
+  planGenerateSubmission,
   scanWildcardReferences,
   sanitizeDynamicPromptsConfig,
   sanitizeMaxPrompts,
+  type GenerateSubmissionSource,
 } from './dynamicPrompts';
 
 describe('hasDynamicPromptSyntax', () => {
@@ -16,6 +20,16 @@ describe('hasDynamicPromptSyntax', () => {
     expect(hasDynamicPromptSyntax('a {red|green} ball')).toBe(true);
     expect(hasDynamicPromptSyntax('{a}')).toBe(true);
     expect(hasDynamicPromptSyntax('multi\nline {a|b}')).toBe(true);
+  });
+
+  it('never treats a JSON prompt as dynamic, fenced or not', () => {
+    const draft =
+      '{"width":1024,"height":1536,"bbox_coord_space":"abs","bbox_format":"xyxy","summary":{"caption":"a #1 poster"},"items":[{"caption":"__colors__"}]}';
+    expect(hasDynamicPromptSyntax(draft)).toBe(false);
+    expect(hasDynamicPromptSyntax(`\`\`\`json\n${draft}\n\`\`\``)).toBe(false);
+    expect(hasDynamicPromptSyntax('[{"caption": "a {red|green} ball"}]')).toBe(false);
+    expect(hasDynamicPromptSyntax('{"caption": a {red|green} ball}')).toBe(true);
+    expect(hasDynamicPromptSyntax('a poster {"caption": "x"}')).toBe(true);
   });
 
   it('detects a wildcard reference', () => {
@@ -28,7 +42,6 @@ describe('hasDynamicPromptSyntax', () => {
     expect(hasDynamicPromptSyntax('a __colou?__ __animals/[dc]ogs__ ball')).toBe(true);
   });
 
-  // # requires backend expansion even without braces.
   it('detects a comment', () => {
     expect(hasDynamicPromptSyntax('a red ball # for now')).toBe(true);
     expect(hasDynamicPromptSyntax('a red ball \\# for now')).toBe(true);
@@ -37,7 +50,6 @@ describe('hasDynamicPromptSyntax', () => {
   it('ignores prompts with neither a variant nor a wildcard', () => {
     expect(hasDynamicPromptSyntax('a red ball')).toBe(false);
     expect(hasDynamicPromptSyntax('unclosed { brace')).toBe(false);
-    // Disallow leading/trailing underscores in wildcard names so delimiters round-trip.
     expect(hasDynamicPromptSyntax('snake__case word')).toBe(false);
   });
 });
@@ -89,6 +101,37 @@ describe('sanitizeMaxPrompts', () => {
   });
 });
 
+describe('expandsDynamicPrompts', () => {
+  it('expands dynamic syntax only while dynamic prompts are on', () => {
+    expect(expandsDynamicPrompts('a {red|green} ball', true)).toBe(true);
+    expect(expandsDynamicPrompts('a {red|green} ball', false)).toBe(false);
+    expect(expandsDynamicPrompts('wall painted #ff0000', false)).toBe(false);
+    expect(expandsDynamicPrompts('a red ball', true)).toBe(false);
+  });
+});
+
+describe('findDynamicPromptComment', () => {
+  it('finds a # anywhere, since # alone makes the prompt expand', () => {
+    expect(findDynamicPromptComment('wall painted #ff0000')).toBe('#');
+    expect(findDynamicPromptComment('first line\nsecond # note')).toBe('#');
+  });
+
+  it('finds // and block comments only in a prompt expanded for other syntax', () => {
+    expect(findDynamicPromptComment('see https://example.com')).toBeNull();
+    expect(findDynamicPromptComment('a {red|green} ball, see https://example.com')).toBe('//');
+    expect(findDynamicPromptComment('a /* draft */ {red|green} ball')).toBe('/*');
+    expect(findDynamicPromptComment('a /* unclosed {red|green} ball')).toBeNull();
+  });
+
+  it('names the comment that comes first', () => {
+    expect(findDynamicPromptComment('a {b|c} // later # last')).toBe('//');
+  });
+
+  it('finds nothing in a prompt without comments', () => {
+    expect(findDynamicPromptComment('a {red|green} ball')).toBeNull();
+  });
+});
+
 describe('sanitizeDynamicPromptsConfig', () => {
   it('returns null for non-object values', () => {
     expect(sanitizeDynamicPromptsConfig(null)).toBeNull();
@@ -98,6 +141,7 @@ describe('sanitizeDynamicPromptsConfig', () => {
   it('defaults every unusable field', () => {
     expect(sanitizeDynamicPromptsConfig({})).toEqual({
       combinatorial: true,
+      enabled: true,
       maxPrompts: 100,
       resample: true,
       sampleSeed: 0,
@@ -106,6 +150,7 @@ describe('sanitizeDynamicPromptsConfig', () => {
     expect(
       sanitizeDynamicPromptsConfig({
         combinatorial: false,
+        enabled: false,
         maxPrompts: 7,
         resample: false,
         sampleSeed: 42,
@@ -113,6 +158,7 @@ describe('sanitizeDynamicPromptsConfig', () => {
       })
     ).toEqual({
       combinatorial: false,
+      enabled: false,
       maxPrompts: 7,
       resample: false,
       sampleSeed: 42,
@@ -134,7 +180,6 @@ describe('getWildcardNameError', () => {
     expect(getWildcardNameError('')).toBe('empty');
     expect(getWildcardNameError('   ')).toBe('empty');
     expect(getWildcardNameError('colors list')).toBe('invalid');
-    // A leading or trailing underscore would run into the `__` delimiters.
     expect(getWildcardNameError('_colors')).toBe('invalid');
     expect(getWildcardNameError('colors_')).toBe('invalid');
     expect(getWildcardNameError('a'.repeat(129))).toBe('tooLong');
@@ -159,7 +204,6 @@ describe('matchesKnownWildcard', () => {
     expect(matchesKnownWildcard('colo*', CATALOG)).toBe(true);
     expect(matchesKnownWildcard('*s', CATALOG)).toBe(true);
     expect(matchesKnownWildcard('animals/*', CATALOG)).toBe(true);
-    // `*` is an unanchored run of anything, `/` included — as on the backend.
     expect(matchesKnownWildcard('*/dogs', CATALOG)).toBe(true);
     expect(matchesKnownWildcard('*', CATALOG)).toBe(true);
     expect(matchesKnownWildcard('nope/*', CATALOG)).toBe(false);
@@ -190,11 +234,9 @@ describe('matchesKnownWildcard', () => {
   it('takes the interior runs in order', () => {
     expect(matchesKnownWildcard('a*b*c', new Set(['axbxc']))).toBe(true);
     expect(matchesKnownWildcard('a*b*c', new Set(['axcxb']))).toBe(false);
-    // Adjacent stars collapse: `**` means what `*` means.
     expect(matchesKnownWildcard('a**c', new Set(['abc']))).toBe(true);
   });
 
-  // Avoid regex backtracking on user-entered repeated stars.
   it('does not backtrack on a path full of stars', () => {
     const names = new Set(Array.from({ length: 50 }, (_, index) => `colours/warm-autumn-palette-${index}`));
     const started = performance.now();
@@ -205,7 +247,6 @@ describe('matchesKnownWildcard', () => {
 });
 
 describe('normalizeWildcardValues', () => {
-  // Normalize ingress so storage, export, and reimport agree.
   it('drops blank lines and trims the rest', () => {
     expect(normalizeWildcardValues(['red', '', '  green  ', '   ', 'blue'])).toEqual(['red', 'green', 'blue']);
   });
@@ -214,7 +255,6 @@ describe('normalizeWildcardValues', () => {
     expect(normalizeWildcardValues(['red', 'green'])).toEqual(['red', 'green']);
   });
 
-  // # starts an unescapable comment, including inside a value such as red#blue.
   it('drops a comment, and the value that is nothing but one', () => {
     expect(normalizeWildcardValues(['poster #1', 'red # a colour', '#ff0000 glow', 'blue'])).toEqual([
       'poster',
@@ -237,5 +277,116 @@ describe('getWildcardValuesError', () => {
   it('accepts the limits exactly', () => {
     expect(getWildcardValuesError(Array.from({ length: 10_000 }, () => 'v'))).toBeNull();
     expect(getWildcardValuesError(['x'.repeat(2_000)])).toBeNull();
+  });
+});
+
+const source = (overrides: Partial<GenerateSubmissionSource> = {}): GenerateSubmissionSource => ({
+  batchCount: 2,
+  dynamicPromptsEnabled: true,
+  negativePrompt: 'blurry',
+  negativePromptEnabled: true,
+  positivePrompt: 'a cat',
+  promptTemplate: null,
+  seed: 10,
+  seedMode: 'increment',
+  ...overrides,
+});
+
+describe('planGenerateSubmission', () => {
+  it('merges the template and suppresses its negative side with the negative prompt', () => {
+    const promptTemplate = {
+      id: 't',
+      name: 'Photo',
+      negativePrompt: '{prompt}, lowres',
+      positivePrompt: 'photo of {prompt}',
+    };
+
+    expect(planGenerateSubmission(source({ promptTemplate })).submission).toMatchObject({
+      negativePrompt: 'blurry, lowres',
+      positivePrompt: 'photo of a cat',
+    });
+
+    const suppressed = planGenerateSubmission(source({ negativePromptEnabled: false, promptTemplate }));
+
+    expect(suppressed.submission.negativePrompt).toBe('');
+    expect(suppressed.effectivePrompts.negativePrompt).toBe('blurry, lowres');
+  });
+
+  it('sends a JSON prompt whole and unexpanded under a template, with the negative side templated', () => {
+    const layout =
+      '{"bbox_coord_space":"abs_centralized","bbox_format":"yxyx","summary":{"caption":"a {red|green} cup"},"items":[]}';
+    const promptTemplate = {
+      id: 't',
+      name: 'Photo',
+      negativePrompt: '{prompt}, lowres',
+      positivePrompt: 'photo of {prompt}',
+    };
+    const plan = planGenerateSubmission(
+      source({ dynamicPromptsSeedBehaviour: 'per-image', positivePrompt: layout, promptTemplate }),
+      ['stale expansion']
+    );
+
+    expect(plan.submission).toEqual({
+      batchCount: 2,
+      negativePrompt: 'blurry, lowres',
+      positivePrompt: layout,
+      seed: 10,
+      seedStep: plan.seedPlan.step,
+    });
+  });
+
+  it('sends an expansion and its seed behaviour only for a prompt with dynamic syntax', () => {
+    const expansion = ['a red cat', 'a green cat'];
+    const expanded = planGenerateSubmission(
+      source({ dynamicPromptsSeedBehaviour: 'per-image', positivePrompt: 'a {red|green} cat' }),
+      expansion
+    );
+    const plain = planGenerateSubmission(source({ dynamicPromptsSeedBehaviour: 'per-image' }), expansion);
+
+    expect(expanded.submission).toEqual({
+      batchCount: 2,
+      negativePrompt: 'blurry',
+      positivePrompt: 'a {red|green} cat',
+      positivePrompts: expansion,
+      seed: 10,
+      seedBehaviour: 'per-image',
+      seedStep: 1,
+    });
+    // Two prompts per image across two runs consume four seeds.
+    expect(expanded.seedPlan.nextSeed).toBe(14);
+    expect(plain.submission).toEqual({
+      batchCount: 2,
+      negativePrompt: 'blurry',
+      positivePrompt: 'a cat',
+      seed: 10,
+      seedStep: 1,
+    });
+    expect(plain.seedPlan.nextSeed).toBe(12);
+  });
+
+  it('sends a prompt with dynamic syntax as typed when dynamic prompts are off', () => {
+    const { seedPlan, submission } = planGenerateSubmission(
+      source({
+        dynamicPromptsEnabled: false,
+        dynamicPromptsSeedBehaviour: 'per-image',
+        positivePrompt: 'a {red|green} cat',
+      }),
+      ['a red cat', 'a green cat']
+    );
+
+    expect(submission).toEqual({
+      batchCount: 2,
+      negativePrompt: 'blurry',
+      positivePrompt: 'a {red|green} cat',
+      seed: 10,
+      seedStep: 1,
+    });
+    expect(seedPlan.nextSeed).toBe(12);
+  });
+
+  it('holds a fixed seed', () => {
+    const { seedPlan, submission } = planGenerateSubmission(source({ seedMode: 'fixed' }));
+
+    expect([submission.seed, submission.seedStep, seedPlan.nextSeed]).toEqual([10, 0, null]);
   });
 });

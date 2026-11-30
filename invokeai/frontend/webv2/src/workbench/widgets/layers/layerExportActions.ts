@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
-import type { AdjustmentRefusal, ExportBakedLayerBlobResult } from '@workbench/canvas-engine/api';
+import type { AdjustmentRefusal, ExportBakedLayerBlobResult, LayerUnreadable } from '@workbench/canvas-engine/api';
 
 import { canOnBoard } from '@features/gallery/contracts';
 import {
@@ -17,10 +17,14 @@ import {
   isAccountScopeCurrent,
 } from '@platform/state/accountLifecycle';
 
-type LayerAssetExportFailureStatus = Exclude<ExportBakedLayerBlobResult['status'], 'ok' | 'adjustment-refused'>;
+type LayerAssetExportFailureStatus = Exclude<
+  ExportBakedLayerBlobResult['status'],
+  'ok' | 'adjustment-refused' | 'unreadable'
+>;
 type LayerAssetExportResult =
   | { status: 'ok'; blob: Blob }
   | { status: LayerAssetExportFailureStatus }
+  | LayerUnreadable
   | AdjustmentRefusal;
 
 interface CopyLayerToClipboardDeps extends ClipboardAccess {
@@ -31,9 +35,9 @@ interface CopyLayerToClipboardDeps extends ClipboardAccess {
 export const copyLayerToClipboard = async (
   layerId: string,
   { exportLayer, ...clipboard }: CopyLayerToClipboardDeps
-): Promise<'ok' | LayerAssetExportFailureStatus | AdjustmentRefusal> => {
+): Promise<'ok' | LayerAssetExportFailureStatus | LayerUnreadable | AdjustmentRefusal> => {
   const result = await exportLayer(layerId, { includeDisabled: true });
-  if (result.status === 'adjustment-refused') {
+  if (result.status === 'adjustment-refused' || result.status === 'unreadable') {
     return result;
   }
   if (result.status !== 'ok') {
@@ -58,16 +62,10 @@ export type SaveLayerToBoardResult =
   | 'board-view-only'
   | 'board-unavailable'
   | LayerAssetExportFailureStatus
+  | LayerUnreadable
   | AdjustmentRefusal;
 
-/**
- * Owns the complete local-export → gallery-upload boundary: the baked layer is uploaded to `boardId` (`'none'` for
- * Uncategorized). A real board is judged first from the ensured listing of every readable board, as Gallery uploads
- * are: one listed without `add_media` reports `board-view-only` and one no longer listed `board-unavailable`, before
- * anything is baked, and the listings are read again so the picker stops offering it. Once the upload settles the
- * gallery reads again; a failed one also re-reads the listings (the board may have refused it) and rethrows. A stale
- * account reports `stale` instead of leaking an abort into the next account's UI.
- */
+/** Bakes and uploads to `boardId` (`'none'` is Uncategorized), judging access first; stale accounts get `stale`. */
 export const saveLayerToBoard = async (
   layerId: string,
   boardId: string,
@@ -92,7 +90,7 @@ export const saveLayerToBoard = async (
     const result = await exportLayer(layerId, { includeDisabled: true, signal: owner.signal });
 
     assertAccountScopeCurrent(owner);
-    if (result.status === 'adjustment-refused') {
+    if (result.status === 'adjustment-refused' || result.status === 'unreadable') {
       return result;
     }
     if (result.status !== 'ok') {

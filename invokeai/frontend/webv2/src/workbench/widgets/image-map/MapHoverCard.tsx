@@ -8,8 +8,8 @@ import { getClusterColor } from '@workbench/image-map/clusterPalette';
 import { getImageLabels } from '@workbench/image-map/imageLabelCache';
 import { PlayIcon } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
-/** Bounds the hover card's thumbnail. */
 const HOVER_PREVIEW_MAX_PX = 160;
 const HOVER_PREVIEW_OFFSET_PX = 14;
 /** Keep the hover card at least this clear of the viewport edges. */
@@ -23,10 +23,7 @@ export interface HoverPreview {
   clientY: number;
 }
 
-/**
- * Resolve hovered cluster identity from current points; live reclustering may renumber ids under a stationary
- * pointer.
- */
+/** Cluster identity from current points: live reclustering may renumber ids under a still pointer. */
 export interface HoverCluster {
   /** DBSCAN cluster of the hovered point; -1 means unclustered noise. */
   cluster: number;
@@ -37,7 +34,7 @@ export interface HoverCluster {
 /** "Label: a, b, c" with the first (primary) tag emphasized. */
 const HoverTagsRow = ({ prefix, tags }: { prefix: string; tags: string[] }) => (
   <Text color="fg.muted" fontSize="md">
-    <chakra.span color="fg.subtle">{prefix}</chakra.span>
+    <chakra.span color="fg.subtle">{prefix} </chakra.span>
     {tags.map((tag, index) => (
       <chakra.span key={tag} fontWeight={index === 0 ? '600' : undefined}>
         {index > 0 ? ', ' : ''}
@@ -47,10 +44,7 @@ const HoverTagsRow = ({ prefix, tags }: { prefix: string; tags: string[] }) => (
   </Text>
 );
 
-/**
- * Measure asynchronous hover-card content invisibly before cursor-relative placement and viewport flipping. Key by
- * item for clean state and label video thumbnails explicitly.
- */
+/** Measured invisibly before cursor-relative placement and viewport flipping. */
 export const MapHoverCard = ({
   preview,
   hoverCluster,
@@ -60,13 +54,13 @@ export const MapHoverCard = ({
   hoverCluster: HoverCluster;
   clusterLabel: ImageMapClusterLabelInfo | null;
 }) => {
+  const { t } = useTranslation();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [imageLabels, setImageLabels] = useState<ImageMapImageLabels | null>(null);
   const [imageLoaded, setImageLoaded] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
 
-  // Fetch tags lazily by stable item key and use session caching; DTO refresh identity must not retrigger
-  // requests.
+  // Fetch tags lazily by stable item key and use session caching; DTO refresh identity must not retrigger requests.
   const item = parseGalleryItemKey(preview.key);
 
   useEffect(() => {
@@ -147,8 +141,12 @@ export const MapHoverCard = ({
         <Box bg={clusterColor} boxSize="2" flexShrink={0} rounded="full" />
         <Text fontSize="md" fontWeight="600">
           {hoverCluster.cluster < 0
-            ? 'Unclustered'
-            : `Cluster ${hoverCluster.cluster} · ${hoverCluster.clusterSize} items`}
+            ? t('widgets.imageMap.hover.unclustered')
+            : t('widgets.imageMap.hover.cluster', {
+                cluster: hoverCluster.cluster,
+                count: hoverCluster.clusterSize,
+                formatted: hoverCluster.clusterSize.toLocaleString(),
+              })}
         </Text>
       </HStack>
       <HStack alignItems="flex-start" gap="1.5">
@@ -162,8 +160,8 @@ export const MapHoverCard = ({
           {item.name}
         </Text>
       </HStack>
-      {clusterTags ? <HoverTagsRow prefix="Cluster tags: " tags={clusterTags} /> : null}
-      {imageTags ? <HoverTagsRow prefix="Image tags: " tags={imageTags} /> : null}
+      {clusterTags ? <HoverTagsRow prefix={t('widgets.imageMap.hover.clusterTags')} tags={clusterTags} /> : null}
+      {imageTags ? <HoverTagsRow prefix={t('widgets.imageMap.hover.imageTags')} tags={imageTags} /> : null}
     </Stack>
   );
 };

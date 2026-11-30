@@ -1,7 +1,7 @@
 import type { ModelBase, ModelConfig } from './types';
 
-// Model-base identity registry: labels, colors, and scalar display facts only.
-// Generation behavior keyed by base lives in @features/generation/settings.
+// Model-base identity registry: labels, colors, and scalar display facts only. Generation behavior keyed by base lives
+// in @features/generation/settings.
 
 /** Fallback display casing for open-union taxonomy values ("t5_encoder" -> "T5 Encoder"). */
 export const toTitleCase = (value: string): string =>
@@ -9,6 +9,7 @@ export const toTitleCase = (value: string): string =>
 
 export type ModelBaseColorPalette =
   | 'aqua'
+  | 'azure'
   | 'blue'
   | 'coral'
   | 'cyan'
@@ -17,6 +18,7 @@ export type ModelBaseColorPalette =
   | 'green'
   | 'ice'
   | 'lavender'
+  | 'lime'
   | 'mint'
   | 'orange'
   | 'periwinkle'
@@ -83,6 +85,12 @@ export const MODEL_BASES = {
     label: 'FLUX.2',
     colorPalette: 'ice',
   },
+  flux3: {
+    base: 'flux3',
+    label: 'FLUX.3',
+    // A deeper sky blue: the next step on from FLUX.2's ice, as ice is from FLUX.1's teal.
+    colorPalette: 'azure',
+  },
   cogview4: {
     base: 'cogview4',
     label: 'CogView4',
@@ -123,6 +131,11 @@ export const MODEL_BASES = {
     base: 'anima',
     label: 'Anima',
     colorPalette: 'pink',
+  },
+  'moss-image': {
+    base: 'moss-image',
+    label: 'MOSS-Image',
+    colorPalette: 'lime',
   },
   wan: {
     base: 'wan',
@@ -186,3 +199,7 @@ export const isConvertibleToDiffusers = (model: Pick<ModelConfig, 'base' | 'form
   model.format === 'checkpoint' &&
   model.type === 'main' &&
   Boolean(getModelBaseInfo(model.base).supportsDiffusersConversion);
+
+/** FLUX.1 Fill edits an image under a mask: it needs fill conditioning, so it cannot text-to-image, upscale or take a Control LoRA. */
+export const isFluxFillModel = (model: { base: string; variant?: unknown }): boolean =>
+  model.base === 'flux' && model.variant === 'dev_fill';

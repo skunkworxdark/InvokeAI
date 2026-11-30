@@ -1,6 +1,13 @@
 import { useMountEffect } from '@platform/react/useMountEffect';
 
-/** Dismiss stale page-space anchors on scrolling, excluding the popover's own scroll. */
+/** Marks the prompt-trigger autocomplete's scroller: scrolling it moves the options, not the anchored field. */
+const PROMPT_TRIGGER_AUTOCOMPLETE_ATTR = 'data-prompt-trigger-autocomplete';
+export const PROMPT_TRIGGER_AUTOCOMPLETE_SCROLL_PROPS = { [PROMPT_TRIGGER_AUTOCOMPLETE_ATTR]: '' } as const;
+
+/** Popover content and the autocomplete list. Descendants count: the event target may be an option. */
+const EXEMPT_SCROLL_SELECTOR = `[data-scope="popover"][data-part="content"], [${PROMPT_TRIGGER_AUTOCOMPLETE_ATTR}]`;
+
+/** Dismiss stale page-space anchors on scroll or resize, excluding scrolls inside an anchored surface. */
 export const useDismissOnViewportChange = (enabled: boolean, dismiss: () => void): void => {
   useMountEffect(() => {
     if (!enabled) {
@@ -8,7 +15,8 @@ export const useDismissOnViewportChange = (enabled: boolean, dismiss: () => void
     }
 
     const handleViewportChange = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest('[data-scope="popover"][data-part="content"]')) {
+      // Resize targets the window, so it still dismisses. Only element scrolls can be internal.
+      if (event.target instanceof Element && event.target.closest(EXEMPT_SCROLL_SELECTOR)) {
         return;
       }
 

@@ -49,6 +49,8 @@ InvokeAI searches for the root directory in this order:
 3. The directory containing the currently active virtual environment.
 4. Fallback: a directory in the current user's home directory named `invokeai`.
 
+For a Launcher install, the root directory is the folder you installed Invoke into.
+
 ### InvokeAI Configuration File
 
 Inside the root directory, we read settings from the `invokeai.yaml` file.
@@ -57,10 +59,10 @@ It has two sections - one for internal use and one for user settings:
 
 ```yaml
 # Internal metadata - do not edit:
-schema_version: 4.0.2
+schema_version: 4.0.3
 
 # Put user settings here - see https://invoke.ai/configuration/invokeai-yaml/:
-host: 0.0.0.0 # serve the app on your local network
+host: 127.0.0.1 # serve the app on this computer
 models_dir: D:\invokeai\models # store models on an external drive
 precision: float16 # always use fp16 precision
 ```
@@ -68,6 +70,12 @@ precision: float16 # always use fp16 precision
 The settings in this file will override the defaults. You only need
 to change this file if the default for a particular setting doesn't
 work for you.
+
+A new file gets `multiuser: true`. If an existing file has no `multiuser` line, InvokeAI adds the line `multiuser: true` to the end of the file when it starts. Nothing else in the file changes, so your comments and settings stay as you wrote them. If the file is read-only, or the line cannot be added without changing how the file reads, InvokeAI leaves the file alone and logs a warning at every start. When InvokeAI saves the file, for example after you change settings in the UI or when it updates an older file, it writes the whole file again. It keeps the file's `multiuser` value, but comments you added are lost. Environment variables never change what is written.
+
+The line matters if you go back to an older release: v6.12 to v7.0.0-beta.2 default to single-user mode, so without it they would start without sign-in. v6.13 and later read the file and keep sign-in on. v6.12 and earlier refuse to start with a file that v7 has updated; they need the `invokeai.yaml.bak` that v7 saved next to it at its first start. See [Upgrading to v7](/start-here/upgrading/#which-backup-to-restore).
+
+To share InvokeAI on your network, [create the first administrator privately](/configuration/multi-user-mode/admin-guide/#set-up-multi-user-mode) before changing the host address.
 
 You'll find an example file next to `invokeai.yaml` that shows the default values.
 
@@ -195,9 +203,36 @@ Notes:
 
 Background indexing of new images already waits until no generation is running, so it simply takes the first idle GPU; it is search by image that benefits during a generation.
 
+#### Attention Kernel
+
+`attention_backend` decides how attention runs. The default, `auto`, uses PyTorch's exact attention kernels ranked flash, cuDNN, memory-efficient, math: each call takes the first one the GPU and the PyTorch build support for it. `sage` uses [SageAttention](/configuration/optimization/sage-attention/) for the models listed there.
+
+For measurements and support questions you can rank one of PyTorch's kernels first instead, for the attention of every model on CUDA and ROCm GPUs. It takes effect after restarting InvokeAI:
+
+```yaml
+attention_backend: cudnn
+```
+
+| Value       | Kernel ranked first                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `cudnn`     | cuDNN attention. ROCm builds of PyTorch do not have it.                                                                               |
+| `flash`     | Flash attention. PyTorch's Windows builds do not have it.                                                                             |
+| `efficient` | Memory-efficient attention.                                                                                                           |
+| `math`      | PyTorch's unfused fallback. It builds the full attention score matrix, so it is much slower and needs far more memory. For debugging. |
+
+The working-memory estimates of most model families do not include the score matrix `math` builds, so with `math` generations can run out of memory; startup logs a warning saying so.
+
+A pinned kernel is never exclusive. A call it cannot serve — the build or GPU has no such kernel, or the call's precision, head size, mask or grouped-query heads rule it out — runs on the next kernel of the default order, and the log says so once per node type and reason:
+
+```
+attention_backend 'flash' is not possible for attention in flux_denoise: this PyTorch build or GPU (cuda:0) has no flash kernel; it runs on CUDNN_ATTENTION.
+```
+
+The PiD decoder's attention is ranked the same way, but not reported. Images can differ slightly between kernels at the same seed. On the CPU and on Apple Silicon, PyTorch picks its kernels itself and the ranking does not apply.
+
 #### Image Subfolder Strategy
 
-By default, generated images are stored in a single flat directory under `outputs/images/`. The `image_subfolder_strategy` setting lets you organize newly-created images into subfolders automatically. You can edit this setting in `invokeai.yaml` or, as an admin user, in the Settings panel.
+By default, generated images are stored in a single flat directory under `outputs/images/`. The `image_subfolder_strategy` setting lets you organize newly-created images into subfolders automatically. You can edit this setting in `invokeai.yaml` or, as an admin user, under **Settings → Server → Image storage**.
 
 ```yaml
 image_subfolder_strategy: flat # default value

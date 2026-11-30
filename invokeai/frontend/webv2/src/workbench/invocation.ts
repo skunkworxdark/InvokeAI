@@ -1,33 +1,40 @@
 import type { ModelConfig } from '@features/models';
-import type { ProjectGraphState } from '@features/workflow/contracts';
-import type { CanvasLayerContract } from '@workbench/canvas-engine/api';
+import type { InvocationTemplatesSnapshot, ProjectGraphState } from '@features/workflow/contracts';
+import type { CanvasLayerContract, CanvasRegionalGuidanceLayerContract } from '@workbench/canvas-engine/api';
 import type {
+  DynamicPromptsExpansionSource,
   InvocationMode,
   InvocationRoute,
   InvocationValidationReason,
   InvocationSourceId,
+  RouteIssue,
   ResolvedInvocationRoute,
   ResultDestination,
 } from '@workbench/invocationContracts';
 import type { Project } from '@workbench/projectContracts';
 import type { WidgetId } from '@workbench/widgetContracts';
 
+import { getLayoutDraftRejectionReason } from '@features/generation/graph';
 import {
-  describeExternalCanvasRefusal,
-  getGenerationModelAvailabilityReasons,
-  getGenerationValidationReasons,
+  describeGenerationIssue,
+  expandsDynamicPrompts,
+  getEffectivePrompts,
+  getGenerateInvocationIssues,
+  getPromptDraftFromValues,
   isExternalTextOnlyCanvasModel,
   isGenerateModelConfig,
   isSupportedGenerateModel,
+  NO_GENERATE_MODEL_ISSUE,
+  normalizeGenerateSettings,
   normalizeGenerateWidgetValues,
-  resolveExternalCanvasRequestSize,
+  type ProjectPromptDraft,
   sanitizeBatchCount,
 } from '@features/generation/settings';
-import { getUpscaleValidationReasons, normalizeUpscaleWidgetValues } from '@features/upscale';
+import { getUpscaleValidationReasons, normalizeUpscaleWidgetValues, readsUpscalePrompt } from '@features/upscale';
 import { getVideoWidgetValidationReasons, normalizeVideoWidgetValues } from '@features/video';
 import { getProjectGraphReadiness } from '@features/workflow/graph';
 import { getInvocationTemplatesSnapshot } from '@features/workflow/react';
-import { localizeForLoopValidationReason } from '@features/workflow/utility';
+import { localizeWorkflowReadinessReason } from '@features/workflow/utility';
 import { areArraysEqual, createStableSelector } from '@platform/state/selectors';
 import {
   compileContributingLayers,
@@ -36,16 +43,65 @@ import {
   isBaseRasterContentLayer,
   lookupDocumentNode,
 } from '@workbench/canvas-engine/api';
-import { isCompositableControlLayer, isCompositableRegionalGuidanceLayer } from '@workbench/canvasLayerContent';
+import { isCompositableRegionalGuidanceLayer } from '@workbench/canvasLayerContent';
 
-import { describeControlLayerIssue, getBlockingControlLayerIssues } from './controlLayerChecks';
+import { describeCanvasInputIssue, getCanvasInputIssues } from './canvasGenerationInputs';
 import { getActiveProjectGraph } from './projectWorkflows';
+import { getWorkbenchPreferences } from './settings/store';
 import { getProjectWidgetValues } from './widgetState';
+
+/** Upscale's Refine prompt is the draft it shares with Generate; Model only reads no prompt. */
+const getUpscalePromptDraft = (project: Project): ProjectPromptDraft | null =>
+  readsUpscalePrompt(getProjectWidgetValues(project, 'upscale'))
+    ? getPromptDraftFromValues(getProjectWidgetValues(project, 'generate'))
+    : null;
+
+/** Null when the route sends its prompt as typed; Canvas and Upscale expand Generate's prompt. */
+export const getDynamicPromptsExpansionSource = (
+  project: Project,
+  sourceId: InvocationSourceId
+): (DynamicPromptsExpansionSource & { sampleSeed: number }) | null => {
+  if (sourceId === 'workflow') {
+    return null;
+  }
+
+  const settings =
+    sourceId === 'video'
+      ? normalizeVideoWidgetValues(getProjectWidgetValues(project, 'video'))
+      : sourceId === 'upscale'
+        ? getUpscalePromptDraft(project)
+        : normalizeGenerateSettings(getProjectWidgetValues(project, 'generate'));
+
+  if (!settings) {
+    return null;
+  }
+
+  const positivePrompt =
+    'promptTemplate' in settings ? getEffectivePrompts(settings).positivePrompt : settings.positivePrompt;
+
+  return expandsDynamicPrompts(positivePrompt, settings.dynamicPromptsEnabled)
+    ? {
+        combinatorial: settings.dynamicPromptsCombinatorial,
+        maxPrompts: settings.dynamicPromptsMaxPrompts,
+        positivePrompt,
+        sampleSeed: settings.dynamicPromptsSampleSeed,
+      }
+    : null;
+};
+
+export const isSameDynamicPromptsExpansionSource = (
+  prepared: DynamicPromptsExpansionSource | null,
+  current: DynamicPromptsExpansionSource | null
+): boolean =>
+  prepared === null || current === null
+    ? prepared === current
+    : prepared.positivePrompt === current.positivePrompt &&
+      prepared.combinatorial === current.combinatorial &&
+      prepared.maxPrompts === current.maxPrompts;
 
 export interface InvocationSourceMeta {
   id: InvocationSourceId;
   label: string;
-  /** Whether the source is selectable yet, or a forward-looking placeholder. */
   available: boolean;
 }
 
@@ -76,6 +132,9 @@ export const isInvocationSourceAvailable = (id: InvocationSourceId): boolean =>
   invocationSources.some((source) => source.id === id && source.available);
 
 export const getDestinationLabel = (id: ResultDestination): string => destinationLabels.get(id) ?? 'Canvas';
+
+/** Locking routing pins both halves; either one locked reads as a locked route. */
+export const isRoutingLocked = (route: InvocationRoute): boolean => route.sourceLocked || route.destinationLocked;
 
 export const formatRoute = (route: InvocationRoute): string =>
   `${getSourceLabel(route.sourceId)} → ${getDestinationLabel(route.destination)}`;
@@ -108,13 +167,11 @@ export interface InvocationRouteInput {
   projectId: string;
   /** The canvas generation frame (document space) — its area gates a canvas invoke. */
   canvasBbox: { width: number; height: number };
-  /** The canvas layer stack (identity-stable) — control layers gate a canvas invoke. */
   canvasLayers: readonly CanvasLayerContract[];
-  /**
-   * Whether a visible raster layer's bounds overlap the frame, so a text-only hosted model is blocked before invoke
-   * without reading pixels. Measured only for a Canvas route with such a model; false otherwise.
-   */
+  /** Measured only with a text-only hosted model, which a raster in frame blocks; false otherwise. */
   canvasRasterInFrame: boolean;
+  /** Measured whatever the model: which bases read regions is capability data that can arrive later. */
+  canvasRegionalLayersInFrame: readonly CanvasRegionalGuidanceLayerContract[];
 }
 
 const getMountedWidgetIds = (project: Project): WidgetId[] => {
@@ -142,12 +199,15 @@ const getMountedWidgetIds = (project: Project): WidgetId[] => {
   return Array.from(mountedWidgetIds).sort();
 };
 
-/**
- * Whether a raster layer the generation composite draws overlaps the frame's interior with its own bounds. Invoke
- * decides from the composite's pixels, so this errs toward not blocking where geometry is uncertain: text is skipped
- * (readiness only has an estimate of its extent) and so is anything at zero opacity, its own or a group's. The one
- * remaining approximation is transparent pixels inside a layer's bounds, which this treats as content.
- */
+type FrameRect = Project['canvas']['document']['bbox'];
+
+const overlapsFrame = (bounds: FrameRect, frame: FrameRect): boolean =>
+  bounds.x < frame.x + frame.width &&
+  frame.x < bounds.x + bounds.width &&
+  bounds.y < frame.y + frame.height &&
+  frame.y < bounds.y + bounds.height;
+
+/** Errs toward not blocking: text and zero-opacity layers are skipped; transparent pixels count as content. */
 const hasRasterContentInFrame = (document: Project['canvas']['document']): boolean => {
   const { bbox } = document;
 
@@ -169,31 +229,45 @@ const hasRasterContentInFrame = (document: Project['canvas']['document']): boole
       return false;
     }
 
-    const bounds = getSourceBounds(layer, document);
-
-    return (
-      bounds.x < bbox.x + bbox.width &&
-      bbox.x < bounds.x + bounds.width &&
-      bounds.y < bbox.y + bbox.height &&
-      bbox.y < bounds.y + bounds.height
-    );
+    return overlapsFrame(getSourceBounds(layer, document), bbox);
   });
+};
+
+const NO_REGIONAL_LAYERS: readonly CanvasRegionalGuidanceLayerContract[] = [];
+
+/** A mask reaching the frame with transparent pixels only still counts here, though the compiler leaves it out. */
+const getRegionalLayersInFrame = (
+  document: Project['canvas']['document'],
+  layers: readonly CanvasLayerContract[]
+): readonly CanvasRegionalGuidanceLayerContract[] => {
+  const { bbox } = document;
+
+  if (bbox.width <= 0 || bbox.height <= 0) {
+    return NO_REGIONAL_LAYERS;
+  }
+
+  const inFrame = layers.filter(
+    (layer): layer is CanvasRegionalGuidanceLayerContract =>
+      isCompositableRegionalGuidanceLayer(layer) && overlapsFrame(getSourceBounds(layer, document), bbox)
+  );
+
+  return inFrame.length > 0 ? inFrame : NO_REGIONAL_LAYERS;
 };
 
 export const getInvocationRouteInput = (project: Project): InvocationRouteInput => {
   const generateValues = getProjectWidgetValues(project, 'generate');
-  // This runs on every project change, so only a Canvas route with the model it gates measures layers.
+  // Measured whatever source is selected: a graph preview resolves the Canvas route from this input.
   const measuresRaster =
-    project.invocation.sourceId === 'canvas' &&
-    isGenerateModelConfig(generateValues.model) &&
-    isExternalTextOnlyCanvasModel(generateValues.model);
+    isGenerateModelConfig(generateValues.model) && isExternalTextOnlyCanvasModel(generateValues.model);
+  const canvasLayers = compileContributingLayers(project.canvas.document);
 
   return {
     canvasBbox: {
       height: project.canvas.document.bbox.height,
       width: project.canvas.document.bbox.width,
     },
-    canvasLayers: compileContributingLayers(project.canvas.document),
+    canvasLayers,
+    canvasRegionalLayersInFrame: getRegionalLayersInFrame(project.canvas.document, canvasLayers),
     canvasRasterInFrame: measuresRaster && hasRasterContentInFrame(project.canvas.document),
     generateValues,
     upscaleValues: getProjectWidgetValues(project, 'upscale'),
@@ -218,6 +292,7 @@ export const areInvocationRouteInputsEqual = (left: InvocationRouteInput, right:
   left.canvasBbox.height === right.canvasBbox.height &&
   left.canvasLayers === right.canvasLayers &&
   left.canvasRasterInFrame === right.canvasRasterInFrame &&
+  areArraysEqual(left.canvasRegionalLayersInFrame, right.canvasRegionalLayersInFrame) &&
   areArraysEqual(left.mountedWidgetIds, right.mountedWidgetIds);
 
 export const createInvocationRouteInputSelector = () =>
@@ -230,31 +305,26 @@ const getGenerateSnapshotValidationReasons = (
   generateValues: Record<string, unknown>,
   models?: readonly ModelConfig[],
   canvasBbox?: InvocationRouteInput['canvasBbox']
-): string[] => {
+): InvocationValidationReason[] => {
   const values = normalizeGenerateWidgetValues(generateValues);
 
   if (!values || !isSupportedGenerateModel(values.model)) {
-    return ['Generate needs a supported model before it can be invoked.'];
+    return [{ generationIssue: NO_GENERATE_MODEL_ISSUE }];
   }
 
-  // Canvas discovers the mode from pixel coverage during preparation and asks a provider for its size nearest the
-  // bbox, so readiness validates that size and permits an advertised whole-image mode; the compiler validates the
-  // captured one. Generate itself remains strictly text-to-image.
-  const providerModes =
-    canvasBbox !== undefined && values.model.type === 'external_image_generator'
-      ? (values.model.capabilities?.modes ?? ['txt2img'])
-      : null;
-  const mode = providerModes !== null && !providerModes.includes('txt2img') ? 'img2img' : 'txt2img';
+  const layoutDraftReason = getLayoutDraftRejectionReason({
+    base: values.model.base,
+    positivePrompt: values.positivePrompt,
+    promptTemplate: values.promptTemplate,
+  });
 
+  // Generate itself stays text to image; the Canvas source checks the provider at the size its frame asks for.
   return [
-    ...getGenerationValidationReasons(
-      values.model,
-      providerModes !== null && canvasBbox
-        ? { ...values, ...resolveExternalCanvasRequestSize(values.model, canvasBbox) }
-        : values,
-      mode
-    ),
-    ...(models ? getGenerationModelAvailabilityReasons(values.model, values, models) : []),
+    ...getGenerateInvocationIssues(values, {
+      ...(canvasBbox ? { canvasFrame: canvasBbox } : {}),
+      ...(models ? { models } : {}),
+    }).map((generationIssue) => ({ generationIssue })),
+    ...(layoutDraftReason === null ? [] : [layoutDraftReason]),
   ];
 };
 
@@ -266,8 +336,8 @@ export const resolveInvocationRoute = (
   mode: InvocationMode = 'global',
   route: InvocationRoute = project.invocation,
   models?: readonly ModelConfig[],
-  /** Validate a specific project workflow (a captured submission target) instead of the active one. */
-  workflowDocument?: ProjectGraphState
+  workflowDocument?: ProjectGraphState,
+  templates?: Readonly<InvocationTemplatesSnapshot>
 ): ResolvedInvocationRoute =>
   resolveInvocationRouteInput(
     workflowDocument
@@ -275,22 +345,24 @@ export const resolveInvocationRoute = (
       : getInvocationRouteInput(project),
     mode,
     route,
-    models
+    models,
+    templates
   );
 
 export const resolveInvocationRouteInput = (
   input: InvocationRouteInput,
   mode: InvocationMode = 'global',
   route: InvocationRoute = input.invocation,
-  models?: readonly ModelConfig[]
+  models?: readonly ModelConfig[],
+  templates?: Readonly<InvocationTemplatesSnapshot>
 ): ResolvedInvocationRoute => {
   const sourceId = route.sourceId;
   const destination = route.destination;
   const sourceWidgetId = sourceWidgetIds[sourceId];
-  // Route-rendering surfaces subscribe to templates because readiness reads them imperatively.
+  // Route-rendering surfaces subscribe to templates and preferences because readiness reads them imperatively.
   const projectGraphReadiness =
     sourceId === 'workflow'
-      ? getProjectGraphReadiness(input.projectGraph, getInvocationTemplatesSnapshot(), {
+      ? getProjectGraphReadiness(input.projectGraph, templates ?? getInvocationTemplatesSnapshot(), {
           batchCount: sanitizeBatchCount(input.workflowValues.batchCount),
         })
       : null;
@@ -299,7 +371,7 @@ export const resolveInvocationRouteInput = (
   if (!isInvocationSourceAvailable(sourceId)) {
     validationReasons.push(`${getSourceLabel(sourceId)} is not an available invocation source.`);
   } else if (sourceWidgetId && !isWidgetMounted(input, sourceWidgetId)) {
-    validationReasons.push(`The ${getSourceLabel(sourceId)} widget is not mounted in this project.`);
+    validationReasons.push({ routeIssue: { kind: 'sourceNotMounted', sourceId } });
   }
 
   if (sourceId === 'generate') {
@@ -323,42 +395,26 @@ export const resolveInvocationRouteInput = (
   }
 
   if (sourceId === 'canvas') {
-    // Canvas shares Generate readiness and additionally requires a nonzero generation frame.
     validationReasons.push(...getGenerateSnapshotValidationReasons(input.generateValues, models, input.canvasBbox));
 
     if (input.canvasBbox.width <= 0 || input.canvasBbox.height <= 0) {
-      validationReasons.push('Canvas generation frame must have a positive area.');
+      validationReasons.push({ routeIssue: { kind: 'emptyCanvasFrame' } });
     }
 
     const values = normalizeGenerateWidgetValues(input.generateValues);
-    if (values?.model.type === 'external_image_generator') {
-      const { model } = values;
-
-      if (input.canvasRasterInFrame && isExternalTextOnlyCanvasModel(model)) {
-        validationReasons.push(describeExternalCanvasRefusal(model, { kind: 'raster_content' }));
-      }
-      for (const layer of input.canvasLayers) {
-        if (isCompositableControlLayer(layer)) {
-          validationReasons.push(
-            describeExternalCanvasRefusal(model, { kind: 'control_layer', layerName: layer.name })
-          );
-        } else if (isCompositableRegionalGuidanceLayer(layer)) {
-          validationReasons.push(
-            describeExternalCanvasRefusal(model, { kind: 'regional_guidance', layerName: layer.name })
-          );
-        }
-      }
-    } else if (models) {
-      // Wait for models before validating local adapters to avoid false missing-model errors.
-      if (values && isSupportedGenerateModel(values.model)) {
-        validationReasons.push(
-          ...getBlockingControlLayerIssues({
-            layers: input.canvasLayers,
-            mainModel: values.model,
-            models,
-          }).map((controlLayerIssue) => ({ controlLayerIssue }))
-        );
-      }
+    if (values && (values.model.type === 'external_image_generator' || isSupportedGenerateModel(values.model))) {
+      validationReasons.push(
+        ...getCanvasInputIssues({
+          cfgScale: values.cfgScale,
+          controlModelMemory: getWorkbenchPreferences().controlModelMemory,
+          layers: input.canvasLayers,
+          model: values.model,
+          models,
+          prompt: getEffectivePrompts(values).positivePrompt,
+          rasterInFrame: input.canvasRasterInFrame,
+          regionalLayersInFrame: input.canvasRegionalLayersInFrame,
+        }).map((canvasInputIssue) => ({ canvasInputIssue }))
+      );
     }
   }
 
@@ -375,7 +431,7 @@ export const resolveInvocationRouteInput = (
   if (!destinationAvailable) {
     validationReasons.push(`${getDestinationLabel(destination)} is not an available result destination.`);
   } else if (!destinationCompatible) {
-    validationReasons.push('Video results can only be sent to the Gallery. Switch the destination to Gallery.');
+    validationReasons.push({ routeIssue: { kind: 'videoNeedsGallery' } });
   }
 
   return {
@@ -394,11 +450,29 @@ export const resolveInvocationRouteInput = (
 export const isInvocationRouteValid = (route: ResolvedInvocationRoute): boolean =>
   route.sourceValid && route.destinationValid;
 
-/** Words any route validation reason for display; control-layer issues come from the locale. */
+export const ROUTE_LABEL_KEYS: Record<InvocationSourceId | ResultDestination, string> = {
+  canvas: 'widgets.labels.canvas',
+  gallery: 'widgets.labels.gallery',
+  generate: 'widgets.labels.generate',
+  upscale: 'widgets.labels.upscale',
+  video: 'widgets.labels.video',
+  workflow: 'widgets.labels.workflow',
+};
+
+const describeRouteIssue = (issue: RouteIssue, t: (key: string, options?: Record<string, unknown>) => string): string =>
+  t(
+    `topbar.invoke.routeIssues.${issue.kind}`,
+    issue.kind === 'sourceNotMounted' ? { source: t(ROUTE_LABEL_KEYS[issue.sourceId]) } : undefined
+  );
+
 export const localizeInvocationValidationReason = (
   reason: InvocationValidationReason,
   t: (key: string, options?: Record<string, unknown>) => string
 ): string =>
-  typeof reason === 'object' && 'controlLayerIssue' in reason
-    ? describeControlLayerIssue(t, reason.controlLayerIssue)
-    : localizeForLoopValidationReason(reason, t);
+  typeof reason === 'object' && 'canvasInputIssue' in reason
+    ? describeCanvasInputIssue(t, reason.canvasInputIssue)
+    : typeof reason === 'object' && 'generationIssue' in reason
+      ? describeGenerationIssue(t, reason.generationIssue)
+      : typeof reason === 'object' && 'routeIssue' in reason
+        ? describeRouteIssue(reason.routeIssue, t)
+        : localizeWorkflowReadinessReason(reason, t);

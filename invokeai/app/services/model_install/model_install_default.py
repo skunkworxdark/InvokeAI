@@ -58,6 +58,7 @@ from invokeai.app.services.model_install.model_install_common import (
     URLModelSource,
 )
 from invokeai.app.services.model_records import DuplicateModelException, ModelRecordServiceBase, UnknownModelException
+from invokeai.app.services.model_records.missing_models import find_missing_models
 from invokeai.app.services.model_records.model_records_base import ModelRecordChanges
 from invokeai.app.util.no_replace import rename_noreplace
 from invokeai.app.util.path_safety import is_plain_filename
@@ -91,7 +92,6 @@ from invokeai.backend.model_manager.metadata.metadata_base import (
 from invokeai.backend.model_manager.search import ModelSearch
 from invokeai.backend.model_manager.taxonomy import (
     BaseModelType,
-    ModelFormat,
     ModelRepoVariant,
     ModelSourceType,
     ModelType,
@@ -509,14 +509,24 @@ class ModelInstallService(ModelInstallServiceBase):
             return self._single_hf_file_token(source)
         return source.access_token
 
+    def _download_token_for(
+        self, source: HFModelSource | URLModelSource, trusted_endpoint: Optional[str] = None
+    ) -> Callable[[str], Optional[str]]:
+        """The token a download of a URL of this source sends: `_download_access_token`, else the `remote_api_tokens`
+        entry that the download queue matches against that URL. Requests made to list a repository's files send it
+        too, so a gated repository that will serve the files also serves its index."""
+        return lambda url: self._download_access_token(source, trusted_endpoint) or self._configured_api_token(url)
+
     def _single_hf_file_token(self, source: URLModelSource) -> Optional[str]:
         """The token a download of this source's file sends: the source's own, else the configured `remote_api_tokens`
         entry matching the URL as the user gave it. The download URL names a commit instead, so the token is resolved
         here, once, and sent explicitly."""
-        if source.access_token:
-            return source.access_token
+        return source.access_token or self._configured_api_token(str(source.url))
+
+    def _configured_api_token(self, url: str) -> Optional[str]:
+        """The token of the first `remote_api_tokens` entry whose pattern matches `url`."""
         for pair in self._app_config.remote_api_tokens or []:
-            if re.search(pair.url_regex, str(source.url)):
+            if re.search(pair.url_regex, url):
                 return pair.token
         return None
 
@@ -1618,6 +1628,7 @@ class ModelInstallService(ModelInstallServiceBase):
                     subfolder=source.subfolder if len(subfolders) <= 1 else None,
                     subfolders=subfolders if len(subfolders) > 1 else None,
                     session=self._session,
+                    access_token_for=self._download_token_for(source, trusted_endpoint),
                 ),
                 metadata,
             )
@@ -1628,7 +1639,12 @@ class ModelInstallService(ModelInstallServiceBase):
                 kwargs: dict[str, Any] = {"session": self._session}
                 metadata = fetcher(**kwargs).from_url(source.url, revision=revision, pin_to_commit=True)
                 assert isinstance(metadata, ModelMetadataWithFiles)
-                return metadata.download_urls(session=self._session), metadata
+                return (
+                    metadata.download_urls(
+                        session=self._session, access_token_for=self._download_token_for(source, trusted_endpoint)
+                    ),
+                    metadata,
+                )
             except ValueError:
                 pass
 
@@ -1896,6 +1912,7 @@ class ModelInstallService(ModelInstallServiceBase):
             key=key,
             name=name,
             description=job.config_in.description,
+            source_urls=job.config_in.source_urls or [],
             provider_id=provider_id,
             provider_model_id=provider_model_id,
             capabilities=capabilities,
@@ -1934,13 +1951,7 @@ class ModelInstallService(ModelInstallServiceBase):
     # --------------------------------------------------------------------------------------------
     def _scan_for_missing_models(self) -> list[AnyModelConfig]:
         """Scan the models directory for missing models and return a list of them."""
-        missing_models: list[AnyModelConfig] = []
-        for model_config in self.record_store.all_models():
-            if model_config.base == BaseModelType.External or model_config.format == ModelFormat.ExternalApi:
-                continue
-            if not (self.app_config.models_path / model_config.path).resolve().exists():
-                missing_models.append(model_config)
-        return missing_models
+        return find_missing_models(self.record_store.all_models(), self.app_config.models_path)
 
     def _register_orphaned_models(self) -> None:
         """Scan the invoke-managed models directory for orphaned models and registers them.

@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 
 import { Box, Button, Center, Link, Spinner, Stack, Text } from '@chakra-ui/react';
 import { getGalleryMediaFilter, toGalleryMediaKind } from '@features/gallery/contracts';
+import { useCapabilities } from '@features/identity';
 import {
   ensureStartersLoaded,
   getStarterModelInstallSources,
@@ -25,6 +26,7 @@ import {
   imageMapStore,
   refreshImageIndexStatus,
   refreshImageMapPoints,
+  requestImageMapRecompute,
   setClusterEps,
   setClusterLabelsEnabled,
   setImageMapMediaKind,
@@ -32,14 +34,15 @@ import {
 import { isIndexing } from '@workbench/image-map/indexProgress';
 import { useWidgetValuesSelector, useWorkbenchCommands } from '@workbench/WorkbenchContext';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Trans, useTranslation } from 'react-i18next';
 
-import { CLEAR_CLUSTER_SELECTION_LABEL, ClusterSelectionChip } from './ClusterSelectionChip';
+import { ClusterSelectionChip } from './ClusterSelectionChip';
 import { ImageIndexActivityBadge, ImageIndexProgressPanel } from './ImageIndexProgress';
 import { useClearClusterSelection } from './useSelectMapImage';
 
 const CLEAR_CLUSTER_SELECTION_COMMAND = 'image-map.clearClusterSelection';
-// In the center area the view selector floats over the content's top-left
-// corner; the shell publishes its height so overlays can start below it.
+// In the center area the view selector floats over the content's top-left corner; the shell publishes its height so
+// overlays can start below it.
 const OVERLAY_COLUMN_TOP = 'calc(var(--chakra-spacing-2) + var(--wb-center-chrome-inset, 0px))';
 const MAP_SURFACE_FOCUS_STYLE = { outline: '2px solid {colors.accent.solid}', outlineOffset: '-2px' } as const;
 
@@ -49,6 +52,11 @@ const ImageMapPlot = lazy(() => import('./ImageMapPlot'));
 const handleRefresh = () => {
   void refreshImageMapPoints();
   // Retry counts as well as points; stale progress is often why retry was requested.
+  refreshImageIndexStatus();
+};
+
+const handleRecompute = () => {
+  void requestImageMapRecompute();
   refreshImageIndexStatus();
 };
 
@@ -69,6 +77,9 @@ const plotLoadingFallback = (
 
 /** Show backend embeddings projected by UMAP and colored by cluster; point selection drives Gallery and Preview. */
 export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
+  const { t } = useTranslation();
+  // Server configuration and installed models are the administrator's; others are told whom to ask.
+  const { canManageAppConfig, canManageModels } = useCapabilities();
   const { data, error, indexCounts, indexUpdatedAt, loadState, renderError } = imageMapStore.useSnapshot();
   const clickSelectsCluster = useWidgetValuesSelector('image-map', getImageMapClickSelectsCluster);
   const clusterEps = useWidgetValuesSelector('image-map', getImageMapClusterEps);
@@ -82,35 +93,33 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   }, [galleryCommands]);
   const clearClusterSelection = useClearClusterSelection();
 
-  // Esc while the map owns focus, the keyboard path to the chip's clear. Also
-  // a palette command. The runtime stamps registrations with the active
-  // project and is rebuilt on a project switch without remounting this view,
-  // so registration follows it; the clear reads the selection when it fires.
+  // Esc while the map owns focus, the keyboard path to the chip's clear.
   const { commands: runtimeCommands, hotkeys: runtimeHotkeys } = runtime;
 
   useEffect(() => {
+    const clearClusterSelectionLabel = t('widgets.imageMap.clearClusterSelection');
     const disposers = [
       runtimeCommands.register({
         handler: clearClusterSelection,
         id: CLEAR_CLUSTER_SELECTION_COMMAND,
-        title: CLEAR_CLUSTER_SELECTION_LABEL,
+        title: clearClusterSelectionLabel,
       }),
       runtimeHotkeys.register({
         allowInEditable: false,
         commandId: CLEAR_CLUSTER_SELECTION_COMMAND,
         defaultKeys: ['esc'],
         id: CLEAR_CLUSTER_SELECTION_COMMAND,
-        title: CLEAR_CLUSTER_SELECTION_LABEL,
+        title: clearClusterSelectionLabel,
       }),
     ];
 
     return () => {
       disposers.forEach((dispose) => dispose());
     };
-  }, [clearClusterSelection, runtimeCommands, runtimeHotkeys]);
+  }, [clearClusterSelection, runtimeCommands, runtimeHotkeys, t]);
 
-  // Before the first load, so it carries the chosen strength rather than
-  // fetching at the default and immediately refetching.
+  // Before the first load, so it carries the chosen strength rather than fetching at the default and immediately
+  // refetching.
   useEffect(() => {
     setClusterEps(clusterEps);
   }, [clusterEps]);
@@ -119,7 +128,6 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
     const detachViewer = attachImageMapViewer();
 
     // Before the first load, like the strength: a cold start under a media filter must not cluster both kinds first.
-    // Later changes reach the store through the data runtime.
     setImageMapMediaKind(toGalleryMediaKind(mediaFilter));
     ensureImageMapLoaded();
     const detachPolling = attachImageMapStatusPolling();
@@ -130,8 +138,7 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
     };
   });
 
-  // Pushed into the store so turning labels off stops the request, not just the
-  // drawing of what it returns.
+  // Pushed into the store so turning labels off stops the request, not just the drawing of what it returns.
   useEffect(() => {
     setClusterLabelsEnabled(showClusterLabels);
   }, [showClusterLabels]);
@@ -140,23 +147,21 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   if (renderError) {
     return (
       <CenteredMessage
-        actionLabel="Retry"
+        actionLabel={t('common.retry')}
         detail={renderError}
         onAction={handleRefresh}
-        title="Image map unavailable"
+        title={t('widgets.imageMap.unavailableTitle')}
       />
     );
   }
 
-  // A working map beats a full-screen error: when a refresh fails but prior
-  // points exist, keep showing them (the next successful refresh recovers).
+  // A working map beats a full-screen error: when a refresh fails but prior points exist, keep showing them (the next
+  // successful refresh recovers).
   if (data && data.points.length > 0) {
     // Keep a nested Suspense boundary around Plotly so its separate lazy load preserves widget chrome and places
     // loading feedback in the plot area.
     return (
-      // Overlay indexing status on usable stale points because this branch bypasses the progress panel. Focusable so a
-      // cleared selection can hand focus back to the map (the chip's button unmounts with it), keeping Esc and the
-      // map's other widget hotkeys in reach.
+      // Overlay indexing status on usable stale points because this branch bypasses the progress panel.
       <Box
         _focusVisible={MAP_SURFACE_FOCUS_STYLE}
         data-image-map-surface=""
@@ -169,10 +174,9 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
         <Suspense fallback={plotLoadingFallback}>
           <ImageMapPlot clickSelectsCluster={clickSelectsCluster} showClusterLabels={showClusterLabels} />
         </Suspense>
-        {/* One corner, stacked: the selection first, since the user made it.
-            The column passes pointer events through, because the plot under
-            it is drag-panned and wheel-zoomed across its whole area; each
-            overlay takes its own back. */}
+        {/* One corner, stacked: the selection first, since the user made it. The column passes pointer events through,
+            because the plot under it is drag-panned and wheel-zoomed across its whole area; each overlay takes its own
+            back. */}
         <Stack
           align="flex-start"
           gap="1.5"
@@ -190,29 +194,35 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
     );
   }
 
-  const retainedDataError = loadState === 'error' ? (error ?? 'Failed to load the image map.') : null;
+  const loadFailed = error ?? t('widgets.imageMap.loadFailed');
+  const retainedDataError = loadState === 'error' ? loadFailed : null;
 
-  // Ahead of the loading spinner, unlike every other message: a refresh from
-  // this state flips `loadState` to `loading`, and flashing a spinner over the
-  // message would unmount the model link — losing the "refresh when the
-  // download lands" watcher with it. The diagnosis is also what a refresh is
-  // least likely to change.
+  // Ahead of the loading spinner, unlike every other message: a refresh from this state flips `loadState` to `loading`,
+  // and flashing a spinner over the message would unmount the model link — losing the "refresh when the download lands"
+  // watcher with it. The diagnosis is also what a refresh is least likely to change.
   if (data?.state === 'model_missing') {
+    const modelName = data.modelName?.trim() || DEFAULT_IMAGE_INDEX_MODEL;
+
     return (
       <CenteredMessage
-        // Keep a standing refresh action to discover newly installed encoders while the indexer is otherwise
-        // inert.
-        actionLabel={retainedDataError ? 'Retry' : 'Check again'}
+        // Keep a standing refresh action to discover newly installed encoders while the indexer is otherwise inert.
+        actionLabel={retainedDataError ? t('common.retry') : t('widgets.imageMap.checkAgain')}
         detail={
-          <>
-            To enable image indexing, install the image encoder model{' '}
-            <ImageIndexModelInstallLink modelName={data.modelName?.trim() || DEFAULT_IMAGE_INDEX_MODEL} /> from the
-            Model Manager to build a semantic index of your gallery.
-          </>
+          canManageModels ? (
+            // oxlint-disable-next-line react-perf/jsx-no-jsx-as-prop -- one message on a cold state.
+            <Trans
+              // oxlint-disable-next-line react-perf/jsx-no-jsx-as-prop, react-perf/jsx-no-new-object-as-prop -- the link sits inside the sentence.
+              components={{ model: <ImageIndexModelInstallLink modelName={modelName} /> }}
+              i18nKey="widgets.imageMap.modelMissingAdmin"
+              t={t}
+            />
+          ) : (
+            t('widgets.imageMap.modelMissingMember', { name: modelName })
+          )
         }
         errorDetail={retainedDataError}
         onAction={handleRefresh}
-        title="Embedding model not installed"
+        title={t('widgets.imageMap.modelMissingTitle')}
       />
     );
   }
@@ -228,10 +238,10 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   if (loadState === 'error' && !data) {
     return (
       <CenteredMessage
-        actionLabel="Retry"
-        detail={error ?? 'Failed to load the image map.'}
+        actionLabel={t('common.retry')}
+        detail={loadFailed}
         onAction={handleRefresh}
-        title="Image map unavailable"
+        title={t('widgets.imageMap.unavailableTitle')}
       />
     );
   }
@@ -239,23 +249,22 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   if (!data || data.state === 'disabled') {
     return (
       <CenteredMessage
-        actionLabel={retainedDataError ? 'Retry' : undefined}
-        detail="To enable image indexing, set `image_index_enabled: true` in the server configuration file and restart the server to build a semantic index of your gallery."
+        actionLabel={retainedDataError ? t('common.retry') : undefined}
+        detail={canManageAppConfig ? t('widgets.imageMap.indexingOffAdmin') : t('widgets.imageMap.indexingOffMember')}
         errorDetail={retainedDataError}
         onAction={retainedDataError ? handleRefresh : undefined}
-        title="Image indexing is off"
+        title={t('widgets.imageMap.indexingOffTitle')}
       />
     );
   }
 
-  // Prioritize backfill progress over computing/empty states before points exist. Preserve refresh errors and
-  // retry within that panel.
+  // Prioritize backfill progress over computing/empty states before points exist.
   if (isIndexing(indexCounts)) {
     return (
       <Center h="full" p="6">
         <ImageIndexProgressPanel
           counts={indexCounts}
-          error={loadState === 'error' ? (error ?? 'Failed to load the image map.') : null}
+          error={retainedDataError}
           updatedAt={indexUpdatedAt}
           onRetry={handleRefresh}
         />
@@ -269,10 +278,11 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
         <Stack align="center" gap="3">
           <Spinner size="2xl" />
           <Text color="fg.muted" fontSize="lg">
-            Computing your image map…
+            {t('widgets.imageMap.computing')}
           </Text>
-          <Button onClick={handleRefresh} variant="outline">
-            Check again
+          {/* A failed fit also sits here during the cooldown, so this has to be able to bypass it. */}
+          <Button onClick={handleRecompute} variant="outline">
+            {t('widgets.imageMap.checkAgain')}
           </Button>
         </Stack>
       </Center>
@@ -282,10 +292,10 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   if (loadState === 'error') {
     return (
       <CenteredMessage
-        actionLabel="Retry"
-        detail={error ?? 'Failed to load the image map.'}
+        actionLabel={t('common.retry')}
+        detail={loadFailed}
         onAction={handleRefresh}
-        title="Image map unavailable"
+        title={t('widgets.imageMap.unavailableTitle')}
       />
     );
   }
@@ -294,20 +304,23 @@ export const ImageMapWidgetView = ({ runtime }: WidgetViewProps) => {
   if (mediaFilter !== 'all') {
     return (
       <CenteredMessage
-        actionLabel="Show all media"
-        detail={`The media type filter shows only ${mediaFilter === 'video' ? 'videos' : 'images'}, and none are mapped yet.`}
+        actionLabel={t('widgets.imageMap.showAllMedia')}
+        detail={
+          mediaFilter === 'video'
+            ? t('widgets.imageMap.filteredVideosDetail')
+            : t('widgets.imageMap.filteredImagesDetail')
+        }
         onAction={handleShowAllMedia}
-        title={mediaFilter === 'video' ? 'No videos to map' : 'No images to map'}
+        title={
+          mediaFilter === 'video'
+            ? t('widgets.imageMap.filteredVideosTitle')
+            : t('widgets.imageMap.filteredImagesTitle')
+        }
       />
     );
   }
 
-  return (
-    <CenteredMessage
-      detail="Generate or import images and videos and they will appear here, clustered by visual similarity."
-      title="Nothing to map yet"
-    />
-  );
+  return <CenteredMessage detail={t('widgets.imageMap.emptyDetail')} title={t('widgets.imageMap.emptyTitle')} />;
 };
 
 const CenteredMessage = ({
@@ -345,11 +358,9 @@ const CenteredMessage = ({
   </Center>
 );
 
-/**
- * Link the encoder to its Add Models entry, where the user reviews and installs it; plain text while the catalog
- * does not carry it, while it downloads, or for sessions that cannot manage models.
- */
+/** Links the encoder to Add Models; plain text when uncatalogued, downloading, or unmanageable. */
 const ImageIndexModelInstallLink = ({ modelName }: { modelName: string }) => {
+  const { t } = useTranslation();
   const starterModels = useStartersSelector(selectStarterModels);
   const activeInstallSources = useActiveInstallSources();
   const openAddModelsSearch = useOpenAddModelsSearch();
@@ -367,9 +378,8 @@ const ImageIndexModelInstallLink = ({ modelName }: { modelName: string }) => {
   const installing = sources.some((entry) => activeInstallSources.has(entry.source));
   const wasInstalling = useRef(false);
 
-  // The server picks a freshly installed encoder up on the next map request,
-  // so ask for one as soon as the download lands: without it the panel keeps
-  // saying "not installed" until someone reopens it.
+  // The server picks a freshly installed encoder up on the next map request, so ask for one as soon as the download
+  // lands: without it the panel keeps saying "not installed" until someone reopens it.
   useEffect(() => {
     if (wasInstalling.current && !installing) {
       handleRefresh();
@@ -383,8 +393,7 @@ const ImageIndexModelInstallLink = ({ modelName }: { modelName: string }) => {
   if (sources.length === 0 || installing || !openAddModelsSearch) {
     return (
       <Text as="span" fontWeight="medium">
-        {modelName}
-        {installing ? ' (installing…)' : ''}
+        {installing ? t('widgets.imageMap.modelInstalling', { name: modelName }) : modelName}
       </Text>
     );
   }

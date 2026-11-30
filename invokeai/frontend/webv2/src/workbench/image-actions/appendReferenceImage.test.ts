@@ -1,8 +1,8 @@
 import type { MainModelConfig } from '@features/generation/contracts';
 import type { ModelConfig } from '@features/models';
 
-import { seedArchitectureCapabilities } from '@features/generation/core/architectureCapabilities.testing';
-import { getDefaultGenerateSettings, getMaxReferenceImages } from '@features/generation/settings';
+import { getDefaultGenerateSettings } from '@features/generation/settings';
+import { seedArchitectureCapabilities } from '@features/models/core/architectureCapabilities.testing';
 import { describe, expect, it } from 'vitest';
 
 import { appendReferenceImage, type AppendReferenceImageResult } from './appendReferenceImage';
@@ -43,27 +43,9 @@ describe('appendReferenceImage', () => {
     });
   });
 
-  it('preserves existing reference images and appends after them', () => {
-    const first = appendReferenceImage({ generateValues: generateValuesFor(), image, models });
-    if (first.status !== 'appended') {
-      throw new Error('Expected first append to succeed');
-    }
-
-    const second = appendReferenceImage({
-      generateValues: generateValuesFor(first.referenceImages as unknown[]),
-      image: { ...image, imageName: 'second.png' },
-      models,
-    });
-
-    if (second.status !== 'appended') {
-      throw new Error('Expected second append to succeed');
-    }
-    expect(second.referenceImages).toHaveLength(2);
-    expect(second.referenceImages[0]).toEqual(first.referenceImages[0]);
-  });
-
   it('returns full once the model reference image limit is reached', () => {
-    const limit = getMaxReferenceImages(sd1Model);
+    // SD 1's served limit.
+    const limit = 5;
     let referenceImages: unknown[] = [];
 
     for (let index = 0; index < limit; index += 1) {

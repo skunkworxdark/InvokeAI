@@ -1,8 +1,10 @@
 import type { SystemStyleObject } from '@chakra-ui/react';
 import type { LucideIcon } from 'lucide-react';
 
-import { Icon, Separator, Stack, Text, VisuallyHidden } from '@chakra-ui/react';
+import { Box, Icon, Separator, Stack, Text, VisuallyHidden } from '@chakra-ui/react';
+import { AccountMenu, useHasAccountMenu } from '@features/identity';
 import { Button, IconButton } from '@platform/ui/Button';
+import { Scrollable } from '@platform/ui/Scrollable';
 import { Tooltip } from '@platform/ui/Tooltip';
 import { LightbulbFilamentIcon } from '@platform/ui/VendoredIcon';
 import { Link } from '@tanstack/react-router';
@@ -14,10 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { HelpMenu } from './HelpMenu';
 import { OpenProjectsNavSection } from './OpenProjectsControl';
 
-/**
- * Below the theme's md breakpoint the rail keeps its place beside the page but shows icons only, each named by a
- * tooltip: stacked above the page it took most of a short or zoomed window and left the page no height.
- */
+/** Below md the rail stays beside the page as icons with tooltips; stacked above, it left the page no height. */
 const COMPACT_QUERY = system.breakpoints.down('md').replace(/^@media\s+/, '');
 const subscribeCompact = (onChange: () => void): (() => void) => {
   const query = globalThis.matchMedia(COMPACT_QUERY);
@@ -27,10 +26,7 @@ const subscribeCompact = (onChange: () => void): (() => void) => {
 const getCompact = (): boolean => globalThis.matchMedia(COMPACT_QUERY).matches;
 const TOOLTIP_PLACEMENT = 'right';
 
-/**
- * Sections are routes, so the rail is route links in visual order: Workspace, the open projects, Manage, then the
- * footer (Preferences, then the What's New and Help actions). Tab and reading order follow what the rail shows.
- */
+/** Route links in visual order, so Tab and reading order follow what the rail shows. */
 
 export type LaunchpadNavGroupId = 'workspace' | 'manage' | 'footer';
 
@@ -58,12 +54,17 @@ const GROUP_LABEL_SX: SystemStyleObject = {
   px: '2',
   textTransform: 'uppercase',
 };
+/** The scroll content fills the viewport so the footer's auto margin pins it to the bottom. */
+const NAV_CONTENT_BASE = { display: 'flex', flexDirection: 'column', minH: 'full' } as const;
 /** Space between rail groups; headings carry no top padding of their own. */
-const NAV_SX: SystemStyleObject = { '& > section ~ section': { pt: '2' } };
+const NAV_CONTENT_PROPS = { ...NAV_CONTENT_BASE, css: { '& > section ~ section': { pt: '2' } }, p: '2' } as const;
 /** Without headings, a hairline separates the icon groups. */
-const COMPACT_NAV_SX: SystemStyleObject = {
-  '& > section ~ section': { borderTopWidth: '1px', mt: '1.5', pt: '1.5' },
-};
+const COMPACT_NAV_CONTENT_PROPS = {
+  ...NAV_CONTENT_BASE,
+  css: { '& > section ~ section': { borderTopWidth: '1px', mt: '1.5', pt: '1.5' } },
+  p: '1.5',
+} as const;
+const NAV_VIEWPORT_PROPS = { scrollPaddingY: '1' } as const;
 
 /** Rail entries match the settings dialog's navigation items: ghost buttons, subtle for the current page. */
 const NAV_ITEM_PROPS = { justifyContent: 'start', size: 'lg', w: 'full' } as const;
@@ -171,50 +172,59 @@ export const LaunchpadNav = ({ activeId, items }: { activeId: string; items: Lau
   // Show headings only when multiple groups need distinguishing.
   const showGroupLabels = workspaceItems.length > 0 && manageItems.length > 0;
   const compact = useSyncExternalStore(subscribeCompact, getCompact);
+  const hasAccount = useHasAccountMenu();
 
   return (
-    <Stack
+    // The landmark wraps the scroll area: Zag gives the area's root a presentation role.
+    <Box
       aria-label={t('launchpad.sectionsLabel')}
       as="nav"
       borderColor="border.subtle"
       borderEndWidth="1px"
-      css={compact ? COMPACT_NAV_SX : NAV_SX}
       flexShrink={0}
-      gap="0"
       h="full"
       minH="0"
-      overflowY="auto"
-      p={compact ? '1.5' : '2'}
       w={compact ? undefined : '56'}
     >
-      {items.length > 1 ? (
-        <NavGroup
-          activeId={activeId}
-          compact={compact}
-          group="workspace"
-          items={workspaceItems}
-          showLabel={showGroupLabels}
-        />
-      ) : null}
-      <OpenProjectsNavSection compact={compact} headingCss={GROUP_LABEL_SX} itemProps={NAV_ITEM_PROPS} />
-      {items.length > 1 && manageItems.length > 0 ? (
-        <NavGroup
-          activeId={activeId}
-          compact={compact}
-          group="manage"
-          items={manageItems}
-          showLabel={showGroupLabels}
-        />
-      ) : null}
+      <Scrollable
+        contentProps={compact ? COMPACT_NAV_CONTENT_PROPS : NAV_CONTENT_PROPS}
+        viewportProps={NAV_VIEWPORT_PROPS}
+      >
+        {items.length > 1 ? (
+          <NavGroup
+            activeId={activeId}
+            compact={compact}
+            group="workspace"
+            items={workspaceItems}
+            showLabel={showGroupLabels}
+          />
+        ) : null}
+        <OpenProjectsNavSection compact={compact} headingCss={GROUP_LABEL_SX} itemProps={NAV_ITEM_PROPS} />
+        {items.length > 1 && manageItems.length > 0 ? (
+          <NavGroup
+            activeId={activeId}
+            compact={compact}
+            group="manage"
+            items={manageItems}
+            showLabel={showGroupLabels}
+          />
+        ) : null}
 
-      <Stack gap="0.5" mt="auto" pt="2">
-        {compact ? <Separator mb="1.5" /> : null}
-        {footerItems.map((item) => (
-          <NavLink key={item.id} compact={compact} isActive={item.id === activeId} item={item} />
-        ))}
-        <WhatsNewButton compact={compact} />
-        <HelpMenu compact={compact} />
-      </Stack>
-    </Stack>
+        <Stack gap="0.5" mt="auto" pt="2">
+          {compact ? <Separator mb="1.5" /> : null}
+          {footerItems.map((item) => (
+            <NavLink key={item.id} compact={compact} isActive={item.id === activeId} item={item} />
+          ))}
+          <WhatsNewButton compact={compact} />
+          <HelpMenu compact={compact} />
+          {hasAccount ? (
+            <>
+              <Separator my={compact ? '1' : '1.5'} />
+              <AccountMenu compact={compact} />
+            </>
+          ) : null}
+        </Stack>
+      </Scrollable>
+    </Box>
   );
 };

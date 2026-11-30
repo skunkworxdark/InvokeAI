@@ -1,8 +1,10 @@
 import type { GalleryItem } from '@features/gallery';
-import type { ImageActions } from '@workbench/image-actions';
+import type { ImageActions, ImageContextMenuVariant } from '@workbench/image-actions';
 
 import { registerAccountOwnedResource } from '@platform/state/accountLifecycle';
 import { createExternalStore } from '@platform/state/externalStore';
+
+import type { PreviewDensity } from './previewDensity';
 
 /** The loupe's commands, published once per selection; the readout lives in `previewStageStore`. */
 export interface PreviewZoomCommands {
@@ -11,7 +13,6 @@ export interface PreviewZoomCommands {
   zoomTo: (actualZoom: number) => void;
 }
 
-/** What the header's zoom menu renders: the readout plus the commands. */
 export type PreviewZoomControls = PreviewZoomCommands & PreviewZoomReadout;
 
 /** What the loupe shows, as percents of the image's own pixels. */
@@ -26,38 +27,35 @@ export interface PreviewZoomReadout {
 /** Max zoom, as a fraction of the image's actual pixel size. */
 const MAX_ACTUAL_ZOOM = 8;
 
-/**
- * The zoom range, as fractions of the image's own pixels, for a fit showing it at `fitRatio`: never below the smaller
- * of fit and 100%, so an image the fit enlarges can still be seen at its own size, and never past `MAX_ACTUAL_ZOOM` or
- * fit, whichever is larger. The loupe enforces it; the zoom menu offers only presets inside it.
- */
+/** Zoom range in image pixels: from min(fit, 100%) up to max(`MAX_ACTUAL_ZOOM`, fit). */
 export const getActualZoomLimits = (fitRatio: number): { max: number; min: number } => ({
   max: Math.max(fitRatio, MAX_ACTUAL_ZOOM),
   min: Math.min(fitRatio, 1),
 });
 
-/** Where the selection sits in its board, for the Details popover's header line. */
+/** Where the selection sits in its board, for the Details panel's header line. */
 export interface PreviewItemPosition {
   boardItemCount: number;
   isLoadingBoard: boolean;
   selectedIndex: number;
 }
 
-/**
- * Publish singleton Preview selection/actions for external chrome without refetching. Clear on unmount or empty
- * selection so static chrome returns.
- */
+/** Singleton Preview selection for external chrome; cleared on unmount or empty selection. */
 export interface PreviewHeaderContext {
   /** The selected item with board/star context, ready for common actions. */
   actionItem: GalleryItem | null;
   /** The view's `useImageActions` instance (carries delete-neighbor handling). */
   actions: ImageActions | null;
   boardName: string | null;
+  /** Set only while Select for compare waits for a second image: switches it off again. */
+  cancelCompare: (() => void) | null;
   copyCurrentVideoFrame: (() => void) | null;
+  /** Preview's focusable region, where a header control removed while it holds focus hands it on. */
+  getRegion: (() => HTMLElement | null) | null;
   isVideoFrameCopyAvailable: boolean;
   itemName: string | null;
-  /** Open the view's shared image context menu from header actions at viewport coordinates. */
-  openItemMenu: ((x: number, y: number) => void) | null;
+  /** Opens the shared menu at viewport coordinates; `housekeeping` omits Edit and Use items. */
+  openItemMenu: ((x: number, y: number, variant: ImageContextMenuVariant) => void) | null;
   position: PreviewItemPosition | null;
   /** Null unless the selection is an image the loupe can zoom. */
   zoom: PreviewZoomCommands | null;
@@ -67,7 +65,9 @@ const emptyContext: PreviewHeaderContext = {
   actionItem: null,
   actions: null,
   boardName: null,
+  cancelCompare: null,
   copyCurrentVideoFrame: null,
+  getRegion: null,
   isVideoFrameCopyAvailable: false,
   itemName: null,
   openItemMenu: null,
@@ -95,17 +95,22 @@ export const usePreviewHeaderContext = (): PreviewHeaderContext => store.useSele
 
 /** Publish hot-path zoom readouts directly so wheel ticks update only the zoom menu. */
 export interface PreviewStageContext {
-  /** The media stage; the Details popover keeps within it, off the filmstrip. */
+  /** The view's measured density, so the header sizes its controls by width; null until the view has measured. */
+  density: PreviewDensity | null;
+  /** The media stage; the Details panel is pinned inside it, off the filmstrip. */
   stageElement: HTMLElement | null;
   zoom: PreviewZoomReadout | null;
 }
 
-const emptyStage: PreviewStageContext = { stageElement: null, zoom: null };
+const emptyStage: PreviewStageContext = { density: null, stageElement: null, zoom: null };
 const stageStore = createExternalStore<PreviewStageContext>(emptyStage);
 
 export const previewStageStore = {
   clear(): void {
     stageStore.patchSnapshot(emptyStage);
+  },
+  setDensity(density: PreviewDensity | null): void {
+    stageStore.patchSnapshot({ density });
   },
   setStageElement(stageElement: HTMLElement | null): void {
     stageStore.patchSnapshot({ stageElement });
@@ -121,3 +126,7 @@ registerAccountOwnedResource({
 });
 
 export const usePreviewStageContext = (): PreviewStageContext => stageStore.useSelector((snapshot) => snapshot);
+
+/** Only the measured density, for readers that must not re-render on every zoom readout. */
+export const usePreviewStageDensity = (): PreviewDensity | null =>
+  stageStore.useSelector((snapshot) => snapshot.density);

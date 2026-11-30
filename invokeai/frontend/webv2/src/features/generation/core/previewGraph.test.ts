@@ -1,16 +1,17 @@
+import type { ArchitectureCapabilitiesRow } from '@features/models/architectures';
+
+import capabilitiesFixture from '@features/models/core/__fixtures__/architectureCapabilities.json';
+import {
+  resetArchitectureCapabilities,
+  setArchitectureCapabilities,
+} from '@features/models/core/architectureCapabilities';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { GenerationModelCatalogItem } from './contracts';
 import type { GenerateLora, GenerateWidgetValues, LoraModelConfig, MainModelConfig } from './types';
 
-import capabilitiesFixture from './__fixtures__/architectureCapabilities.json';
-import {
-  type ArchitectureCapabilitiesRow,
-  resetArchitectureCapabilities,
-  setArchitectureCapabilities,
-} from './architectureCapabilities';
 import { getDefaultGenerateSettings } from './baseGenerationPolicies';
-import { compileGeneratePreviewGraph, stabilizeBackendGraphIds } from './previewGraph';
+import { compileGeneratePreviewGraph, stabilizeBackendGraphIds, stabilizeBackendGraphNodeIds } from './previewGraph';
 
 const sdxlModel: MainModelConfig = { base: 'sdxl', key: 'sdxl-model', name: 'SDXL', type: 'main' };
 
@@ -40,7 +41,6 @@ const storedValues = createGenerateValues({
   width: 1024,
 });
 
-// Seed authoritative fixtures and clear the registry for test isolation.
 beforeEach(() => {
   setArchitectureCapabilities(capabilitiesFixture as ArchitectureCapabilitiesRow[]);
 });
@@ -190,5 +190,22 @@ describe('stabilizeBackendGraphIds', () => {
       destination: { field: 'value', node_id: 'lora_selector' },
       source: { field: 'value', node_id: 'seed' },
     });
+  });
+
+  it('follows fixed node ids that lose their name to an earlier created id', () => {
+    const graph = {
+      edges: [],
+      id: 'graph',
+      nodes: {
+        seed_lqx1abc_a1b2c3: { id: 'seed_lqx1abc_a1b2c3', type: 'noise' },
+        seed: { id: 'seed', type: 'integer' },
+        positive_prompt: { id: 'positive_prompt', type: 'string' },
+      },
+    };
+
+    const result = stabilizeBackendGraphNodeIds(graph, { positive: 'positive_prompt', seed: 'seed' });
+
+    expect(result.nodeIds).toEqual({ positive: 'positive_prompt', seed: 'seed_2' });
+    expect(result.graph.nodes[result.nodeIds.seed]?.type).toBe('integer');
   });
 });

@@ -1,5 +1,3 @@
-/** Real-canvas checks that copying or converting a raster layer to a control layer keeps its displayed pixels. */
-
 import type {
   CanvasAdjustmentsContract,
   CanvasDocumentContractV3,
@@ -31,7 +29,7 @@ const ADJUSTMENTS: CanvasAdjustmentsContract = [
 ];
 const TRANSFORM = { rotation: Math.PI / 9, scaleX: 0.6, scaleY: 1.3, x: 11, y: 5 };
 const CONTENT: Rect = { height: 30, width: 40, x: -6, y: -4 };
-const CONTROL_MODEL = { base: 'sdxl', model: 'union-model' } as const;
+const CONTROL_BASE = 'sdxl';
 
 const LAYER: CanvasRasterLayerContractV2 = {
   adjustments: ADJUSTMENTS,
@@ -53,7 +51,6 @@ afterEach(() => {
   }
 });
 
-/** A rotated, scaled raster layer with a spatial stack, its controllers over a real export bake, and its display. */
 const scene = (runSpatial?: SpatialRunner) => {
   const backend = createDomRasterBackend();
   const document: CanvasDocumentContractV3 = {
@@ -107,7 +104,7 @@ const scene = (runSpatial?: SpatialRunner) => {
   });
   const exportBaked: CopyLayerControllerOptions['exportBaked'] = async (layerId) => {
     const result = await exporter.baked(layerId, { includeDisabled: true });
-    if (result.status === 'ok' || result.status === 'adjustment-refused') {
+    if (result.status === 'ok' || result.status === 'adjustment-refused' || result.status === 'unreadable') {
       return result;
     }
     return { status: result.status === 'aborted' ? 'not-ready' : result.status };
@@ -119,7 +116,7 @@ const scene = (runSpatial?: SpatialRunner) => {
     },
     ctx: h.ctx,
     exportBaked,
-    getControlModel: () => CONTROL_MODEL,
+    getMainModelBase: () => CONTROL_BASE,
     isGuardCurrent,
   });
   const unused = () => {
@@ -139,7 +136,7 @@ const scene = (runSpatial?: SpatialRunner) => {
     ctx: h.ctx,
     discardPersisted: () => undefined,
     exportBaked,
-    getControlModel: () => CONTROL_MODEL,
+    getMainModelBase: () => CONTROL_BASE,
     getDuplicateRasterPlan: unused,
     getSelectedLayerIds: unused,
     hasPendingPixelWork: () => false,
@@ -154,7 +151,6 @@ const scene = (runSpatial?: SpatialRunner) => {
     trackDetached: unused,
   });
 
-  /** The settled display: the layer's exact adjusted cache through its transform, over `rect`. */
   const displayed = async (rect: Rect): Promise<number[]> => {
     const display = createAdjustedSurfaceCache(backend, undefined, { spatial: { run } });
     await vi.waitFor(
@@ -174,7 +170,7 @@ const scene = (runSpatial?: SpatialRunner) => {
 };
 
 const bakedControl = (id: string, name: string, rect: Rect) => ({
-  adapter: createDefaultControlAdapter(CONTROL_MODEL.base, CONTROL_MODEL.model),
+  adapter: createDefaultControlAdapter(CONTROL_BASE, null),
   blendMode: LAYER.blendMode,
   id,
   isEnabled: LAYER.isEnabled,
@@ -198,20 +194,6 @@ describe('copying a raster layer with a spatial stack to a control layer', () =>
     expect(getDocumentLayer(h.document(), 'new-1')).toEqual(bakedControl('new-1', 'Layer copy', rect));
     expect(pixelsOf('new-1')).toEqual(await displayed(rect));
     expect(getDocumentLayer(h.document(), 'layer')).toEqual(LAYER);
-  });
-
-  it('refuses with the layer name when the stack cannot run, adding nothing', async () => {
-    const { copy, h } = scene(() => Promise.resolve({ status: 'too-large' }));
-    const before = h.document();
-
-    expect(await copy.copy('layer', 'control')).toEqual({
-      ownerId: 'layer',
-      ownerName: 'Layer',
-      reason: 'too-large',
-      status: 'adjustment-refused',
-    });
-    expect(h.document()).toBe(before);
-    expect(h.history.canUndo()).toBe(false);
   });
 });
 

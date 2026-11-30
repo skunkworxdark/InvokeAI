@@ -1,8 +1,4 @@
-/**
- * Union enabled, renderable, nonempty layer bounds in document space. Mask fitting includes only inpaint masks and
- * adds {@link MASK_FIT_PADDING}; snap inward with {@link fitRectToGrid}. Return null for no content or a collapsed
- * result.
- */
+/** Layer fits snap inward; mask fits pad by blur plus `MASK_FIT_MARGIN` and snap outward. Null when empty. */
 
 import {
   compileDocumentLeaves,
@@ -15,19 +11,26 @@ import {
   union,
 } from '@workbench/canvas-engine/api';
 
-/** Fixed outward padding (document px) applied to the mask union before grid-fitting. */
-const MASK_FIT_PADDING = 8;
+/** Outward margin (document px) beyond the mask blur, so the feathered edge lands inside the region. */
+const MASK_FIT_MARGIN = 8;
 
-/**
- * Snap inward: round origins up and sizes down. gridSize <= 1 uses integer rounding, matching legacy
- * fitRectToGrid.
- */
+/** Snap inward: round origins up and sizes down. gridSize <= 1 uses integer rounding, matching legacy fitRectToGrid. */
 export const fitRectToGrid = (rect: Rect, gridSize: number): Rect => {
   const g = gridSize > 1 ? gridSize : 1;
   const x = Math.ceil(rect.x / g) * g;
   const y = Math.ceil(rect.y / g) * g;
   const width = Math.floor((rect.width - (x - rect.x)) / g) * g;
   const height = Math.floor((rect.height - (y - rect.y)) / g) * g;
+  return { height, width, x, y };
+};
+
+/** Snap outward: round origins down and far edges up, so the result contains `rect`. */
+const expandRectToGrid = (rect: Rect, gridSize: number): Rect => {
+  const g = gridSize > 1 ? gridSize : 1;
+  const x = Math.floor(rect.x / g) * g;
+  const y = Math.floor(rect.y / g) * g;
+  const width = Math.ceil((rect.x + rect.width) / g) * g - x;
+  const height = Math.ceil((rect.y + rect.height) / g) * g - y;
   return { height, width, x, y };
 };
 
@@ -61,22 +64,22 @@ export const computeFitBboxToLayers = (doc: CanvasDocumentContractV3, gridSize: 
   return isEmpty(fitted) ? null : fitted;
 };
 
-/** The padded, grid-snapped bbox that fits the visible INPAINT masks (legacy parity), or `null` when there are none. */
+/** The outward-snapped frame around visible inpaint masks padded by `maskBlur` plus the margin, or null. */
 export const computeFitBboxToMasks = (
   doc: CanvasDocumentContractV3,
   gridSize: number,
-  padding: number = MASK_FIT_PADDING
+  maskBlur: number
 ): Rect | null => {
   const bounds = unionRenderableBounds(doc, (layer) => layer.type === 'inpaint_mask');
   if (!bounds) {
     return null;
   }
+  const padding = maskBlur + MASK_FIT_MARGIN;
   const expanded: Rect = {
     height: bounds.height + padding * 2,
     width: bounds.width + padding * 2,
     x: bounds.x - padding,
     y: bounds.y - padding,
   };
-  const fitted = fitRectToGrid(expanded, gridSize);
-  return isEmpty(fitted) ? null : fitted;
+  return expandRectToGrid(expanded, gridSize);
 };

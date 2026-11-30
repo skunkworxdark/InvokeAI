@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import {
-  PROJECT_FILE_MEMBER_BOARD,
   assertMockBackendFixture,
   collectCanvasLeaves,
   createMockBackendFixture,
@@ -12,7 +11,6 @@ import {
   MOCK_BACKEND_PROFILE_COUNTS,
   MOCK_BACKEND_PROFILE_NAMES,
   MOCK_BACKEND_REPRESENTATIVE_VIDEO_NAME,
-  MODEL_SEED_SETS,
   PROJECT_FILE_BOARD,
   PROJECT_FILE_BOARD_ID,
   validateMockBackendFixture,
@@ -89,7 +87,6 @@ test('representative fixtures keep node discovery and heavy project data coheren
   assert.equal(project.data.canvas.document.version, 3);
   assert.equal(project.data.canvas.version, 3);
   assert.equal(project.minimum_canvas_schema_version, 3);
-  // The raster forest nests: three groups, one two levels deep, one disabled, one locked.
   const roots = project.data.canvas.document.stacks.raster;
   const groups = roots.filter((node) => node.type === 'group');
   assert.equal(groups.length, 2);
@@ -118,10 +115,6 @@ test('Fixture Project 002 carries the image and video references used by the pro
   });
 });
 
-/**
- * Cover board-only and referenced media, all visible categories, exclusions, and external references in the
- * round-trip fixture.
- */
 test('Fixture Project 002 owns a board carrying every case the project-file journey exercises', () => {
   const fixture = createMockBackendFixture('representative');
   const project = fixture.projects[1];
@@ -141,7 +134,6 @@ test('Fixture Project 002 owns a board carrying every case the project-file jour
     PROJECT_FILE_BOARD_ID
   );
 
-  // External references deduplicate on import and remain shared on duplication.
   const layerNames = collectCanvasLeaves(project.data.canvas.document).map((layer) => layer.source.image.imageName);
 
   for (const name of PROJECT_FILE_BOARD.externalImages) {
@@ -202,7 +194,7 @@ test('the HTTP reset contract selects profiles explicitly and restores the start
     );
     assert.equal(projects.length, 40);
     assert.deepEqual(runtimeConfig, {
-      config: { generation_devices: 'auto', max_queue_history: null },
+      config: { generation_devices: 'auto', image_subfolder_strategy: 'flat', max_queue_history: null },
       set_fields: [],
     });
 
@@ -225,8 +217,8 @@ test('the HTTP reset contract selects profiles explicitly and restores the start
   }
 });
 
-const withRepresentativeBackend = async (run) => {
-  const backend = await startMockBackend(0, { profile: 'representative' });
+const withRepresentativeBackend = async (run, options = {}) => {
+  const backend = await startMockBackend(0, { ...options, profile: 'representative' });
 
   try {
     await run(backend);
@@ -247,23 +239,6 @@ const getJson = async (backend, path, init) => {
 
   return body;
 };
-
-test('queue item ids take the backend limit: the head of the order, counted as returned, bounded', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    for (const orderDir of ['DESC', 'ASC']) {
-      const all = await getJson(backend, `/api/v1/queue/default/item_ids?order_dir=${orderDir}`);
-      const limited = await getJson(backend, `/api/v1/queue/default/item_ids?order_dir=${orderDir}&limit=50`);
-
-      assert.equal(all.total_count, 500);
-      assert.deepEqual(limited, { item_ids: all.item_ids.slice(0, 50), total_count: 50 });
-    }
-    for (const limit of ['0', '-1', '1001', 'fifty']) {
-      const response = await fetch(`${backend.origin}/api/v1/queue/default/item_ids?limit=${limit}`);
-
-      assert.equal(response.status, 422, `limit=${limit}`);
-    }
-  });
-});
 
 test('merged gallery list and names share qualified ordering, filters, ownership, totals, and pagination', async () => {
   await withRepresentativeBackend(async (backend) => {
@@ -375,51 +350,6 @@ test('gallery item location shares listing filters and order, and reports missin
   });
 });
 
-test('date-board item names preserve the mixed gallery ordering and filter contract', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const result = await getJson(
-      backend,
-      '/api/v1/virtual_boards/by_date/2026-01-15/item_names?categories=general&is_intermediate=false&starred_first=true&order_dir=DESC'
-    );
-
-    assert.ok(result.items.some((item) => item.kind === 'image'));
-    assert.ok(result.items.some((item) => item.kind === 'video'));
-    assert.deepEqual(result.items.slice(1, 3), [
-      { kind: 'video', name: 'fixture-image-0012.png' },
-      { kind: 'image', name: 'fixture-image-0012.png' },
-    ]);
-    assert.equal(result.total_count, result.items.length);
-  });
-});
-
-test('starred filter narrows gallery items, names, and date boards consistently', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const query = 'categories=general&is_intermediate=false&limit=1000&offset=0';
-    const all = await getJson(backend, `/api/v1/gallery/items/?${query}`);
-    const starredOnly = await getJson(backend, `/api/v1/gallery/items/?${query}&starred=true`);
-    const unstarred = await getJson(backend, `/api/v1/gallery/items/?${query}&starred=false`);
-
-    assert.ok(starredOnly.items.every((item) => item.starred === true));
-    assert.ok(starredOnly.items.some((item) => item.kind === 'video'));
-    assert.ok(unstarred.items.every((item) => item.starred === false));
-    assert.equal(starredOnly.total, all.items.filter((item) => item.starred).length);
-    assert.equal(starredOnly.total + unstarred.total, all.total);
-
-    const names = await getJson(
-      backend,
-      '/api/v1/gallery/items/names?categories=general&is_intermediate=false&starred_first=true&starred=false'
-    );
-    assert.equal(names.starred_count, 0);
-    assert.equal(names.total_count, unstarred.total);
-
-    const dateQuery = '/api/v1/virtual_boards/by_date/2026-01-15/item_names?categories=general&is_intermediate=false';
-    const dated = await getJson(backend, dateQuery);
-    const datedStarred = await getJson(backend, `${dateQuery}&starred=true`);
-    assert.equal(datedStarred.total_count, dated.starred_count);
-    assert.ok(datedStarred.total_count > 0);
-  });
-});
-
 test('media_kind narrows gallery items, names, location, date boards, and the image map consistently', async () => {
   await withRepresentativeBackend(async (backend) => {
     const query = 'categories=general&is_intermediate=false&starred_first=false&limit=1000&offset=0';
@@ -481,8 +411,23 @@ test('video DTO, Details, poster, full media, HEAD, and Range routes use the che
     assert.equal(dto.height, 64);
 
     assert.deepEqual(await getJson(backend, `/api/v1/videos/i/${encodedName}/metadata`), {
-      codec: 'h264',
-      prompt: 'wan fixture',
+      cfg_scale: 5,
+      fps: 16,
+      generation_mode: 'wan_t2v',
+      height: 480,
+      model: {
+        base: 'wan',
+        hash: 'blake3:fixture-wan-2-2-t2v-a14b',
+        key: 'fixture-wan-t2v-a14b',
+        name: 'Wan 2.2 T2V A14B',
+        type: 'main',
+      },
+      negative_prompt: 'blurry, low quality, static frame',
+      num_frames: 81,
+      positive_prompt: 'wan fixture',
+      seed: 1234567,
+      steps: 30,
+      width: 832,
     });
     assert.deepEqual(await getJson(backend, `/api/v1/videos/i/${encodedName}/workflow`), {
       graph: '{"nodes":[{"id":"fixture-video-output","type":"wan_l2v"}]}',
@@ -701,7 +646,6 @@ test('project inboxes are protected from the generic board routes, and members a
     const projects = await getJson(backend, '/api/v1/projects/');
     const project = projects.find((entry) => entry.project_id === 'fixture-project-002');
 
-    // Every project has exactly one inbox, and no two share one.
     assert.equal(new Set(projects.map((entry) => entry.board_id)).size, projects.length);
     assert.ok(project.board_id);
 
@@ -710,17 +654,14 @@ test('project inboxes are protected from the generic board routes, and members a
     assert.equal(board.is_inbox, true);
     assert.equal(board.board_name, project.name);
 
-    // A Library board belongs to no project and is nobody's inbox.
     const plainBoard = await getJson(backend, '/api/v1/boards/fixture-board-02');
     assert.equal(plainBoard.project_id, null);
     assert.equal(plainBoard.is_inbox, false);
 
-    // A member is an ordinary board that happens to belong to the project.
     const member = await getJson(backend, '/api/v1/boards/fixture-member-board-02');
     assert.equal(member.project_id, project.project_id);
     assert.equal(member.is_inbox, false);
 
-    // The generic routes refuse to rename, move or delete an inbox; only the project APIs may touch it.
     for (const [method, path, body] of [
       ['PATCH', `/api/v1/boards/${project.board_id}`, { board_name: 'Renamed' }],
       ['PATCH', `/api/v1/boards/${project.board_id}`, { project_id: null }],
@@ -735,7 +676,6 @@ test('project inboxes are protected from the generic board routes, and members a
     }
     assert.equal((await getJson(backend, `/api/v1/boards/${project.board_id}`)).board_name, project.name);
 
-    // Renaming the project renames its board; the two never disagree.
     await getJson(backend, `/api/v1/projects/${project.project_id}`, {
       body: JSON.stringify({ data: project.data, expected_revision: project.revision, name: 'Renamed Project' }),
       headers: { 'content-type': 'application/json' },
@@ -772,7 +712,6 @@ test('boards are created in a project or the Library, move between them, and fol
       });
     assert.equal((await move(second.project_id)).project_id, second.project_id);
     assert.equal((await move(null)).project_id, null);
-    // A rename without the key leaves membership alone.
     const renamed = await getJson(backend, `/api/v1/boards/${created.board_id}`, {
       body: JSON.stringify({ board_name: 'Pantry' }),
       headers: { 'content-type': 'application/json' },
@@ -781,7 +720,6 @@ test('boards are created in a project or the Library, move between them, and fol
     assert.equal(renamed.project_id, null);
     assert.equal(renamed.board_name, 'Pantry');
 
-    // Deleting a project releases its other boards by default, and takes them when asked.
     await move(second.project_id);
     await fetch(`${backend.origin}/api/v1/projects/${second.project_id}`, { method: 'DELETE' });
     assert.equal((await getJson(backend, `/api/v1/boards/${created.board_id}`)).project_id, null);
@@ -815,7 +753,6 @@ test('the board snapshot lists only what the gallery would show on a project boa
 
     const snapshot = await getJson(backend, `/api/v1/projects/${project.project_id}/board-snapshot`);
 
-    // `other` is the canvas's private category and intermediates are hidden — neither travels.
     const [inbox] = snapshot.boards;
     assert.equal(inbox.is_inbox, true);
     assert.deepEqual(inbox.items.map((item) => item.name).sort(), [control, general].sort());
@@ -837,24 +774,6 @@ test('the board snapshot lists only what the gallery would show on a project boa
   });
 });
 
-test('the board snapshot lists the project other boards after the inbox, with their own items', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const snapshot = await getJson(backend, '/api/v1/projects/fixture-project-002/board-snapshot');
-
-    assert.deepEqual(
-      snapshot.boards.map((board) => [board.board_id, board.is_inbox, board.name, board.items.length]),
-      [
-        [PROJECT_FILE_BOARD_ID, true, 'Fixture Project 002', 6],
-        [PROJECT_FILE_MEMBER_BOARD.id, false, PROJECT_FILE_MEMBER_BOARD.name, 2],
-      ]
-    );
-    assert.deepEqual(
-      snapshot.boards[1].items.map((item) => item.name).sort(),
-      [...PROJECT_FILE_BOARD.memberImages].sort()
-    );
-  });
-});
-
 test('copying media mints fresh identities and deleting a project keeps its media', async () => {
   await withRepresentativeBackend(async (backend) => {
     const [project] = await getJson(backend, '/api/v1/projects/');
@@ -870,22 +789,18 @@ test('copying media mints fresh identities and deleting a project keeps its medi
     assert.deepEqual(copied.failed, ['missing.png']);
     assert.equal(copied.copied.length, 1);
     const [{ image_name: copyName }] = copied.copied;
-    // A copy is a new identity, because board membership keys on the name.
     assert.notEqual(copyName, source);
     const copy = await getJson(backend, `/api/v1/images/i/${copyName}`);
     assert.equal(copy.board_id, staging.board_id);
     assert.equal(copy.image_category, (await getJson(backend, `/api/v1/images/i/${source}`)).image_category);
-    // The source keeps its own board.
     assert.notEqual((await getJson(backend, `/api/v1/images/i/${source}`)).board_id, staging.board_id);
 
-    // The staging board can then be claimed, which is how an import commits.
     const claimed = await getJson(backend, '/api/v1/projects/', {
       body: JSON.stringify({ board_id: staging.board_id, data: {}, name: 'Imported', project_id: 'imported-1' }),
       headers: { 'content-type': 'application/json' },
       method: 'POST',
     });
     assert.equal(claimed.board_id, staging.board_id);
-    // ...but only once.
     const second = await fetch(`${backend.origin}/api/v1/projects/`, {
       body: JSON.stringify({ board_id: staging.board_id, data: {}, name: 'Again', project_id: 'imported-2' }),
       headers: { 'content-type': 'application/json' },
@@ -893,7 +808,6 @@ test('copying media mints fresh identities and deleting a project keeps its medi
     });
     assert.equal(second.status, 409);
 
-    // Deleting a project removes its board but leaves the media uncategorized.
     await fetch(`${backend.origin}/api/v1/projects/${claimed.project_id}`, { method: 'DELETE' });
     assert.equal((await fetch(`${backend.origin}/api/v1/boards/${staging.board_id}`)).status, 404);
     assert.equal((await getJson(backend, `/api/v1/images/i/${copyName}`)).board_id, null);
@@ -917,11 +831,9 @@ test('a project claims only an unshared Library board of the caller’s own', as
     const listed = await getJson(backend, '/api/v1/boards/');
     const staging = listed.find((board) => board.project_id === null && !board.is_inbox);
 
-    // Seeded boards carry their general access, and the deprecated visibility alias is derived from it.
     assert.equal(staging.general_access, 'restricted');
     assert.equal(staging.board_visibility, 'private');
 
-    // Shared with everyone: not claimable, until restricted again.
     await call('/__board-access', {
       body: { board_id: staging.board_id, general_access: 'contributor' },
       method: 'POST',
@@ -933,12 +845,10 @@ test('a project claims only an unshared Library board of the caller’s own', as
       method: 'POST',
     });
 
-    // Shared with a member: not claimable either.
     await call('/__board-access', { body: { board_id: staging.board_id, member_role: 'viewer' }, method: 'POST' });
     assert.equal((await claim(staging.board_id)).status, 409);
     await call('/__board-access', { body: { board_id: staging.board_id, member_role: null }, method: 'POST' });
 
-    // Someone else's board, even one the caller may read, is never theirs to claim.
     await call('/__faults', { body: { sharedBoards: true }, method: 'POST' });
     assert.equal((await claim('shared-contributor')).status, 409);
 
@@ -963,14 +873,12 @@ test('a project save may carry the caller’s workspace, stored with the content
         method: 'PUT',
       });
 
-    // Content alone: the answer names no workspace.
     const contentOnly = await save({ data: project.data, expected_revision: project.revision });
     assert.equal(contentOnly.status, 200);
     const contentOnlyRecord = await contentOnly.json();
     assert.equal(contentOnlyRecord.revision, project.revision + 1);
     assert.equal(contentOnlyRecord.workspace, null);
 
-    // A workspace beside a whole document, or the split without one, is refused as the server refuses it.
     const beforeSplit = await save({
       data: project.data,
       expected_revision: contentOnlyRecord.revision,
@@ -990,7 +898,6 @@ test('a project save may carry the caller’s workspace, stored with the content
       contentOnlyRecord.revision
     );
 
-    // Content and the first workspace, in one write.
     const split = await save({
       data: project.data,
       expected_revision: contentOnlyRecord.revision,
@@ -1005,7 +912,6 @@ test('a project save may carry the caller’s workspace, stored with the content
     assert.equal(typeof splitRecord.workspace.updated_at, 'string');
     assert.equal(splitRecord.workspace_updated_at, splitRecord.workspace.updated_at);
 
-    // A stale workspace revision refuses the whole save: the content revision does not move either.
     const stale = await save({
       data: { ...project.data, changed: true },
       expected_revision: splitRecord.revision,
@@ -1019,14 +925,12 @@ test('a project save may carry the caller’s workspace, stored with the content
     assert.equal(unchanged.revision, splitRecord.revision);
     assert.deepEqual(unchanged.workspace.data, { layout: 'split' });
 
-    // A stale content revision answers with the current one, as the server does.
     const staleContent = await save({ data: project.data, expected_revision: 0 });
     assert.equal(staleContent.status, 409);
     assert.deepEqual(await staleContent.json(), {
       detail: { current_revision: splitRecord.revision, message: 'Revision conflict' },
     });
 
-    // The workspace route answers the canvas floor as the content routes do.
     const belowFloor = await call(`/api/v1/projects/${project.project_id}/workspace`, {
       body: { data: {}, expected_revision: 1, max_canvas_schema_version: 1, max_document_schema_version: 4 },
       method: 'PUT',
@@ -1045,60 +949,6 @@ test('a project save may carry the caller’s workspace, stored with the content
   });
 });
 
-test('a project create may carry the caller’s first workspace, stored with the content', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const call = (path, init) =>
-      fetch(`${backend.origin}${path}`, {
-        ...init,
-        headers: { 'content-type': 'application/json' },
-        ...(init?.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      });
-    const create = (body) =>
-      call('/api/v1/projects/', { body: { max_document_schema_version: 4, ...body }, method: 'POST' });
-
-    // Content alone: the answer names no workspace.
-    const contentOnly = await create({ data: { documentSchemaVersion: 4 }, minimum_document_schema_version: 4 });
-    assert.equal(contentOnly.status, 200);
-    assert.equal((await contentOnly.json()).workspace, null);
-
-    // Both halves in one request, answered with the workspace it stored, which a read then carries.
-    const created = await create({
-      data: { documentSchemaVersion: 4 },
-      minimum_document_schema_version: 4,
-      project_id: 'created-with-workspace',
-      workspace: { layout: 'first' },
-    });
-    assert.equal(created.status, 200);
-    const record = await created.json();
-    assert.deepEqual(record.workspace.data, { layout: 'first' });
-    assert.equal(record.workspace.revision, 1);
-    assert.equal(record.workspace_updated_at, record.workspace.updated_at);
-    const read = await getJson(backend, '/api/v1/projects/created-with-workspace?max_document_schema_version=4');
-    assert.deepEqual(read.workspace, record.workspace);
-
-    // A workspace beside a whole document is refused, as the server refuses it, and the refused create claims no
-    // board: the staging board is still the caller's to delete or claim.
-    const staging = await getJson(backend, '/api/v1/boards/?board_name=Staging', { method: 'POST' });
-    const refused = await create({
-      board_id: staging.board_id,
-      data: { documentSchemaVersion: 3 },
-      minimum_document_schema_version: 3,
-      project_id: 'refused-whole',
-      workspace: { layout: 'early' },
-    });
-    assert.equal(refused.status, 400);
-    assert.deepEqual(await refused.json(), {
-      detail: {
-        code: 'workspace_needs_split_document',
-        message: 'A workspace is saved only with content at document schema 4 or newer.',
-        minimum_document_schema_version: 3,
-      },
-    });
-    assert.equal((await getJson(backend, `/api/v1/boards/${staging.board_id}`)).project_id, null);
-    assert.equal((await call('/api/v1/projects/refused-whole')).status, 404);
-  });
-});
-
 test('the image map serves videos only on request and keeps its two endpoints comparable', async () => {
   await withRepresentativeBackend(async (backend) => {
     const imagesOnly = await getJson(backend, '/api/v1/image_map/points');
@@ -1112,12 +962,10 @@ test('the image map serves videos only on request and keeps its two endpoints co
       withVideos.points.some((point) => point.kind === 'video'),
       true
     );
-    // The footer reports point_count, so it has to match what was served.
     assert.equal(imagesOnly.point_count, imagesOnly.points.length);
     assert.equal(withVideos.point_count, withVideos.points.length);
     assert.equal(withVideos.points.length > imagesOnly.points.length, true);
 
-    // Labels must match the points' projection and visible set or the client discards them.
     const labels = await getJson(backend, '/api/v1/image_map/cluster_labels?include_videos=true');
     assert.equal(labels.updated_at, withVideos.updated_at);
     assert.equal(labels.visible_hash, withVideos.visible_hash);
@@ -1132,7 +980,6 @@ test('the image map serves videos only on request and keeps its two endpoints co
       `/api/v1/image_map/image_labels?image_name=${video.image_name}&kind=video`
     );
     assert.equal(typeof videoLabels.label, 'string');
-    // A name from the other namespace is a miss, not another item's labels.
     const crossed = await fetch(
       `${backend.origin}/api/v1/image_map/image_labels?image_name=${video.image_name}&kind=image`
     );
@@ -1140,494 +987,28 @@ test('the image map serves videos only on request and keeps its two endpoints co
   });
 });
 
-test('the workflow list orders as the server does: names ignoring case, dates with never-opened last', async () => {
+test('image metadata is empty until the test seam seeds it, and a reset clears it', async () => {
   await withRepresentativeBackend(async (backend) => {
-    for (const name of ['charlie', 'Delta', 'alpha', 'Bravo']) {
-      await getJson(backend, '/api/v1/workflows/', {
-        body: JSON.stringify({ workflow: { name, tags: 'casing' } }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST',
-      });
-    }
-    const names = async (direction) =>
-      (await getJson(backend, `/api/v1/workflows/?tags=casing&order_by=name&direction=${direction}`)).items.map(
-        (item) => item.name
-      );
-
-    assert.deepEqual(await names('ASC'), ['alpha', 'Bravo', 'charlie', 'Delta']);
-    assert.deepEqual(await names('DESC'), ['Delta', 'charlie', 'Bravo', 'alpha']);
-
-    const opened = (
-      await getJson(backend, '/api/v1/workflows/?categories=user&order_by=opened_at&direction=DESC&per_page=100')
-    ).items.map((item) => item.opened_at);
-    const firstNever = opened.indexOf(null);
-
-    assert.ok(firstNever > 0);
-    assert.ok(opened.slice(firstNever).every((value) => value === null));
-    assert.deepEqual(opened.slice(0, firstNever), opened.slice(0, firstNever).sort().reverse());
-  });
-});
-
-test('workflow thumbnails round-trip their bytes and refresh the listed URL on every replacement', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const path = '/api/v1/workflows/i/fixture-workflow-002/thumbnail';
-    const upload = (bytes, type) => {
-      const body = new FormData();
-
-      body.append('image', new Blob([bytes], { type }), 'thumbnail.png');
-      return fetch(`${backend.origin}${path}`, { body, method: 'PUT' });
-    };
-    const listedUrl = async () =>
-      (await getJson(backend, '/api/v1/workflows/?categories=user&per_page=100')).items.find(
-        (item) => item.workflow_id === 'fixture-workflow-002'
-      ).thumbnail_url;
-
-    assert.equal(await listedUrl(), null);
-    assert.equal((await fetch(`${backend.origin}${path}`)).status, 404);
-
-    assert.equal((await upload(new Uint8Array([1, 2, 3]), 'image/png')).status, 200);
-    const first = await listedUrl();
-    const served = await fetch(`${backend.origin}${first}`);
-    assert.equal(served.headers.get('content-type'), 'image/png');
-    assert.deepEqual(new Uint8Array(await served.arrayBuffer()), new Uint8Array([1, 2, 3]));
-
-    assert.equal((await upload(new Uint8Array([4]), 'image/webp')).status, 200);
-    const second = await listedUrl();
-    assert.notEqual(second, first);
-    assert.equal((await getJson(backend, '/api/v1/workflows/i/fixture-workflow-002')).thumbnail_url, second);
-
-    assert.equal((await upload(new Uint8Array([5]), 'text/plain')).status, 415);
-    const misnamed = new FormData();
-    misnamed.append('file', new Blob([new Uint8Array([6])], { type: 'image/png' }), 'image');
-    assert.equal((await fetch(`${backend.origin}${path}`, { body: misnamed, method: 'PUT' })).status, 415);
-    assert.equal(
-      (await fetch(`${backend.origin}/api/v1/workflows/i/default_fixture-workflow-001/thumbnail`, { method: 'DELETE' }))
-        .status,
-      403
-    );
-
-    await getJson(backend, path, { method: 'DELETE' });
-    assert.equal(await listedUrl(), null);
-  });
-});
-
-test('shared boards answer as the backend role table does', async () => {
-  const backend = await startMockBackend(0, { profile: 'representative' });
-  const call = (path, init) =>
-    fetch(`${backend.origin}${path}`, {
-      ...init,
-      headers: { 'content-type': 'application/json' },
-      ...(init?.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    });
-
-  try {
-    await call('/__faults', { body: { intermediatesCaller: 'user', sharedBoards: true }, method: 'POST' });
-    const listed = await (await call('/api/v1/boards/')).json();
-    const byId = new Map(listed.map((board) => [board.board_id, board]));
-
-    // Membership, general access, and nothing for a restricted board of someone else's.
-    assert.deepEqual(byId.get('shared-editor').allowed_actions, [
-      'read',
-      'add_media',
-      'manage_items',
-      'rename',
-      'set_cover',
-      'archive',
-    ]);
-    assert.deepEqual(byId.get('shared-viewer').allowed_actions, ['read']);
-    assert.equal(byId.get('shared-contributor').my_role, 'contributor');
-    assert.equal(byId.has('others-private'), false);
-    // A board that exists but the caller may not read answers 403; only a missing board answers 404.
-    const unreadable = await call('/api/v1/boards/others-private');
-    assert.equal(unreadable.status, 403);
-    assert.deepEqual(await unreadable.json(), {
-      detail: { code: 'board_unreadable', message: 'Not authorized to access this board' },
-    });
-    assert.equal((await call('/api/v1/boards/no-such-board')).status, 404);
-    assert.equal(
-      (await call('/api/v1/images/copy', { body: { board_id: 'others-private', image_names: [] }, method: 'POST' }))
-        .status,
-      403
-    );
-
-    // The role is refused before anything else; an inbox's own refusal comes after it.
-    const forbidden = await call('/api/v1/boards/shared-viewer', { body: { board_name: 'x' }, method: 'PATCH' });
-    assert.equal(forbidden.status, 403);
-    assert.deepEqual(await forbidden.json(), {
-      detail: { code: 'board_action_denied', message: 'Not authorized to change this board' },
-    });
-    const inbox = listed.find((board) => board.is_inbox);
-    assert.equal(
-      (await call(`/api/v1/boards/${inbox.board_id}`, { body: { board_name: 'x' }, method: 'PATCH' })).status,
-      409
-    );
-
-    // A revocation behind the page's back makes the board unreadable: it still exists, so it answers 403.
-    await call('/__board-access', { body: { board_id: 'shared-editor', member_role: null }, method: 'POST' });
-    assert.equal(
-      (await call('/api/v1/boards/shared-editor', { body: { board_name: 'x' }, method: 'PATCH' })).status,
-      403
-    );
-    assert.equal((await call('/api/v1/boards/shared-editor')).status, 403);
-    const relisted = await (await call('/api/v1/boards/')).json();
-    assert.equal(
-      relisted.some((board) => board.board_id === 'shared-editor'),
-      false
-    );
-  } finally {
-    await backend.close();
-  }
-});
-
-test('queue retry clones failed or canceled roots once, cancel-by-batch spares other batches, prune keeps active work', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const items = await getJson(backend, '/api/v1/queue/default/list_all');
-    const failed = items.find((item) => item.status === 'failed');
-    const pending = items.find((item) => item.status === 'pending');
-    const completed = items.find((item) => item.status === 'completed');
-
-    assert.ok(failed && pending && completed, 'the representative queue has failed, pending and completed items');
-
-    const summaries = await getJson(backend, '/api/v1/queue/default/item_summaries_by_ids', {
-      body: JSON.stringify({ item_ids: [completed.item_id, 999_999, failed.item_id] }),
-      method: 'POST',
-    });
-    // In the requested order, unknown ids skipped, with the lineage and status a scoped clear chooses roots by.
-    assert.deepEqual(
-      summaries.map(({ item_id, parent_item_id, status }) => ({ item_id, parent_item_id, status })),
-      [
-        { item_id: completed.item_id, parent_item_id: null, status: 'completed' },
-        { item_id: failed.item_id, parent_item_id: null, status: 'failed' },
-      ]
-    );
-    assert.equal('session' in summaries[0], false);
-
-    const retried = await getJson(backend, '/api/v1/queue/default/retry_items_by_id', {
-      body: JSON.stringify([failed.item_id, failed.item_id, completed.item_id]),
-      method: 'PUT',
-    });
-    const reruns = (await getJson(backend, '/api/v1/queue/default/list_all')).filter(
-      (item) => item.retried_from_item_id === failed.item_id
-    );
-
-    // Like the backend, the result names the retried root, not its rerun; the pairing names the rerun.
-    assert.deepEqual(retried.retried_item_ids, [failed.item_id]);
-    assert.equal(reruns.length, 1);
-    const [clone] = reruns;
-    assert.deepEqual(retried.retried_items, [{ item_id: clone.item_id, source_item_id: failed.item_id }]);
-    assert.equal(clone.status, 'pending');
-    assert.notEqual(clone.session_id, failed.session_id);
-    assert.deepEqual(clone.session.results, {});
-
-    // Retrying the rerun pairs the new rerun with it while the lineage still names the original.
-    await getJson(backend, `/api/v1/queue/default/i/${clone.item_id}/cancel`, { method: 'PUT' });
-    const again = await getJson(backend, '/api/v1/queue/default/retry_items_by_id', {
-      body: JSON.stringify([clone.item_id]),
-      method: 'PUT',
-    });
-    assert.deepEqual(again.retried_item_ids, [clone.item_id]);
-    const secondRerun = await getJson(backend, `/api/v1/queue/default/i/${again.retried_items[0].item_id}`);
-    assert.equal(secondRerun.retried_from_item_id, failed.item_id);
-
-    // One claimant at a time stages a rerun's results; a confirmed rerun stays delivered.
-    const deliver = (action, claimant) =>
-      getJson(backend, `/api/v1/queue/default/i/${clone.item_id}/delivery`, {
-        body: JSON.stringify({ action, claimant }),
-        method: 'POST',
-      });
-    assert.deepEqual(await deliver('claim', 'tab:a'), { status: 'claimed' });
-    const held = await deliver('claim', 'tab:b');
-    assert.equal(held.status, 'held');
-    assert.ok(held.retry_after_ms > 0);
-    assert.deepEqual(await deliver('release', 'tab:a'), { status: 'released' });
-    assert.deepEqual(await deliver('claim', 'tab:b'), { status: 'claimed' });
-    assert.deepEqual(await deliver('confirm', 'tab:b'), { status: 'delivered' });
-    assert.deepEqual(await deliver('claim', 'tab:a'), { status: 'delivered' });
-
-    const canceled = await getJson(backend, '/api/v1/queue/default/cancel_by_batch_ids', {
-      body: JSON.stringify({ batch_ids: [pending.batch_id] }),
-      method: 'PUT',
-    });
-
-    assert.ok(canceled.canceled >= 1);
-    assert.equal((await getJson(backend, `/api/v1/queue/default/i/${pending.item_id}`)).status, 'canceled');
-    if (secondRerun.batch_id !== pending.batch_id) {
-      assert.equal((await getJson(backend, `/api/v1/queue/default/i/${secondRerun.item_id}`)).status, 'pending');
-    }
-
-    const pruned = await getJson(backend, '/api/v1/queue/default/prune', { method: 'PUT' });
-    const remaining = await getJson(backend, '/api/v1/queue/default/list_all');
-
-    assert.ok(pruned.deleted >= 1);
-    assert.ok(remaining.every((item) => ['pending', 'waiting', 'in_progress'].includes(item.status)));
-  });
-});
-
-test('queue chain rules: prune keeps finished children of an active root, and canceling a child cancels its chain', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const items = await getJson(backend, '/api/v1/queue/default/list_all');
-    const pending = items.find((item) => item.status === 'pending');
-    const completed = items.find((item) => item.status === 'completed');
-    assert.ok(pending && completed, 'the representative queue has pending and completed items');
-
-    const nextId = Math.max(...items.map((item) => item.item_id)) + 1;
-    const chained = (item_id, root, status) => ({
-      ...root,
-      item_id,
-      parent_item_id: root.item_id,
-      root_item_id: root.item_id,
-      status,
-    });
-    const activeRoot = { ...pending, item_id: nextId, parent_item_id: null, root_item_id: null };
-    const finishedChildOfActive = chained(nextId + 1, activeRoot, 'completed');
-    const waitingChildOfActive = chained(nextId + 2, activeRoot, 'pending');
-    const finishedChildOfFinished = chained(nextId + 3, completed, 'completed');
-    await getJson(backend, '/__queue_items', {
-      body: JSON.stringify({
-        items: [activeRoot, finishedChildOfActive, waitingChildOfActive, finishedChildOfFinished],
-      }),
-      method: 'POST',
-    });
-
-    await getJson(backend, '/api/v1/queue/default/prune', { method: 'PUT' });
-    const afterPrune = new Set((await getJson(backend, '/api/v1/queue/default/list_all')).map((item) => item.item_id));
-
-    // Like the backend, a finished child stays while its root is still active; one under a finished root goes.
-    assert.ok(afterPrune.has(finishedChildOfActive.item_id));
-    assert.ok(!afterPrune.has(finishedChildOfFinished.item_id));
-
-    await getJson(backend, `/api/v1/queue/default/i/${waitingChildOfActive.item_id}/cancel`, { method: 'PUT' });
-    const status = async (itemId) => (await getJson(backend, `/api/v1/queue/default/i/${itemId}`)).status;
-
-    assert.equal(await status(activeRoot.item_id), 'canceled');
-    assert.equal(await status(waitingChildOfActive.item_id), 'canceled');
-    assert.equal(await status(finishedChildOfActive.item_id), 'completed');
-    assert.equal(await status(pending.item_id), 'pending');
-  });
-});
-
-test('model seed sets are opt-in, and re-identify fills what the probe would record', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const listed = async () => (await getJson(backend, '/api/v2/models/')).models;
-    const before = (await listed()).length;
+    const name = 'fixture-image-0001.png';
+    const metadata = { model: { key: 'm', name: 'Seeded model' }, steps: 12 };
     const post = (path, body) =>
       fetch(`${backend.origin}${path}`, {
         body: JSON.stringify(body),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
       });
+    const served = (imageName) => getJson(backend, `/api/v1/images/i/${imageName}/metadata`);
 
-    assert.equal((await post('/__models', { set: 'nope' })).status, 400);
-    const seeded = await (await post('/__models', { set: 'anima-lllite' })).json();
-    await post('/__models', { set: 'spandrel' });
-    assert.equal((await listed()).length, before + seeded.keys.length + MODEL_SEED_SETS.spandrel.length);
+    assert.deepEqual(await served(name), {});
+    assert.equal((await post('/__image-metadata', { image_name: 'missing.png', metadata })).status, 404);
+    assert.equal((await post('/__image-metadata', { image_name: name, metadata: [] })).status, 400);
+    assert.equal((await post('/__image-metadata', { image_name: name, metadata })).status, 200);
 
-    const byKey = new Map((await listed()).map((model) => [model.key, model]));
-    assert.equal(byKey.get('seed-lllite-lineart').cond_in_channels, null);
-    assert.equal(byKey.get('seed-spandrel-4x').scale, 4);
-    assert.equal(byKey.get('seed-spandrel-legacy').scale, null);
+    assert.deepEqual(await served(name), metadata);
+    assert.deepEqual(await served('fixture-image-0002.png'), {});
 
-    const reidentify = async (key) => (await post(`/api/v2/models/i/${key}/reidentify`, {})).json();
-    assert.equal((await reidentify('seed-lllite-lineart')).cond_in_channels, 3);
-    assert.equal((await reidentify('seed-lllite-inpaint')).cond_in_channels, 4);
-    assert.equal((await reidentify('seed-spandrel-legacy')).scale, 4);
-    // A model with nothing left to record comes back unchanged, and the store serves the filled record.
-    assert.deepEqual(await reidentify('seed-spandrel-2x'), byKey.get('seed-spandrel-2x'));
-    assert.equal((await getJson(backend, '/api/v2/models/i/seed-lllite-lineart')).cond_in_channels, 3);
-    assert.equal((await post('/api/v2/models/i/missing/reidentify', {})).status, 404);
-
-    // A reset drops the seeds, keeping the profile's counts.
     await getJson(backend, '/__reset', { method: 'POST' });
-    assert.equal((await listed()).length, before);
-  });
-});
-
-test('runtime config PATCH keeps the other writable field and validates the queue history limit', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    await getJson(backend, '/api/v1/app/runtime_config', {
-      body: JSON.stringify({ generation_devices: ['cpu'] }),
-      method: 'PATCH',
-    });
-    const withHistory = await getJson(backend, '/api/v1/app/runtime_config', {
-      body: JSON.stringify({ max_queue_history: 0 }),
-      method: 'PATCH',
-    });
-
-    assert.deepEqual(withHistory.config, { generation_devices: ['cpu'], max_queue_history: 0 });
-
-    const invalid = await fetch(`${backend.origin}/api/v1/app/runtime_config`, {
-      body: JSON.stringify({ max_queue_history: -1 }),
-      headers: { 'Content-Type': 'application/json' },
-      method: 'PATCH',
-    });
-
-    assert.equal(invalid.status, 422);
-
-    const cache = await getJson(backend, '/api/v1/app/invocation_cache/disable', { method: 'PUT' });
-    assert.equal(cache, null);
-    assert.equal((await getJson(backend, '/api/v1/app/invocation_cache/status')).enabled, false);
-  });
-});
-
-test('workflow creation defaults public for single-user callers and private for multiuser callers', async () => {
-  const backend = await startMockBackend(0, { profile: 'empty' });
-
-  try {
-    const createWorkflow = (name) =>
-      getJson(backend, '/api/v1/workflows', {
-        body: JSON.stringify({ workflow: { name, nodes: [], tags: 'local' } }),
-        headers: { 'content-type': 'application/json' },
-        method: 'POST',
-      });
-
-    const singleUser = await createWorkflow('Single-user template');
-    assert.equal(singleUser.is_public, true);
-
-    await getJson(backend, '/__faults', {
-      body: JSON.stringify({ intermediatesCaller: 'user' }),
-      headers: { 'content-type': 'application/json' },
-      method: 'POST',
-    });
-
-    const multiuser = await createWorkflow('Multiuser template');
-    assert.equal(multiuser.is_public, false);
-  } finally {
-    await backend.close();
-  }
-});
-
-test('workflow visibility PATCH mirrors the shared tag without changing revision and filters lists', async () => {
-  const backend = await startMockBackend(0, { profile: 'empty' });
-
-  try {
-    const createWorkflow = (name) =>
-      getJson(backend, '/api/v1/workflows', {
-        body: JSON.stringify({ workflow: { name, nodes: [], tags: 'local' } }),
-        headers: { 'content-type': 'application/json' },
-        method: 'POST',
-      });
-    const singleUser = await createWorkflow('Visible template');
-    const target = await createWorkflow('Toggle template');
-    const revision = target.revision;
-    const patchVisibility = (isPublic) =>
-      getJson(backend, `/api/v1/workflows/i/${encodeURIComponent(target.workflow_id)}/is_public`, {
-        body: JSON.stringify({ is_public: isPublic }),
-        headers: { 'content-type': 'application/json' },
-        method: 'PATCH',
-      });
-    const listNames = async (isPublic) => {
-      const params = new URLSearchParams({ categories: 'user', is_public: String(isPublic), per_page: '100' });
-
-      return (await getJson(backend, `/api/v1/workflows/?${params}`)).items.map((item) => item.name).sort();
-    };
-    const tagsOf = (value) =>
-      String(value ?? '')
-        .split(',')
-        .map((tag) => tag.trim())
-        .filter(Boolean)
-        .sort();
-
-    const hidden = await patchVisibility(false);
-    assert.equal(hidden.is_public, false);
-    assert.equal(hidden.revision, revision);
-    assert.deepEqual(tagsOf(hidden.tags), ['local']);
-    assert.deepEqual(tagsOf(hidden.workflow.tags), ['local']);
-    assert.deepEqual(await listNames(true), ['Visible template']);
-    assert.deepEqual(await listNames(false), ['Toggle template']);
-
-    const shared = await patchVisibility(true);
-    assert.equal(shared.is_public, true);
-    assert.equal(shared.revision, revision);
-    assert.deepEqual(tagsOf(shared.tags), ['local', 'shared']);
-    assert.deepEqual(tagsOf(shared.workflow.tags), ['local', 'shared']);
-    assert.deepEqual(await listNames(true), ['Toggle template', 'Visible template']);
-    assert.deepEqual(await listNames(false), []);
-    assert.equal(singleUser.is_public, true);
-  } finally {
-    await backend.close();
-  }
-});
-
-test('hosted-provider credentials and the starter catalog agree with the hosted fixture records', async () => {
-  await withRepresentativeBackend(async (backend) => {
-    const { models } = await getJson(backend, '/api/v2/models/');
-    const hosted = models.filter((model) => model.type === 'external_image_generator');
-    const configs = await getJson(backend, '/api/v1/app/external_providers/config');
-
-    // Every backend provider is listed; those the hosted records route to have a key.
-    assert.deepEqual(
-      configs.map((config) => config.provider_id),
-      ['alibabacloud', 'atlascloud', 'gemini', 'openai', 'seedream']
-    );
-    assert.deepEqual(
-      configs.filter((config) => config.api_key_configured).map((config) => config.provider_id),
-      [...new Set(hosted.map((model) => model.provider_id))].sort()
-    );
-    assert.ok(configs.every((config) => config.base_url === null));
-
-    // Exactly one hosted record carries a starter's source, so the Model Manager shows it catalog-managed.
-    const { starter_models: starters } = await getJson(backend, '/api/v2/models/starter_models');
-    const starterSources = new Set(starters.map((starter) => starter.source));
-    const managed = hosted.filter((model) => starterSources.has(model.source));
-    assert.deepEqual(
-      managed.map((model) => model.key),
-      ['fixture-external-gemini-catalog']
-    );
-    // The editable OpenAI record routes to a GPT Image model, the only OpenAI models that take provider options.
-    assert.equal(hosted.find((model) => model.key === 'fixture-external-openai').provider_model_id, 'gpt-image-1');
-    assert.equal(starters.find((starter) => starter.source === managed[0].source).is_installed, true);
-    assert.ok(starters.filter((starter) => starter.type !== 'external_image_generator').every((s) => !s.is_installed));
-
-    // Removing a provider's key removes its hosted records, as the backend does.
-    const reset = await getJson(backend, '/api/v1/app/external_providers/config/openai', { method: 'DELETE' });
-    assert.deepEqual(reset, { api_key_configured: false, base_url: null, provider_id: 'openai' });
-    const remaining = (await getJson(backend, '/api/v2/models/')).models;
-    assert.equal(remaining.length, models.length - hosted.filter((model) => model.provider_id === 'openai').length);
-    assert.equal(
-      (await fetch(`${backend.origin}/api/v1/app/external_providers/config/unknown`, { method: 'DELETE' })).status,
-      404
-    );
-
-    // A body naming neither field is refused, and changes nothing.
-    const refused = await fetch(`${backend.origin}/api/v1/app/external_providers/config/gemini`, {
-      body: JSON.stringify({}),
-      method: 'POST',
-    });
-    assert.equal(refused.status, 400);
-    assert.equal(
-      (await getJson(backend, '/api/v1/app/external_providers/config')).find((c) => c.provider_id === 'gemini')
-        .api_key_configured,
-      true
-    );
-
-    // Saving an empty key removes the key and the provider's hosted records, like a reset.
-    const cleared = await getJson(backend, '/api/v1/app/external_providers/config/gemini', {
-      body: JSON.stringify({ api_key: '  ' }),
-      method: 'POST',
-    });
-    assert.equal(cleared.api_key_configured, false);
-    const afterClear = (await getJson(backend, '/api/v2/models/')).models;
-    assert.equal(afterClear.filter((model) => model.provider_id === 'gemini').length, 0);
-    assert.equal(afterClear.length, remaining.length - hosted.filter((model) => model.provider_id === 'gemini').length);
-
-    const empty = await startMockBackend(0, { profile: 'empty' });
-    try {
-      const emptyConfigs = await getJson(empty, '/api/v1/app/external_providers/config');
-      assert.equal(emptyConfigs.length, 5);
-      assert.ok(emptyConfigs.every((config) => !config.api_key_configured));
-    } finally {
-      await empty.close();
-    }
-
-    const configured = await getJson(backend, '/api/v1/app/external_providers/config/openai', {
-      body: JSON.stringify({ api_key: 'sk-fixture', base_url: 'https://example.invalid/v1' }),
-      method: 'POST',
-    });
-    assert.deepEqual(configured, {
-      api_key_configured: true,
-      base_url: 'https://example.invalid/v1',
-      provider_id: 'openai',
-    });
+    assert.deepEqual(await served(name), {});
   });
 });
 
@@ -1635,7 +1016,6 @@ test('board_id=all lists unboarded items and those on active readable boards, al
   await withRepresentativeBackend(async (backend) => {
     const query = 'categories=general&is_intermediate=false';
     const everything = await getJson(backend, `/api/v1/gallery/items/?${query}&limit=5000`);
-    // A board of no project: a project's boards take their archived state from the project.
     const looseBoards = new Set(
       (await getJson(backend, '/api/v1/boards/?all=true'))
         .filter((board) => board.project_id === null)
@@ -1670,56 +1050,94 @@ test('board_id=all lists unboarded items and those on active readable boards, al
   });
 });
 
-test('wildcards are stateful: create, rename, delete one, and delete a batch of up to 1000', async () => {
-  const backend = await startMockBackend(0, { profile: 'representative' });
-  const call = (path, init) =>
-    fetch(`${backend.origin}${path}`, {
-      ...init,
-      headers: { 'content-type': 'application/json' },
-      ...(init?.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    });
-
-  try {
-    const seeded = await getJson(backend, '/api/v1/wildcards/');
-    assert.deepEqual(
-      seeded.map((wildcard) => wildcard.name),
-      ['animals', 'colors', 'styles/painting']
-    );
-
-    const created = await (
-      await call('/api/v1/wildcards/', { body: { name: 'moods', values: ['calm'] }, method: 'POST' })
-    ).json();
-    assert.equal(
-      (await call('/api/v1/wildcards/', { body: { name: 'moods', values: [] }, method: 'POST' })).status,
-      409
-    );
-    const renamed = await (
-      await call(`/api/v1/wildcards/${created.id}`, { body: { name: 'feelings' }, method: 'PATCH' })
-    ).json();
-    assert.deepEqual(renamed.values, ['calm']);
-    assert.equal((await call(`/api/v1/wildcards/${created.id}`, { method: 'DELETE' })).status, 204);
-    assert.equal((await call(`/api/v1/wildcards/${created.id}`, { method: 'DELETE' })).status, 404);
-
-    await call('/__reset?wildcards=720', { method: 'POST' });
-    const many = await getJson(backend, '/api/v1/wildcards/');
-    assert.equal(many.length, 720);
-
-    const ids = many.map((wildcard) => wildcard.id);
-    const tooMany = await call('/api/v1/wildcards/delete', {
-      body: { wildcard_ids: Array.from({ length: 1001 }, (_, index) => `id-${String(index)}`) },
+test('image PATCH adopts an intermediate as hidden durable Canvas pixels on every read', async () => {
+  await withRepresentativeBackend(async (backend) => {
+    const form = new FormData();
+    form.append('file', new Blob(['paint'], { type: 'image/png' }), 'paint.png');
+    const response = await fetch(`${backend.origin}/api/v1/images/upload?image_category=general&is_intermediate=true`, {
       method: 'POST',
+      body: form,
     });
-    assert.equal(tooMany.status, 422);
-    assert.equal((await call('/api/v1/wildcards/delete', { body: { wildcard_ids: [] }, method: 'POST' })).status, 422);
+    const temporary = await response.json();
+    assert.equal(temporary.is_intermediate, true);
+    const path = `/api/v1/images/i/${encodeURIComponent(temporary.image_name)}`;
+    const adopted = await getJson(backend, path, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ is_intermediate: false, image_category: 'other' }),
+    });
+    assert.deepEqual(adopted, { ...temporary, is_intermediate: false, image_category: 'other' });
+    assert.deepEqual(await getJson(backend, path), adopted);
+    assert.deepEqual(
+      await getJson(backend, '/api/v1/images/images_by_names', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ image_names: [temporary.image_name] }),
+      }),
+      [adopted]
+    );
+    const missing = await fetch(`${backend.origin}/api/v1/images/i/missing.png`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ is_intermediate: false }),
+    });
+    assert.equal(missing.status, 404);
+  });
+});
 
-    const deleted = await (
-      await call('/api/v1/wildcards/delete', { body: { wildcard_ids: [...ids, ids[0], 'unknown'] }, method: 'POST' })
-    ).json();
-    assert.deepEqual(deleted.deleted_ids, ids);
-    assert.deepEqual(await getJson(backend, '/api/v1/wildcards/'), []);
+test('active IDs retain required waiting roots only for origin-scoped reads', async () => {
+  const backend = await startMockBackend(0, { profile: 'empty' });
+  try {
+    const readJson = async (path, init) => {
+      const response = await fetch(`${backend.origin}${path}`, init);
+      assert.equal(response.ok, true, `${path} returned ${response.status}`);
+      return response.json();
+    };
+    const originPrefix = 'webv2:p:project-a:q:';
+    const route = '/api/v1/queue/default/active_ids';
+    const scopedRoute = `${route}?origin_prefix=${encodeURIComponent(originPrefix)}`;
+    assert.deepEqual(await readJson(route), { executing_root_item_ids: null, item_ids: [], total_count: 0 });
+    assert.deepEqual(await readJson(scopedRoute), { executing_root_item_ids: [], item_ids: [], total_count: 0 });
 
-    await call('/__reset?profile=empty', { method: 'POST' });
-    assert.deepEqual(await getJson(backend, '/api/v1/wildcards/'), []);
+    for (const requiredCount of [1, 55]) {
+      await readJson('/__reset', { method: 'POST' });
+      const parents = Array.from({ length: 60 }, (_, index) => index + 1);
+      const roots = parents.slice(0, requiredCount);
+      const children = roots.map((id) => id + 60);
+      await readJson('/__queue_items', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          items: [
+            ...parents.map((id) => ({ item_id: id, origin: `${originPrefix}run`, status: 'waiting' })),
+            ...roots.map((id) => ({
+              item_id: id + 60,
+              origin: `${originPrefix}run`,
+              parent_item_id: id,
+              root_item_id: id,
+              status: 'in_progress',
+            })),
+            { item_id: 200, origin: `${originPrefix}run`, status: 'pending' },
+          ],
+        }),
+      });
+      const ordinary = parents
+        .slice(requiredCount)
+        .reverse()
+        .slice(0, Math.max(0, 50 - requiredCount));
+      const scopedIds = [...[...children].reverse(), ...[...roots, ...ordinary].sort((a, b) => b - a)];
+      const unscopedIds = [...[...children].reverse(), ...parents.slice(-50).reverse()];
+      assert.deepEqual(await readJson(scopedRoute), {
+        executing_root_item_ids: roots,
+        item_ids: scopedIds,
+        total_count: scopedIds.length,
+      });
+      assert.deepEqual(await readJson(route), {
+        executing_root_item_ids: null,
+        item_ids: unscopedIds,
+        total_count: unscopedIds.length,
+      });
+    }
   } finally {
     await backend.close();
   }

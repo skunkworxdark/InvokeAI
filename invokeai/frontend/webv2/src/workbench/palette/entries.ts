@@ -11,11 +11,6 @@ import fuzzysort from 'fuzzysort';
 
 import { getPaletteContributionKey } from './contributionKey';
 
-/**
- * Normalize sources to PaletteEntry; rank fuzzily within fixed sections so command/settings placement remains
- * stable.
- */
-
 export interface PaletteStageOption {
   id: string;
   label: string;
@@ -58,6 +53,8 @@ export interface PaletteEntry {
   isPersistentRecent: boolean;
   /** Enter pushes this value-picker stage instead of running the entry. */
   stage?: PaletteStage;
+  /** Running opens a page outside the app (a new browser tab); the row shows an external-link cue. */
+  opensExternally?: boolean;
   /** mod+Enter alternative, advertised in the footer while highlighted. */
   secondary?: { label: string; run: () => unknown };
   run: () => unknown;
@@ -89,11 +86,7 @@ export interface PaletteSearchProvider {
   /** Immutable snapshot of every host value that can affect search results. */
   contextKey: string;
   label: string;
-  /**
-   * Provider filters by created-at date range. Date-less providers are
-   * skipped entirely for pure-date queries (empty text + range), where they
-   * could only return broad unfiltered results.
-   */
+  /** Provider filters by created-at date range. */
   supportsCreatedAtRange?: boolean;
   /** Searches only once the user scopes into it; root mode offers just its scope row. For costly searches. */
   scopedOnly?: boolean;
@@ -106,9 +99,11 @@ export type PaletteRow =
   | { kind: 'provider-error'; id: string; providerKey: string; label: string; retry: () => void }
   | { kind: 'scope'; id: string; providerKey: string; label: string };
 
+export type NavigablePaletteRow = Exclude<PaletteRow, { kind: 'label' }>;
+
 export interface ActivePaletteRow {
   index: number;
-  row: Exclude<PaletteRow, { kind: 'label' }>;
+  row: NavigablePaletteRow;
 }
 
 export const getNavigablePaletteRows = (rows: readonly PaletteRow[]): ActivePaletteRow[] =>
@@ -127,6 +122,17 @@ export const PROVIDER_ROOT_RESULT_CAP = 3;
 export const PROVIDER_MIN_QUERY_LENGTH = 2;
 /** Group for the synthesized "Search images…"-style scope commands. */
 export const SEARCH_SCOPE_GROUP = 'Search in';
+
+/** Every whitespace-separated query term must appear, case-insensitively; providers filter client-side with it. */
+export const createTermsMatcher = (query: string): ((haystack: string) => boolean) => {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+  return (haystack) => {
+    const lower = haystack.toLowerCase();
+
+    return terms.every((term) => lower.includes(term));
+  };
+};
 
 const PALETTE_GROUP_ORDER = [
   'Recent',
@@ -159,12 +165,20 @@ const groupRank = (group: string): number => {
 /** Omit navigation, caret nudges, and the palette toggle from searchable rows. */
 const PALETTE_HIDDEN_COMMANDS = new Set([
   'app.openCommandPalette',
-  // Both palettes already ship `buildOpenSettingsEntry` under this id, and it
-  // carries search keywords and an empty-state slot the catalog entry lacks.
+  // Both palettes already ship `buildOpenSettingsEntry` under this id, and it carries search keywords and an
+  // empty-state slot the catalog entry lacks.
   'app.openSettings',
   'app.promptWeightDown',
   'app.promptWeightUp',
   'canvas.nextEntity',
+  'canvas.nudgeDown',
+  'canvas.nudgeDownLarge',
+  'canvas.nudgeLeft',
+  'canvas.nudgeLeftLarge',
+  'canvas.nudgeRight',
+  'canvas.nudgeRightLarge',
+  'canvas.nudgeUp',
+  'canvas.nudgeUpLarge',
   'canvas.prevEntity',
   'gallery.clearSelection',
   'gallery.extendSelectionDown',
@@ -185,6 +199,8 @@ const PALETTE_HIDDEN_COMMANDS = new Set([
   'gallery.moveFocusRight',
   'gallery.moveFocusUp',
   'gallery.toggleFocusedInSelection',
+  // Acts on the focused queue row, which the palette has taken focus from.
+  'queue.recallAll',
   'viewer.nextItem',
   'viewer.previousItem',
 ]);
@@ -198,13 +214,17 @@ const APP_COMMAND_GROUPS: Record<string, string> = {
   'app.invokeFront': 'Generation',
   'app.promptHistoryNext': 'Generation',
   'app.promptHistoryPrev': 'Generation',
+  'app.openWidgets': 'Layout',
+  'app.redoLayoutChange': 'Layout',
   'app.resetPanelLayout': 'Layout',
+  'app.undoLayoutChange': 'Layout',
   'app.selectCanvasTab': 'Navigation',
   'app.selectGenerateTab': 'Navigation',
   'app.selectModelsTab': 'Navigation',
   'app.selectQueueTab': 'Navigation',
   'app.selectUpscalingTab': 'Navigation',
   'app.selectWorkflowsTab': 'Navigation',
+  'app.switchWorkflowView': 'Workflows',
   'app.toggleLeftPanel': 'Layout',
   'app.togglePanels': 'Layout',
   'app.togglePreview': 'Layout',
@@ -219,12 +239,6 @@ const TITLE_KEYS: Record<string, string> = {
 const TITLE_OVERRIDES: Record<string, string> = {
   'app.promptHistoryNext': 'Next Prompt from History',
   'app.promptHistoryPrev': 'Previous Prompt from History',
-  'app.selectCanvasTab': 'Go to Canvas',
-  'app.selectGenerateTab': 'Go to Generate',
-  'app.selectModelsTab': 'Go to Models',
-  'app.selectQueueTab': 'Go to Queue',
-  'app.selectUpscalingTab': 'Go to Upscaling',
-  'app.selectWorkflowsTab': 'Go to Workflows',
 };
 
 /** Widget-scoped catalog categories: shown only while the widget type is in the layout. */
@@ -249,11 +263,20 @@ export const getEntryKeys = (
   return keys[0] ? formatHotkey(keys[0]) : undefined;
 };
 
+/** The catalog commands that open one widget. */
+export const WIDGET_OPEN_COMMANDS: Readonly<Record<string, string>> = {
+  'app.selectCanvasTab': 'canvas',
+  'app.selectGenerateTab': 'generate',
+  'app.selectQueueTab': 'queue',
+  'app.selectUpscalingTab': 'upscale',
+};
+
 export const buildCatalogCommandEntries = ({
   catalog,
   customHotkeys,
   execute,
   formatHotkey,
+  isHandled,
   presentWidgetTypeIds,
   t,
   titleOverrides,
@@ -262,12 +285,19 @@ export const buildCatalogCommandEntries = ({
   customHotkeys: CustomHotkeys;
   execute: (commandId: string) => unknown;
   formatHotkey: (key: string) => string[];
+  /** Whether a command has a handler now. */
+  isHandled?: (commandId: string) => boolean;
   presentWidgetTypeIds: ReadonlySet<string>;
   t: TFunction;
   titleOverrides?: Readonly<Record<string, string>>;
 }): PaletteEntry[] =>
   catalog
-    .filter((definition) => definition.implemented !== false && !PALETTE_HIDDEN_COMMANDS.has(definition.commandId))
+    .filter(
+      (definition) =>
+        !PALETTE_HIDDEN_COMMANDS.has(definition.commandId) &&
+        WIDGET_OPEN_COMMANDS[definition.commandId] === undefined &&
+        (isHandled?.(definition.commandId) ?? true)
+    )
     .filter((definition) => {
       const widgetGroup = WIDGET_CATEGORY_GROUPS[definition.category];
 
@@ -298,6 +328,46 @@ export const buildCatalogCommandEntries = ({
           }),
       };
     });
+
+/** One entry per widget the layout can show, so a widget removed from every rail is never lost. */
+export const buildWidgetEntries = ({
+  catalog,
+  customHotkeys,
+  formatHotkey,
+  show,
+  t,
+  widgets,
+}: {
+  catalog: readonly HotkeyDefinition[];
+  customHotkeys: CustomHotkeys;
+  formatHotkey: (key: string) => string[];
+  show: (typeId: string) => void;
+  t: TFunction;
+  widgets: ReadonlyArray<{ label: string; typeId: string }>;
+}): PaletteEntry[] =>
+  widgets.map(({ label, typeId }) => {
+    // A widget with its own open command keeps that command's id (recents survive) and advertises its key.
+    const commandId = Object.keys(WIDGET_OPEN_COMMANDS).find((id) => WIDGET_OPEN_COMMANDS[id] === typeId);
+    const group = commandId ? 'Navigation' : 'Layout';
+
+    return {
+      group,
+      groupLabel: t(`commandPalette.groups.${group.toLowerCase()}`),
+      id: commandId ?? `widget.show.${typeId}`,
+      isPersistentRecent: true,
+      keys: commandId
+        ? getEntryKeys(
+            catalog.find((definition) => definition.id === commandId),
+            customHotkeys,
+            formatHotkey
+          )
+        : undefined,
+      keywords: `${t('commandPalette.widgetKeywords')} ${typeId}`,
+      run: () => show(typeId),
+      showInEmptyState: commandId !== undefined,
+      title: t('commandPalette.showWidget', { label }),
+    };
+  });
 
 export interface SettingsEntryDeps {
   openSettingsSection: (destination: SettingsSectionId | SettingsDestination) => void;
@@ -509,10 +579,7 @@ const buildEmptyStateRows = (
   return [...rows, ...toGroupedRows(launcher)];
 };
 
-/**
- * Empty queries show recents/navigation. Otherwise rank title/keywords/down-weighted subtitle within fixed
- * sections, breaking ties by recency then title.
- */
+/** Empty queries show recents/navigation. */
 export const searchPaletteRows = (
   entries: readonly PaletteEntry[],
   query: string,
@@ -527,8 +594,7 @@ export const searchPaletteRows = (
   const trimmed = query.trim();
 
   if (trimmed.length === 0) {
-    // Stage mode lists every option before the user types; the root palette
-    // shows the curated launcher instead.
+    // Stage mode lists every option before the user types; the root palette shows the curated launcher instead.
     if (showAllOnEmpty) {
       const all = new Map<string, RankedEntry[]>();
 
@@ -607,11 +673,7 @@ export interface ProviderResultSection {
   retry: () => void;
 }
 
-/**
- * Entity sections render below local sections as each provider resolves.
- * Empty non-fetching sections drop silently in root mode; `cap` bounds root
- * mode to a teaser (depth lives behind the scope), null means uncapped.
- */
+/** Entity sections render below local sections as each provider resolves. */
 export const buildProviderSectionRows = (
   sections: readonly ProviderResultSection[],
   cap: number | null = PROVIDER_ROOT_RESULT_CAP,
@@ -676,8 +738,8 @@ export const buildScopeRows = (
   }
 
   return [
-    // Distinct id: the scope-command *group* label ("label:Search in") can
-    // render in the same list when a query fuzzy-matches those commands.
+    // Distinct id: the scope-command *group* label ("label:Search in") can render in the same list when a query
+    // fuzzy-matches those commands.
     { id: 'label:scope-rows', kind: 'label', label: t?.('commandPalette.search.in') ?? SEARCH_SCOPE_GROUP },
     ...providers.map<PaletteRow>((provider) => ({
       id: getPaletteContributionKey('scope', provider.providerKey),

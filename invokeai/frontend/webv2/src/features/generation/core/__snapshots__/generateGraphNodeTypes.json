@@ -15,7 +15,10 @@
         "img_nsfw",
         "img_watermark",
         "integer",
+        "ip_adapter",
         "l2i",
+        "lora_collection_loader",
+        "lora_selector",
         "main_model_loader",
         "noise",
         "string"
@@ -36,6 +39,8 @@
         "img_watermark",
         "integer",
         "l2i",
+        "lora_collection_loader",
+        "lora_selector",
         "main_model_loader",
         "noise",
         "string"
@@ -45,18 +50,24 @@
       "componentsFilled": {
         "diffusers": [],
         "standalone-components": [],
-        "diffusers-with-refiner": []
+        "diffusers-with-refiner": [],
+        "canvas-img2img-uncompensated": [],
+        "canvas-img2img-compensated": []
       },
       "nodeTypes": [
         "collect",
         "core_metadata",
         "denoise_latents",
+        "i2l",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "ip_adapter",
         "l2i",
+        "lora_selector",
         "noise",
         "sdxl_compel_prompt",
+        "sdxl_lora_collection_loader",
         "sdxl_model_loader",
         "sdxl_refiner_compel_prompt",
         "sdxl_refiner_model_loader",
@@ -66,15 +77,23 @@
     "sd-3": {
       "componentsFilled": {
         "diffusers": [],
-        "standalone-components": []
+        "standalone-components": [
+          "clipGEmbedModel",
+          "clipLEmbedModel",
+          "t5EncoderModel",
+          "vae"
+        ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "sd3_denoise",
         "sd3_l2i",
+        "sd3_lora_collection_loader",
         "sd3_model_loader",
         "sd3_text_encoder",
         "string"
@@ -91,19 +110,35 @@
           "clipEmbedModel",
           "t5EncoderModel",
           "vae"
+        ],
+        "canvas-fill-outpaint-masked": [
+          "clipEmbedModel",
+          "t5EncoderModel",
+          "vae"
         ]
       },
       "nodeTypes": [
         "collect",
         "core_metadata",
+        "expand_mask_with_fade",
         "flux_denoise",
+        "flux_fill",
+        "flux_ip_adapter",
+        "flux_lora_collection_loader",
         "flux_model_loader",
         "flux_text_encoder",
         "flux_vae_decode",
+        "image_mask_to_tensor",
         "img_nsfw",
         "img_watermark",
         "integer",
-        "string"
+        "invert_tensor_mask",
+        "invokeai_img_blend",
+        "lora_selector",
+        "mask_combine",
+        "string",
+        "tensor_mask_to_image",
+        "tomask"
       ]
     },
     "flux2": {
@@ -122,14 +157,45 @@
         "collect",
         "core_metadata",
         "flux2_denoise",
+        "flux2_dev_lora_collection_loader",
         "flux2_dev_model_loader",
         "flux2_dev_text_encoder",
+        "flux2_klein_lora_collection_loader",
         "flux2_klein_model_loader",
         "flux2_klein_text_encoder",
         "flux2_vae_decode",
+        "flux_kontext",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
+        "string"
+      ]
+    },
+    "flux3": {
+      "componentsFilled": {
+        "klein-diffusers": [],
+        "klein-standalone": [
+          "qwen3VLEncoderModel",
+          "vae"
+        ],
+        "klein-base-diffusers": []
+      },
+      "nodeTypes": [
+        "collect",
+        "core_metadata",
+        "flux2_vae_decode",
+        "flux3_denoise",
+        "flux3_layout_prompt",
+        "flux3_lora_collection_loader",
+        "flux3_model_loader",
+        "flux3_prompt_upsampler",
+        "flux3_text_encoder",
+        "flux_kontext",
+        "img_nsfw",
+        "img_watermark",
+        "integer",
+        "lora_selector",
         "string"
       ]
     },
@@ -159,14 +225,17 @@
         ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
         "ernie_image_denoise",
+        "ernie_image_lora_collection_loader",
         "ernie_image_model_loader",
         "ernie_image_text_encoder",
         "ernie_image_vae_decode",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "string"
       ]
     },
@@ -179,12 +248,15 @@
         ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "qwen_image_denoise",
         "qwen_image_l2i",
+        "qwen_image_lora_collection_loader",
         "qwen_image_model_loader",
         "qwen_image_text_encoder",
         "string"
@@ -204,9 +276,11 @@
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "string",
         "z_image_denoise",
         "z_image_l2i",
+        "z_image_lora_collection_loader",
         "z_image_model_loader",
         "z_image_seed_variance_enhancer",
         "z_image_text_encoder"
@@ -222,15 +296,18 @@
         ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
         "ideogram4_caption_builder",
         "ideogram4_denoise",
         "ideogram4_l2i",
+        "ideogram4_lora_collection_loader",
         "ideogram4_model_loader",
         "ideogram4_text_encoder",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "string"
       ]
     },
@@ -240,7 +317,12 @@
         "standalone-components": [
           "qwen3VLEncoderModel",
           "vae"
-        ]
+        ],
+        "standalone-gguf-encoder": [
+          "qwen3VLEncoderModel",
+          "vae"
+        ],
+        "diffusers-with-edit-references": []
       },
       "nodeTypes": [
         "collect",
@@ -249,9 +331,12 @@
         "img_watermark",
         "integer",
         "krea2_denoise",
+        "krea2_lora_collection_loader",
         "krea2_model_loader",
         "krea2_style_reference",
         "krea2_text_encoder",
+        "lora_selector",
+        "qwen_image_i2l",
         "qwen_image_l2i",
         "string"
       ]
@@ -262,15 +347,24 @@
         "standalone-components": [
           "qwen3VLEncoderModel",
           "vae"
+        ],
+        "standalone-gguf-encoder": [
+          "qwen3VLEncoderModel",
+          "vae"
         ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
+        "image",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "qwen_image_2_1_denoise",
+        "qwen_image_2_1_i2l",
         "qwen_image_2_1_l2i",
+        "qwen_image_2_1_lora_collection_loader",
         "qwen_image_2_1_model_loader",
         "qwen_image_2_1_text_encoder",
         "string"
@@ -285,13 +379,16 @@
         ]
       },
       "nodeTypes": [
+        "collect",
         "core_metadata",
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
         "string",
         "wan_denoise",
         "wan_l2i",
+        "wan_lora_collection_loader",
         "wan_model_loader",
         "wan_text_encoder"
       ]
@@ -299,6 +396,10 @@
     "anima": {
       "componentsFilled": {
         "qwen3": [
+          "qwen3EncoderModel",
+          "vae"
+        ],
+        "qwen3-gguf": [
           "qwen3EncoderModel",
           "vae"
         ],
@@ -310,7 +411,9 @@
       },
       "nodeTypes": [
         "anima_denoise",
+        "anima_ip_adapter",
         "anima_l2i",
+        "anima_lora_collection_loader",
         "anima_model_loader",
         "anima_text_encoder",
         "collect",
@@ -318,6 +421,31 @@
         "img_nsfw",
         "img_watermark",
         "integer",
+        "lora_selector",
+        "string"
+      ]
+    },
+    "moss-image": {
+      "componentsFilled": {
+        "diffusers": [],
+        "standalone-components": [
+          "qwen35EncoderModel",
+          "vae"
+        ]
+      },
+      "nodeTypes": [
+        "collect",
+        "core_metadata",
+        "flux2_vae_decode",
+        "img_nsfw",
+        "img_watermark",
+        "integer",
+        "lora_selector",
+        "moss_image_denoise",
+        "moss_image_layout_prompt",
+        "moss_image_lora_collection_loader",
+        "moss_image_model_loader",
+        "moss_image_text_encoder",
         "string"
       ]
     }
@@ -325,6 +453,7 @@
   "fieldsByNodeType": {
     "anima_denoise": {
       "inputs": [
+        "ip_adapter",
         "negative_conditioning",
         "positive_conditioning",
         "seed",
@@ -365,6 +494,31 @@
         "latents"
       ]
     },
+    "anima_ip_adapter": {
+      "inputs": [],
+      "literalInputs": {
+        "begin_step_percent": [
+          0
+        ],
+        "end_step_percent": [
+          1
+        ],
+        "image": [],
+        "ip_adapter_model": [],
+        "is_intermediate": [
+          true
+        ],
+        "strength": [
+          1
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "ip_adapter"
+      ]
+    },
     "anima_l2i": {
       "inputs": [
         "latents",
@@ -382,6 +536,25 @@
       },
       "outputs": [
         "image"
+      ]
+    },
+    "anima_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "qwen3_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "qwen3_encoder",
+        "transformer"
       ]
     },
     "anima_model_loader": {
@@ -528,6 +701,7 @@
     },
     "collect": {
       "inputs": [
+        "collection",
         "item"
       ],
       "literalInputs": {
@@ -561,6 +735,9 @@
     },
     "core_metadata": {
       "inputs": [
+        "flux3_caption",
+        "ideogram4_caption",
+        "moss_image_layout_prompt",
         "negative_prompt",
         "positive_prompt",
         "seed"
@@ -571,16 +748,26 @@
         ],
         "cfg_scale": [
           1,
+          3,
           3.5,
+          30,
           4,
           4.5,
           6,
           7
         ],
         "clip_embed_model": [],
+        "clip_g_model": [],
+        "clip_l_model": [],
         "clip_skip": [
           0
         ],
+        "color_compensation": [
+          false,
+          true
+        ],
+        "control_layers": [],
+        "controlnets": [],
         "dype_exponent": [
           1
         ],
@@ -591,24 +778,30 @@
         "dype_scale": [
           3
         ],
+        "flux3_prompt_upsampler": [],
         "generation_mode": [
           "anima_txt2img",
           "cogview4_txt2img",
           "ernie_image_txt2img",
+          "flux_outpaint",
           "flux_txt2img",
           "flux2_txt2img",
+          "flux3_txt2img",
           "ideogram4_txt2img",
           "krea2_txt2img",
+          "moss_image_txt2img",
           "qwen_image_2_1_txt2img",
           "qwen_image_txt2img",
           "sd3_txt2img",
+          "sdxl_img2img",
           "sdxl_txt2img",
           "txt2img",
           "wan_txt2img",
           "z_image_txt2img"
         ],
         "guidance": [
-          3.5
+          3.5,
+          30
         ],
         "height": [
           1024,
@@ -616,23 +809,39 @@
           768
         ],
         "hidiffusion": [
-          false
+          false,
+          true
+        ],
+        "hidiffusion_auto_ratios": [
+          false,
+          true
         ],
         "hidiffusion_raunet": [
           true
         ],
         "hidiffusion_t1_ratio": [
-          0.4
+          0,
+          null
         ],
         "hidiffusion_t2_ratio": [
-          0
+          0,
+          null
         ],
         "hidiffusion_window_attn": [
           true
         ],
         "ideogram4_color_palette": [],
+        "ideogram4_guidance_scale": [
+          null
+        ],
+        "ideogram4_mu": [
+          null
+        ],
         "ideogram4_sampler_preset": [
           "V4_QUALITY_48"
+        ],
+        "ideogram4_steps": [
+          null
         ],
         "ideogram4_unconditional_model": [],
         "is_intermediate": [
@@ -647,6 +856,9 @@
         "krea2_rebalance_weights": [
           "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0"
         ],
+        "krea2_reference_kv_cache": [
+          true
+        ],
         "krea2_seed_variance_enabled": [
           false
         ],
@@ -659,8 +871,10 @@
         "krea2_style_strength": [
           1
         ],
+        "loras": [],
         "mistral_encoder": [],
         "model": [],
+        "moss_image_uncond_skip_layers": [],
         "qwen_image_quantization": [
           "nf4",
           "none"
@@ -675,6 +889,7 @@
         "qwen3_encoder": [],
         "qwen3_source": [],
         "qwen3_vl_encoder": [],
+        "qwen3_vl_vision_tower": [],
         "rand_device": [
           "cpu"
         ],
@@ -709,6 +924,7 @@
           false
         ],
         "steps": [
+          16,
           28,
           30,
           35,
@@ -719,12 +935,22 @@
           8,
           9
         ],
+        "strength": [
+          0.6,
+          1
+        ],
+        "t2iAdapters": [],
         "t5_encoder": [],
         "use_cache": [
           true
         ],
         "vae": [],
-        "wan_component_source": [],
+        "vae_precision": [
+          "fp32"
+        ],
+        "wan_guidance_scale_low_noise": [
+          null
+        ],
         "wan_t5_encoder_model": [],
         "width": [
           1024,
@@ -753,6 +979,7 @@
     },
     "denoise_latents": {
       "inputs": [
+        "ip_adapter",
         "latents",
         "negative_conditioning",
         "noise",
@@ -773,13 +1000,24 @@
         ],
         "denoising_start": [
           0,
+          0.4,
           0.8
         ],
         "hidiffusion": [
+          false,
+          true
+        ],
+        "hidiffusion_auto_ratios": [
           false
         ],
         "hidiffusion_raunet": [
           true
+        ],
+        "hidiffusion_t1_ratio": [
+          0
+        ],
+        "hidiffusion_t2_ratio": [
+          0
         ],
         "hidiffusion_window_attn": [
           true
@@ -843,6 +1081,23 @@
         "latents"
       ]
     },
+    "ernie_image_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
     "ernie_image_model_loader": {
       "inputs": [],
       "literalInputs": {
@@ -901,9 +1156,30 @@
         "image"
       ]
     },
+    "expand_mask_with_fade": {
+      "inputs": [
+        "mask"
+      ],
+      "literalInputs": {
+        "fade_size_px": [
+          16
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "image"
+      ]
+    },
     "flux_denoise": {
       "inputs": [
         "controlnet_vae",
+        "fill_conditioning",
+        "ip_adapter",
         "positive_text_conditioning",
         "seed",
         "transformer"
@@ -925,7 +1201,8 @@
           3
         ],
         "guidance": [
-          3.5
+          3.5,
+          30
         ],
         "height": [
           1024
@@ -934,7 +1211,8 @@
           true
         ],
         "num_steps": [
-          28
+          28,
+          50
         ],
         "scheduler": [
           "euler"
@@ -948,6 +1226,90 @@
       },
       "outputs": [
         "latents"
+      ]
+    },
+    "flux_fill": {
+      "inputs": [
+        "mask"
+      ],
+      "literalInputs": {
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "fill_cond"
+      ]
+    },
+    "flux_ip_adapter": {
+      "inputs": [],
+      "literalInputs": {
+        "begin_step_percent": [
+          0
+        ],
+        "clip_vision_model": [
+          "ViT-L"
+        ],
+        "end_step_percent": [
+          1
+        ],
+        "image": [],
+        "ip_adapter_model": [],
+        "is_intermediate": [
+          true
+        ],
+        "method": [
+          "full"
+        ],
+        "use_cache": [
+          true
+        ],
+        "weight": [
+          1
+        ]
+      },
+      "outputs": [
+        "ip_adapter"
+      ]
+    },
+    "flux_kontext": {
+      "inputs": [],
+      "literalInputs": {
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "kontext_cond"
+      ]
+    },
+    "flux_lora_collection_loader": {
+      "inputs": [
+        "clip",
+        "loras",
+        "t5_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "clip",
+        "t5_encoder",
+        "transformer"
       ]
     },
     "flux_model_loader": {
@@ -1012,6 +1374,7 @@
     },
     "flux2_denoise": {
       "inputs": [
+        "kontext_conditioning",
         "positive_text_conditioning",
         "seed",
         "transformer",
@@ -1055,6 +1418,25 @@
         "latents"
       ]
     },
+    "flux2_dev_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "mistral_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "mistral_encoder",
+        "transformer"
+      ]
+    },
     "flux2_dev_model_loader": {
       "inputs": [],
       "literalInputs": {
@@ -1091,6 +1473,25 @@
       },
       "outputs": [
         "conditioning"
+      ]
+    },
+    "flux2_klein_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "qwen3_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "qwen3_encoder",
+        "transformer"
       ]
     },
     "flux2_klein_model_loader": {
@@ -1148,6 +1549,161 @@
       },
       "outputs": [
         "image"
+      ]
+    },
+    "flux3_denoise": {
+      "inputs": [
+        "kontext_conditioning",
+        "negative_conditioning",
+        "positive_conditioning",
+        "seed",
+        "transformer",
+        "vae"
+      ],
+      "literalInputs": {
+        "cfg_scale": [
+          1,
+          3.5
+        ],
+        "denoising_end": [
+          1
+        ],
+        "denoising_start": [
+          0
+        ],
+        "height": [
+          1024
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "steps": [
+          16,
+          50
+        ],
+        "use_cache": [
+          true
+        ],
+        "width": [
+          1024
+        ]
+      },
+      "outputs": [
+        "latents"
+      ]
+    },
+    "flux3_layout_prompt": {
+      "inputs": [
+        "prompt"
+      ],
+      "literalInputs": {
+        "edit_targets": [
+          true
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "value"
+      ]
+    },
+    "flux3_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
+    "flux3_model_loader": {
+      "inputs": [],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "model": [],
+        "qwen3_vl_encoder_model": [],
+        "use_cache": [
+          true
+        ],
+        "vae_model": []
+      },
+      "outputs": [
+        "qwen3_vl_encoder",
+        "transformer",
+        "vae"
+      ]
+    },
+    "flux3_prompt_upsampler": {
+      "inputs": [
+        "prompt",
+        "reference_images"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "upsampler_model": [],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "value"
+      ]
+    },
+    "flux3_text_encoder": {
+      "inputs": [
+        "prompt",
+        "qwen3_vl_encoder"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "conditioning"
+      ]
+    },
+    "i2l": {
+      "inputs": [
+        "vae"
+      ],
+      "literalInputs": {
+        "color_compensation": [
+          "None",
+          "SDXL"
+        ],
+        "fp32": [
+          true
+        ],
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "latents"
       ]
     },
     "ideogram4_caption_builder": {
@@ -1214,6 +1770,23 @@
         "image"
       ]
     },
+    "ideogram4_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
     "ideogram4_model_loader": {
       "inputs": [],
       "literalInputs": {
@@ -1250,6 +1823,40 @@
       },
       "outputs": [
         "conditioning"
+      ]
+    },
+    "image": {
+      "inputs": [],
+      "literalInputs": {
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "image"
+      ]
+    },
+    "image_mask_to_tensor": {
+      "inputs": [
+        "image"
+      ],
+      "literalInputs": {
+        "cutoff": [
+          255
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "mask"
       ]
     },
     "img_nsfw": {
@@ -1297,21 +1904,91 @@
         "value"
       ]
     },
+    "invert_tensor_mask": {
+      "inputs": [
+        "mask"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "mask"
+      ]
+    },
+    "invokeai_img_blend": {
+      "inputs": [
+        "layer_upper",
+        "mask",
+        "metadata"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "layer_base": [],
+        "use_cache": [
+          false
+        ]
+      },
+      "outputs": []
+    },
+    "ip_adapter": {
+      "inputs": [],
+      "literalInputs": {
+        "begin_step_percent": [
+          0
+        ],
+        "clip_vision_model": [
+          "ViT-H"
+        ],
+        "end_step_percent": [
+          1
+        ],
+        "image": [],
+        "ip_adapter_model": [],
+        "is_intermediate": [
+          true
+        ],
+        "method": [
+          "full"
+        ],
+        "use_cache": [
+          true
+        ],
+        "weight": [
+          1
+        ]
+      },
+      "outputs": [
+        "ip_adapter"
+      ]
+    },
     "krea2_denoise": {
       "inputs": [
+        "negative_conditioning",
         "positive_conditioning",
+        "reference_latents",
         "seed",
         "style_reference",
         "transformer"
       ],
       "literalInputs": {
         "cfg_scale": [
-          1
+          1,
+          4.5
         ],
         "height": [
           1024
         ],
         "is_intermediate": [
+          true
+        ],
+        "reference_kv_cache": [
           true
         ],
         "steps": [
@@ -1328,6 +2005,25 @@
         "latents"
       ]
     },
+    "krea2_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "qwen3_vl_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "qwen3_vl_encoder",
+        "transformer"
+      ]
+    },
     "krea2_model_loader": {
       "inputs": [],
       "literalInputs": {
@@ -1336,6 +2032,7 @@
         ],
         "model": [],
         "qwen3_vl_encoder_model": [],
+        "qwen3_vl_vision_tower_model": [],
         "use_cache": [
           true
         ],
@@ -1382,6 +2079,7 @@
         "is_intermediate": [
           true
         ],
+        "reference_images": [],
         "use_cache": [
           true
         ]
@@ -1397,9 +2095,6 @@
         "vae"
       ],
       "literalInputs": {
-        "color_compensation": [
-          "None"
-        ],
         "fp32": [
           true
         ],
@@ -1413,6 +2108,44 @@
       },
       "outputs": [
         "image"
+      ]
+    },
+    "lora_collection_loader": {
+      "inputs": [
+        "clip",
+        "loras",
+        "unet"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "clip",
+        "unet"
+      ]
+    },
+    "lora_selector": {
+      "inputs": [],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "lora": [],
+        "use_cache": [
+          true
+        ],
+        "weight": [
+          0.75,
+          1
+        ]
+      },
+      "outputs": [
+        "lora"
       ]
     },
     "main_model_loader": {
@@ -1430,6 +2163,138 @@
         "clip",
         "unet",
         "vae"
+      ]
+    },
+    "mask_combine": {
+      "inputs": [
+        "mask2"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "mask1": [],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "image"
+      ]
+    },
+    "moss_image_denoise": {
+      "inputs": [
+        "negative_conditioning",
+        "positive_conditioning",
+        "seed",
+        "transformer",
+        "vae"
+      ],
+      "literalInputs": {
+        "cfg_scale": [
+          3
+        ],
+        "denoising_end": [
+          1
+        ],
+        "denoising_start": [
+          0
+        ],
+        "height": [
+          1024
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "steps": [
+          50
+        ],
+        "uncond_skip_layers": [],
+        "use_cache": [
+          true
+        ],
+        "width": [
+          1024
+        ]
+      },
+      "outputs": [
+        "latents"
+      ]
+    },
+    "moss_image_layout_prompt": {
+      "inputs": [
+        "prompt"
+      ],
+      "literalInputs": {
+        "height": [
+          1024
+        ],
+        "is_intermediate": [
+          true
+        ],
+        "regions": [],
+        "use_cache": [
+          true
+        ],
+        "width": [
+          1024
+        ]
+      },
+      "outputs": [
+        "value"
+      ]
+    },
+    "moss_image_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
+    "moss_image_model_loader": {
+      "inputs": [],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "model": [],
+        "qwen3_5_encoder_model": [],
+        "use_cache": [
+          true
+        ],
+        "vae_model": []
+      },
+      "outputs": [
+        "qwen3_5_encoder",
+        "transformer",
+        "vae"
+      ]
+    },
+    "moss_image_text_encoder": {
+      "inputs": [
+        "prompt",
+        "qwen3_5_encoder"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "conditioning"
       ]
     },
     "noise": {
@@ -1463,13 +2328,17 @@
     },
     "qwen_image_2_1_denoise": {
       "inputs": [
+        "metadata",
+        "negative_conditioning",
         "positive_conditioning",
+        "reference_latents",
         "seed",
         "transformer"
       ],
       "literalInputs": {
         "cfg_scale": [
-          1
+          1,
+          4
         ],
         "height": [
           1024
@@ -1485,6 +2354,27 @@
         ],
         "width": [
           1024
+        ]
+      },
+      "outputs": [
+        "latents",
+        "metadata"
+      ]
+    },
+    "qwen_image_2_1_i2l": {
+      "inputs": [
+        "image",
+        "vae"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "reference": [
+          true
+        ],
+        "use_cache": [
+          true
         ]
       },
       "outputs": [
@@ -1510,6 +2400,23 @@
         "image"
       ]
     },
+    "qwen_image_2_1_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
     "qwen_image_2_1_model_loader": {
       "inputs": [],
       "literalInputs": {
@@ -1518,6 +2425,7 @@
         ],
         "model": [],
         "qwen3_vl_encoder_model": [],
+        "qwen3_vl_vision_tower_model": [],
         "use_cache": [
           true
         ],
@@ -1532,7 +2440,8 @@
     "qwen_image_2_1_text_encoder": {
       "inputs": [
         "prompt",
-        "qwen3_vl_encoder"
+        "qwen3_vl_encoder",
+        "reference_images"
       ],
       "literalInputs": {
         "is_intermediate": [
@@ -1581,6 +2490,26 @@
         "latents"
       ]
     },
+    "qwen_image_i2l": {
+      "inputs": [
+        "vae"
+      ],
+      "literalInputs": {
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "reference": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "latents"
+      ]
+    },
     "qwen_image_l2i": {
       "inputs": [
         "latents",
@@ -1598,6 +2527,25 @@
       },
       "outputs": [
         "image"
+      ]
+    },
+    "qwen_image_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "qwen_vl_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "qwen_vl_encoder",
+        "transformer"
       ]
     },
     "qwen_image_model_loader": {
@@ -1695,16 +2643,41 @@
         "image"
       ]
     },
-    "sd3_model_loader": {
-      "inputs": [],
+    "sd3_lora_collection_loader": {
+      "inputs": [
+        "clip_g",
+        "clip_l",
+        "loras",
+        "transformer"
+      ],
       "literalInputs": {
         "is_intermediate": [
           true
         ],
-        "model": [],
         "use_cache": [
           true
         ]
+      },
+      "outputs": [
+        "clip_g",
+        "clip_l",
+        "transformer"
+      ]
+    },
+    "sd3_model_loader": {
+      "inputs": [],
+      "literalInputs": {
+        "clip_g_model": [],
+        "clip_l_model": [],
+        "is_intermediate": [
+          true
+        ],
+        "model": [],
+        "t5_encoder_model": [],
+        "use_cache": [
+          true
+        ],
+        "vae_model": []
       },
       "outputs": [
         "clip_g",
@@ -1750,6 +2723,27 @@
       },
       "outputs": [
         "conditioning"
+      ]
+    },
+    "sdxl_lora_collection_loader": {
+      "inputs": [
+        "clip",
+        "clip2",
+        "loras",
+        "unet"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "clip",
+        "clip2",
+        "unet"
       ]
     },
     "sdxl_model_loader": {
@@ -1821,6 +2815,37 @@
         "value"
       ]
     },
+    "tensor_mask_to_image": {
+      "inputs": [
+        "mask"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "image"
+      ]
+    },
+    "tomask": {
+      "inputs": [],
+      "literalInputs": {
+        "image": [],
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "image"
+      ]
+    },
     "wan_denoise": {
       "inputs": [
         "negative_conditioning",
@@ -1871,10 +2896,26 @@
         "image"
       ]
     },
+    "wan_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "transformer"
+      ]
+    },
     "wan_model_loader": {
       "inputs": [],
       "literalInputs": {
-        "component_source": [],
         "is_intermediate": [
           true
         ],
@@ -1968,6 +3009,25 @@
       },
       "outputs": [
         "image"
+      ]
+    },
+    "z_image_lora_collection_loader": {
+      "inputs": [
+        "loras",
+        "qwen3_encoder",
+        "transformer"
+      ],
+      "literalInputs": {
+        "is_intermediate": [
+          true
+        ],
+        "use_cache": [
+          true
+        ]
+      },
+      "outputs": [
+        "qwen3_encoder",
+        "transformer"
       ]
     },
     "z_image_model_loader": {

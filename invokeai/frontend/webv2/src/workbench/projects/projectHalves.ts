@@ -31,6 +31,7 @@ export interface ProjectWorkspaceV4 extends Pick<
   | 'presetWorkingLayouts'
   | 'promptHistory'
   | 'settings'
+  | 'settingsLayering'
   | 'widgetGraphs'
   | 'widgetInstances'
   | 'widgetRegions'
@@ -56,6 +57,8 @@ export const PROJECT_DOCUMENT_HALVES = {
   presetWorkingLayouts: 'workspace',
   promptHistory: 'workspace',
   settings: 'workspace',
+  // Says how the workspace's settings and widget values read, so it travels with them.
+  settingsLayering: 'workspace',
   widgetGraphs: 'workspace',
   widgetInstances: 'workspace',
   widgetRegions: 'workspace',
@@ -97,6 +100,7 @@ export const splitProjectDocument = (document: ProjectDocumentV3): ProjectHalves
     ...(document.presetWorkingLayouts ? { presetWorkingLayouts: document.presetWorkingLayouts } : {}),
     promptHistory: document.promptHistory,
     settings: document.settings,
+    ...(document.settingsLayering ? { settingsLayering: document.settingsLayering } : {}),
     widgetGraphs: document.widgetGraphs,
     widgetInstances: document.widgetInstances,
     widgetRegions: document.widgetRegions,
@@ -124,9 +128,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const repeats = (ids: unknown[]): boolean => new Set(ids).size !== ids.length;
 
 /**
- * The item ids a lock or presence marker names must each name one item (SF-12): within a workflow, its nodes, its
- * edges and its form elements. Layers are already unique across a canvas document's stacks, checked as it loads.
- * Refused rather than repaired: a repair would have to guess which of two items an edit meant.
+ * The item ids a lock or presence marker names must each name one item (SF-12): within a workflow, its nodes, its edges
+ * and its form elements. Layers are already unique across a canvas document's stacks, checked as it loads. Refused
+ * rather than repaired: a repair would have to guess which of two items an edit meant.
  */
 export const findRepeatedWorkflowItem = (entries: unknown[]): string | null => {
   for (const entry of entries) {

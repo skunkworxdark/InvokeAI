@@ -34,6 +34,7 @@ describe('queue transport mappers', () => {
         user_display_name: 'Ada',
         user_email: 'ada@example.com',
         user_id: 'user-1',
+        workflow: { name: 'Portrait upscale', nodes: [] },
       })
     ).toEqual({
       batchId: 'batch-1',
@@ -59,6 +60,7 @@ describe('queue transport mappers', () => {
       userDisplayName: 'Ada',
       userEmail: 'ada@example.com',
       userId: 'user-1',
+      workflowName: 'Portrait upscale',
     });
   });
 
@@ -97,6 +99,18 @@ describe('queue transport mappers', () => {
 
   it('maps status and id-list response names at the adapter boundary', () => {
     expect(mapQueueItemIdsDTO({ item_ids: [9, 8] })).toEqual({ itemIds: [9, 8] });
+    expect(mapQueueItemIdsDTO({ item_ids: [9, 8], executing_root_item_ids: null })).toEqual({
+      itemIds: [9, 8],
+      executingRootItemIds: null,
+    });
+    expect(mapQueueItemIdsDTO({ item_ids: [9, 8], executing_root_item_ids: [] })).toEqual({
+      itemIds: [9, 8],
+      executingRootItemIds: [],
+    });
+    expect(mapQueueItemIdsDTO({ item_ids: [9, 8], executing_root_item_ids: [7] })).toEqual({
+      itemIds: [9, 8],
+      executingRootItemIds: [7],
+    });
     expect(
       mapQueueStatusDTO({
         processor: { is_processing: true, is_started: true },

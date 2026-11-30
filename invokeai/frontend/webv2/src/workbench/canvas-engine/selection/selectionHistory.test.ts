@@ -16,8 +16,6 @@ const createHarness = (options: Parameters<typeof createHistory>[0] = {}) => {
   const onChange = vi.fn();
   const selection = withSelectionHistory(
     createSelectionState({
-      // No readable pixels: boolean ops fall back to path bookkeeping, so the
-      // history is exercised through what it records rather than a traced mask.
       backend: createTestStubRasterBackend({ readbackAlpha: 0 }),
       createPath2D: (d) => ({ d }) as unknown as Path2D,
       getDocumentSize: () => DOC,
@@ -54,7 +52,7 @@ describe('withSelectionHistory', () => {
     await history.redo();
     expect(selection.bounds()).toEqual(rectBounds(10, 10, 40, 40));
     expect(selection.antsPaths()).toHaveLength(2);
-    expect(history.entries()).toEqual({ future: [], past: ['Select', 'Add to selection'] });
+    expect(history.entries()).toEqual({ evicted: 0, future: [], past: ['Select', 'Add to selection'] });
   });
 
   it('records nothing for a call that leaves the selection unchanged', () => {
@@ -97,7 +95,6 @@ describe('withSelectionHistory', () => {
     selection.selectAll(rectBounds(0, 0, 100, 100));
     expect(history.byteSize()).toBe(100 * 100);
     selection.invert(rectBounds(0, 0, 100, 100));
-    // The inverted plane is new; the select-all plane it started from was already charged.
     expect(history.byteSize()).toBe(2 * 100 * 100);
   });
 
@@ -129,6 +126,6 @@ describe('withSelectionHistory', () => {
     expect(selection.hasSelection()).toBe(false);
     finish();
     await replay;
-    expect(history.entries()).toEqual({ future: ['Slow step'], past: [] });
+    expect(history.entries()).toEqual({ evicted: 0, future: ['Slow step'], past: [] });
   });
 });

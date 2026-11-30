@@ -50,7 +50,7 @@ describe('DonationMenuItem', () => {
                 <Menu.Trigger>Open menu</Menu.Trigger>
                 <Menu.Positioner>
                   <Menu.Content>
-                    <DonationMenuItem />
+                    <DonationMenuItem separated />
                     <Menu.Item value="other">Other action</Menu.Item>
                   </Menu.Content>
                 </Menu.Positioner>
@@ -70,6 +70,7 @@ describe('DonationMenuItem', () => {
     await expect.element(link).toHaveAttribute('href', 'https://github.com/sponsors/invoke-ai');
     await expect.element(link).toHaveAttribute('target', '_blank');
     await expect.element(link).toHaveAttribute('rel', 'noreferrer');
+    expect(link.element().previousElementSibling?.getAttribute('role')).toBe('separator');
     await userEvent.keyboard('{Home}');
     await expect.element(page.getByRole('menu')).toHaveAttribute('aria-activedescendant', link.element().id);
     await expect.element(link).toHaveAttribute('data-highlighted');
@@ -96,6 +97,7 @@ describe('DonationMenuItem', () => {
         );
       }
       expect(document.querySelector('a[href="https://github.com/sponsors/invoke-ai"]')).toBeNull();
+      expect(document.querySelector('[role="separator"]')).toBeNull();
     }
   );
 });

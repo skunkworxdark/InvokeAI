@@ -1,63 +1,74 @@
 import type { CanvasNodeContract } from '@workbench/canvas-engine/api';
 
-import { useModelsSelector } from '@features/models';
-import { getDocumentIndex, getDocumentLeaves } from '@workbench/canvas-engine/api';
+import {
+  advanceMaskFillColors,
+  createControlLayer,
+  getDocumentIndex,
+  getDocumentLeaves,
+  nextControlLayerName,
+  nextMaskFillColor,
+} from '@workbench/canvas-engine/api';
 import { useCanvasEngine } from '@workbench/canvas-operations/react';
 import { setLayerGroupExpanded } from '@workbench/layerPanelState';
 import { usePreparedCommit } from '@workbench/widgets/canvas/useStructuralCommit';
 import { useActiveProjectId, useActiveProjectSelector } from '@workbench/WorkbenchContext';
-import { nextLayerName } from '@workbench/workbenchState';
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { AddLayerItemId } from './addLayerMenu';
 
 import { isAddLayerItemAvailable } from './addLayerMenu';
-import { resolveDefaultControlModelForBase } from './controlModelOptions';
+import { prepareNewRasterLayer } from './layerCommands';
 import {
-  createControlLayer,
-  createEmptyPaintLayer,
   createInpaintMaskLayer,
   createLayerId,
   createRegionalGuidanceLayer,
   createRegionalGuidanceLayerWithRefImage,
-  nextControlLayerName,
   nextGroupName,
   nextInpaintMaskName,
   nextRegionalGuidanceName,
 } from './layerOps';
+import { requestLayerProperties } from './layerPropertiesRequestStore';
 import { useSelectedModelBase } from './useSelectedModelBase';
 
-/**
- * Share guarded undoable creation across add menus and stack buttons. Insert above the selection, inside its group
- * for selected leaves.
- */
+/** Guarded undoable creation, above the selection and inside its group for selected leaves. */
 export const useAddLayer = (): ((id: AddLayerItemId) => void) => {
   const { t } = useTranslation();
   const engine = useCanvasEngine();
   const projectId = useActiveProjectId();
   const commitPrepared = usePreparedCommit(engine);
   const base = useSelectedModelBase();
-  const models = useModelsSelector((snapshot) => snapshot.models);
   const layerNames = useActiveProjectSelector(
     (project) => getDocumentIndex(project.canvas.document).nodes.map((entry) => entry.node.name),
     (left, right) => left.length === right.length && left.every((name, index) => name === right[index])
   );
-  const regionalGuidanceCount = useActiveProjectSelector(
-    (project) => getDocumentLeaves(project.canvas.document).filter((layer) => layer.type === 'regional_guidance').length
-  );
-
   return useCallback(
     (id: AddLayerItemId) => {
       if (!isAddLayerItemAvailable(id, base)) {
         return;
       }
-      const add = (label: string, node: CanvasNodeContract): void => {
-        commitPrepared(label, (model) =>
+      const add = (label: string, node: CanvasNodeContract) => {
+        const outcome = commitPrepared(label, (model) =>
           model.prepare({ aboveId: model.document.selectedLayerId, nodes: [node], type: 'insert' })
         );
+        if (outcome.status === 'committed' && (node.type === 'inpaint_mask' || node.type === 'regional_guidance')) {
+          advanceMaskFillColors(node.type);
+        }
+        return outcome;
       };
+      const document = engine?.document.getDocument();
+      const maskLayers = () => (document ? getDocumentLeaves(document) : []);
       switch (id) {
+        case 'vector': {
+          if (!engine) {
+            return;
+          }
+          const layer = engine.layers.vectorEdit.createLayer({ id: createLayerId() });
+          if (layer) {
+            add(t('widgets.layers.actions.addVectorLayer'), layer);
+          }
+          return;
+        }
         case 'group': {
           // An empty group has no stack of its own: it joins the selected node's stack, else raster.
           const groupId = createLayerId();
@@ -86,34 +97,38 @@ export const useAddLayer = (): ((id: AddLayerItemId) => void) => {
           return;
         }
         case 'raster': {
-          const layer = createEmptyPaintLayer(nextLayerName(layerNames));
-          add(t('widgets.layers.actions.addRasterLayer'), layer);
+          commitPrepared(t('widgets.layers.actions.addRasterLayer'), prepareNewRasterLayer);
           return;
         }
         case 'control': {
-          const layer = createControlLayer(
-            nextControlLayerName(layerNames),
-            undefined,
-            base,
-            resolveDefaultControlModelForBase(models, base)
-          );
-          add(t('widgets.layers.actions.addControlLayer'), layer);
+          const layer = createControlLayer({ base, id: createLayerId(), name: nextControlLayerName(layerNames) });
+          // A new control layer starts untyped: its Properties ask what it should control.
+          if (add(t('widgets.layers.actions.addControlLayer'), layer).status === 'committed') {
+            requestLayerProperties(layer.id);
+          }
           return;
         }
         case 'inpaint_mask': {
-          const layer = createInpaintMaskLayer(nextInpaintMaskName(layerNames));
+          const layer = createInpaintMaskLayer(
+            nextInpaintMaskName(layerNames),
+            undefined,
+            nextMaskFillColor('inpaint_mask', 0, maskLayers())
+          );
           add(t('widgets.layers.actions.addInpaintMask'), layer);
           return;
         }
         case 'regional_guidance': {
-          const layer = createRegionalGuidanceLayer(nextRegionalGuidanceName(layerNames), regionalGuidanceCount);
+          const layer = createRegionalGuidanceLayer(
+            nextRegionalGuidanceName(layerNames),
+            nextMaskFillColor('regional_guidance', 0, maskLayers())
+          );
           add(t('widgets.layers.actions.addRegionalGuidance'), layer);
           return;
         }
         case 'regional_reference_image': {
           const layer = createRegionalGuidanceLayerWithRefImage(
             nextRegionalGuidanceName(layerNames),
-            regionalGuidanceCount,
+            nextMaskFillColor('regional_guidance', 0, maskLayers()),
             base
           );
           add(t('widgets.layers.actions.addRegionalReferenceImage'), layer);
@@ -121,6 +136,6 @@ export const useAddLayer = (): ((id: AddLayerItemId) => void) => {
         }
       }
     },
-    [base, commitPrepared, layerNames, models, projectId, regionalGuidanceCount, t]
+    [engine, base, commitPrepared, layerNames, projectId, t]
   );
 };

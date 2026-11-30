@@ -1,12 +1,8 @@
 import type { HotkeyContext, RegisteredHotkey } from './types';
 
-import { IS_MAC_OS, isEditableHotkeyTarget, normalizeHotkeyString } from './keys';
+import { IS_MAC_OS, isEditableHotkeyTarget, isNativeControlKeyPress, normalizeHotkeyString } from './keys';
 
-/**
- * The keys a binding presses on this platform: `mod` is Cmd on macOS and Ctrl elsewhere. The runtime fires the first
- * binding a press matches, so `mod+arrowup` and `ctrl+arrowup` must resolve as one press and leave the choice to
- * scope; compared by spelling, one would shadow the other everywhere.
- */
+/** Platform keys (`mod` is Cmd or Ctrl), so `mod+x` and `ctrl+x` resolve as one press, not shadowing each other. */
 export const toPlatformHotkey = (hotkey: string, isMacOs = IS_MAC_OS): string =>
   normalizeHotkeyString(
     hotkey
@@ -58,12 +54,7 @@ export const applyCustomHotkeys = <Hotkey extends { defaultKeys: string[]; id: s
   };
 };
 
-/**
- * An open menu or listbox owns the unmodified presses inside it: arrows, Enter, Escape, Space and typeahead, Shift
- * included because it types capitals. Zag prevents the default of a typed letter but lets it bubble, and a portaled
- * popup sits outside every widget's DOM, so the press would otherwise resolve against whichever widget holds focus.
- * A Ctrl, Meta or Alt chord is never popup input and resolves as usual.
- */
+/** An open menu or listbox owns unmodified presses inside it; Zag lets typed letters bubble past portals. */
 const isPopupOwnedPress = (event: KeyboardEvent): boolean =>
   !event.ctrlKey &&
   !event.metaKey &&
@@ -90,12 +81,13 @@ export const resolveHotkey = ({
   }
 
   const pressed = toPlatformHotkey(matchedKey);
-  const isEditable = isEditableHotkeyTarget(event.target);
+  // A focused text field, radio group or slider keeps the press unless the binding opts into editable targets.
+  const isOwnedByTarget = isEditableHotkeyTarget(event.target) || isNativeControlKeyPress(event);
 
   return (
     hotkeys
-      .filter((hotkey) => hotkey.implemented !== false && hotkey.keys.some((key) => toPlatformHotkey(key) === pressed))
-      .filter((hotkey) => hotkey.allowInEditable || !isEditable)
+      .filter((hotkey) => hotkey.keys.some((key) => toPlatformHotkey(key) === pressed))
+      .filter((hotkey) => hotkey.allowInEditable || !isOwnedByTarget)
       .filter((hotkey) => isClaimedTarget(hotkey, event.target))
       .filter((hotkey) => hotkey.allowInModal || !context.isModalPresent)
       .map((hotkey) => ({ hotkey, priority: getScopePriority(hotkey, context) }))

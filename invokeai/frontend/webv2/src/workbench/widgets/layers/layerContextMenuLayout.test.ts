@@ -4,6 +4,7 @@ import type {
   CanvasRasterLayerContractV2,
 } from '@workbench/canvas-engine/contracts';
 
+import { createControlLayer } from '@workbench/canvas-engine/api';
 import { stacksFrom } from '@workbench/canvas-engine/document-model/documentFixtures.testStub';
 import { describe, expect, it } from 'vitest';
 
@@ -15,12 +16,7 @@ import {
   getLayerContextMenuRenderEntries,
   type LayerContextMenuSection,
 } from './layerContextMenuLayout';
-import {
-  createControlLayer,
-  createEmptyPaintLayer,
-  createInpaintMaskLayer,
-  createRegionalGuidanceLayer,
-} from './layerOps';
+import { createEmptyPaintLayer, createInpaintMaskLayer, createRegionalGuidanceLayer } from './layerOps';
 
 const paintLayer = (id: string, patch: Partial<CanvasRasterLayerContractV2> = {}): CanvasLayerContract => ({
   ...createEmptyPaintLayer(id, id),
@@ -47,11 +43,14 @@ const actionsFor = (layer: CanvasLayerContract, layers: readonly CanvasLayerCont
     hasEngine: true,
     hasSupportedContent: true,
     hasWorkflowBindings: true,
-    interactionLocked: false,
+    operationLocked: false,
     selectedIds: [layer.id],
     canGroupSelection: true,
     canDeleteSelection: true,
+    canDuplicateSelection: true,
+    mergeMasksEligibility: 'eligible',
     canMergeSelection: true,
+    canRemoveFromGroup: true,
     layer,
     modelBase: null,
   });
@@ -85,14 +84,17 @@ describe('getLayerContextMenuLayout', () => {
       {
         id: 'primary',
         items: [
+          'open-properties',
           'transform',
           'rename',
           'fit-to-bbox',
+          'flip(flip-horizontal,flip-vertical)',
           'add-adjustment(add-brightness-contrast,add-exposure,add-levels,add-curves,add-hsl,add-hue,add-invert,add-texture,add-clarity,add-dehaze,add-noise-adjustment)',
           'add-regenerate-region',
           'filter',
           'select-object',
           'run-workflow',
+          'use-as-control-layer',
         ],
         presentation: 'list',
       },
@@ -101,7 +103,7 @@ describe('getLayerContextMenuLayout', () => {
         items: [
           'merge-down',
           'boolean(intersect,cutout,cutaway,exclude)',
-          'copy-to(copy-to-clipboard,copy-to-control,copy-to-inpaint-mask,copy-to-regional-guidance)',
+          'copy-to(copy-to-clipboard,copy-to-inpaint-mask,copy-to-regional-guidance)',
           'convert-to(convert-to-control,convert-to-inpaint-mask,convert-to-regional-guidance)',
         ],
         presentation: 'list',
@@ -123,33 +125,51 @@ describe('getLayerContextMenuLayout', () => {
 
   it('keeps the primary section lean now the panes own the per-type additions', () => {
     const inpaint = createInpaintMaskLayer('Mask', 'mask');
-    const regional = createRegionalGuidanceLayer('Region', 0, 'region');
+    const regional = createRegionalGuidanceLayer('Region', undefined, 'region');
 
     expect(summarize(inpaint)[1]).toEqual({
       id: 'primary',
-      items: ['rename', 'fit-to-bbox', 'add-noise', 'add-denoise-limit', 'extract-masked-area'],
+      items: [
+        'open-properties',
+        'transform',
+        'rename',
+        'fit-to-bbox',
+        'flip(flip-horizontal,flip-vertical)',
+        'add-noise',
+        'add-denoise-limit',
+        'extract-masked-area',
+      ],
       presentation: 'list',
     });
     expect(summarize(regional)[1]).toEqual({
       id: 'primary',
-      items: ['rename', 'fit-to-bbox', 'regional-auto-negative', 'add-reference-image'],
+      items: [
+        'open-properties',
+        'transform',
+        'rename',
+        'fit-to-bbox',
+        'flip(flip-horizontal,flip-vertical)',
+        'regional-auto-negative',
+        'add-reference-image',
+      ],
       presentation: 'list',
     });
   });
 
-  it('places control filter and transparency actions before conversion operations', () => {
+  it('places control transparency before conversion operations, with no Filter', () => {
     const control = {
-      ...createControlLayer('Control', 'control'),
+      ...createControlLayer({ id: 'control', name: 'Control' }),
       source: { image: { height: 10, imageName: 'control-image', width: 10 }, type: 'image' as const },
     };
 
     expect(summarize(control)[1]).toEqual({
       id: 'primary',
       items: [
+        'open-properties',
         'transform',
         'rename',
         'fit-to-bbox',
-        'filter',
+        'flip(flip-horizontal,flip-vertical)',
         'select-object',
         'run-workflow',
         'control-transparency-effect',

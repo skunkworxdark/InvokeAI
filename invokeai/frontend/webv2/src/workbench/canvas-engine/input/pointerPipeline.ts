@@ -1,91 +1,79 @@
-/**
- * Normalizes DOM events into tool input with capture, coalesced samples and default mouse pressure 0.5. Middle
- * mouse pans independently. Space, Alt and held C temporarily select view, picker and bbox; release restores the
- * tool, while quick C selects bbox persistently. Temporary switches preserve sessions and are blocked mid-gesture.
- * Escape/pointercancel cancel; extra buttons are ignored mid-gesture. Enter acts only while the keyboard root owns
- * focus. Hold keys and the Escape ladder also act after a control was merely clicked, but never over an editable
- * field, a keyboard-navigated control, an open overlay or beneath a modal dialog. Key releases are always observed and
- * never consumed. DOM access is injected.
- */
+/** Normalizes DOM events into tool input; Space, Alt and held C pick temporary tools, blocked mid-gesture.
+ Keys never act over editable fields, keyboard-navigated controls, open overlays or modal dialogs. */
 
+import type { CanvasKeyOwner } from '@workbench/canvas-engine/capabilities';
 import type { Tool, ToolContext } from '@workbench/canvas-engine/tools/tool';
 import type { PointerInput, ToolId, Vec2 } from '@workbench/canvas-engine/types';
 import type { Viewport } from '@workbench/canvas-engine/viewport';
 
 import { isModalPresent } from '@platform/ui/modalPresence';
 
-/** The tool id temporarily activated while alt is held (ships in Task P2.4). */
 const ALT_TEMP_TOOL: ToolId = 'colorPicker';
-/** The tool id temporarily activated while space is held. */
 const SPACE_TEMP_TOOL: ToolId = 'view';
-/** The tool id temporarily activated while the bbox key is held. */
 const BBOX_TEMP_TOOL: ToolId = 'bbox';
-/** Key-up before this threshold keeps the bbox tool selected, preserving the old tap behavior. */
 const BBOX_QUICK_TAP_MS = 180;
+/** Tool pressure for a pointer that reports none: a mouse, and any pointer while it hovers (the DOM reports 0). */
+const UNREPORTED_PRESSURE = 0.5;
 
-/** Dependencies injected by the engine. */
 export interface PointerPipelineDeps {
   viewport: Viewport;
-  /** The element that owns pointer capture and defines the coordinate rect. */
   getInputElement(): (HTMLElement & Partial<Pick<HTMLElement, 'setPointerCapture' | 'releasePointerCapture'>>) | null;
-  /** The focusable element whose focus gives the canvas its session keys. */
   getKeyboardRoot(): Pick<HTMLElement, 'contains'> | null;
+  /** Absent, focus alone decides, and a control the pointer last clicked lends its keys like a companion. */
+  getKeyOwnerResolver?(): ((event: KeyboardEvent) => CanvasKeyOwner) | null;
   getActiveTool(): Tool | undefined;
   getActiveToolId(): ToolId;
   getToolContext(): ToolContext;
-  /**
-   * Temporary modifier switches and restores preserve tool sessions; see {@link beginTempTool} and {@link
-   * endTempTool}.
-   */
   setTool(id: ToolId, opts?: { temporary?: boolean }): void;
   hasTool(id: ToolId): boolean;
   updateCursor(): void;
-  /**
-   * Optional Escape handler after gesture cancellation, skipped in editable fields. `gestureWasActive` allows
-   * session teardown while preserving committed selection.
-   */
+  /** `gestureWasActive` allows session teardown while preserving committed selection. */
   handleEscape?(opts: { gestureWasActive: boolean }): void;
-  /**
-   * Optional primary-press hook before gesture activation. True consumes the press to commit a modal text session
-   * without capture or tool routing, avoiding mid-gesture commit guards.
-   */
+  /** True consumes the press to commit a modal text session, avoiding mid-gesture commit guards. */
   maybeCommitModalSession?(): boolean;
-  /** True while an undo/redo replays; primary presses start no gesture then (panning stays available). */
+  /** Primary presses start no gesture then; panning stays available. */
   isReplaying(): boolean;
+  /** Middle-button pans do not count. */
+  onGestureChange?(active: boolean): void;
+  /** Absent means focused. Unfocused, a pointer event's modifiers miss Control presses the page cannot see. */
+  hasFocus?(): boolean;
 }
 
-/** The pipeline handle: DOM handlers plus lifecycle reset. */
+/** Whether the physical Control key is down, as far as the pipeline has seen. */
+export type ControlKeyState = 'down' | 'up' | 'unknown';
+
 export interface PointerPipeline {
   onPointerDown(event: PointerEvent): void;
   onPointerMove(event: PointerEvent): void;
   onPointerUp(event: PointerEvent): void;
   onPointerCancel(event: PointerEvent): void;
-  onPointerEnter(): void;
+  /** An Alt still held consumes a pending Alt hold. */
+  onPointerEnter(event?: Pick<PointerEvent, 'altKey'>): void;
   onPointerLeave(): void;
   onKeyDown(event: KeyboardEvent): void;
   onKeyUp(event: KeyboardEvent): void;
-  /** Window focus moves; records whether focus arrived by pointer, which decides hold-key ownership. */
+  /** Capture-phase window key events, so a handler that stops propagation cannot hide Control. */
+  onKeyCapture(event: KeyboardEvent): void;
+  /** A Control press or release made while the window was away went unseen. */
+  onWindowFocus(): void;
+  /** A wheel event without Control shows the key up; one with it may be a pinch, which says nothing. */
+  onWheelWithoutControl(): void;
+  /** Records whether focus arrived by pointer, which decides hold-key ownership. */
   onFocusIn(event: FocusEvent): void;
-  /** Primary gesture state blocks undo/redo from injecting pixels during live strokes. */
   isGestureActive(): boolean;
-  /**
-   * Where the pointer last moved over the canvas, in CSS pixels, including moves a middle-button pan consumes; null
-   * once it left (outside a gesture) or the pipeline reset.
-   */
+  /** CSS pixels, including middle-pan moves; null once it left outside a gesture. */
   hoverPoint(): Vec2 | null;
-  /**
-   * Cancels capture/tool state and refreshes the cursor. Used on document replacement so a later release cannot
-   * commit stale drag state; idle calls do nothing.
-   */
+  /** `unknown` until a key or a focused pointer or plain wheel event shows it, and again once focus may have moved. */
+  controlKeyState(): ControlKeyState;
+  /** Re-delivers a hover move after the view moved under a still pointer; skipped mid-gesture. */
+  refreshHover(): void;
+  /** Used on document replacement so a later release cannot commit stale drag state. */
   cancelActiveGesture(): void;
-  /**
-   * Before a genuine tool switch, cancels through the outgoing tool and ends any held temporary tool, so the switch
-   * leaves the tool the user was really on and a later key release restores nothing.
-   */
+  /** Ends any held temporary tool, so a later key release restores nothing. */
   endForToolSwitch(): void;
-  /** Replaces a matching tool id that a currently-held temporary tool would restore on release. */
   replaceTemporaryRestoreTool(current: ToolId, replacement: ToolId): void;
-  /** Clears hover/gesture/temp-tool state, cancelling any in-flight gesture (called on detach/blur). */
+  /** Null without a held temporary tool. */
+  heldRestoreToolId(): ToolId | null;
   reset(): void;
 }
 
@@ -96,10 +84,7 @@ const isAltKey = (event: KeyboardEvent): boolean => event.code === 'AltLeft' || 
 const isBboxKey = (event: KeyboardEvent): boolean =>
   event.code === 'KeyC' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
 
-/**
- * Editable targets retain their keys instead of activating temporary tools. Duck typing keeps this safe without
- * HTMLElement globals.
- */
+/** Duck typing avoids HTMLElement globals. */
 const isEditableTarget = (target: EventTarget | null): boolean => {
   const el = target as { tagName?: unknown; isContentEditable?: unknown } | null;
   if (!el) {
@@ -109,7 +94,6 @@ const isEditableTarget = (target: EventTarget | null): boolean => {
   return tagName === 'INPUT' || tagName === 'TEXTAREA' || el.isContentEditable === true;
 };
 
-/** Controls whose own keyboard activation must win over canvas session keys. */
 const INTERACTIVE_SELECTOR = [
   'a[href]',
   'button',
@@ -138,7 +122,6 @@ const INTERACTIVE_SELECTOR = [
   ].map((role) => `[role="${role}"]`),
 ].join(', ');
 
-/** Open layers whose focused content keeps its own keys. */
 const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
 
 type KeyTarget = {
@@ -147,7 +130,7 @@ type KeyTarget = {
   matches?: (selector: string) => boolean;
 } | null;
 
-// Chromium turns `:focus-visible` on for the focused element at any keydown, so how focus arrived is read on arrival.
+// Chromium turns `:focus-visible` on at any keydown, so how focus arrived is read on arrival.
 const arrivedByPointer = (target: EventTarget | null): boolean => {
   const el = target as KeyTarget;
   return typeof el?.matches === 'function' && !el.matches(':focus-visible');
@@ -158,23 +141,21 @@ const isInteractiveTarget = (target: EventTarget | null): boolean => {
   return isEditableTarget(target) || (typeof el?.closest === 'function' && el.closest(INTERACTIVE_SELECTOR) !== null);
 };
 
-/** A document root target means no control holds focus, so the canvas may take the key. */
 const isDocumentRootTarget = (target: EventTarget | null): boolean => {
   const tagName = (target as KeyTarget)?.tagName;
   return !target || tagName === 'BODY' || tagName === 'HTML';
 };
 
-/** Creates a pointer pipeline bound to the engine's injected deps. */
 export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipeline => {
   let hovered = false;
   let hoverPoint: Vec2 | null = null;
-  // Primary-button paint/drag gesture in progress.
+  let controlKey: ControlKeyState = 'unknown';
+  // The last move a tool received, so a hover refresh keeps its pointer type and modifiers.
+  let lastToolMove: PointerInput | null = null;
   let gestureActive = false;
   let activePointerId: number | null = null;
-  // Middle-mouse pan.
   let middlePanning = false;
   let middleLast: Vec2 | null = null;
-  // Temporary modifier-hold tool.
   let tempHold: 'space' | 'alt' | 'bbox' | null = null;
   let priorToolId: ToolId = deps.getActiveToolId();
   let tempSwitched = false;
@@ -183,18 +164,28 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
   let bboxTapTimer: ReturnType<typeof setTimeout> | null = null;
   // A cancelled gesture's pointer keeps reporting pressed moves; they reach a tool only as hover until release.
   let cancelledPointerId: number | null = null;
-  // The control focus last landed on by pointer; keyboard navigation (`:focus-visible` on arrival) clears it.
-  // Held weakly: a focused row may be removed (virtualized) without another focusin.
+  // Weak: a focused row may be removed (virtualized) without another focusin.
   let pointerFocused: WeakRef<EventTarget> | null = null;
+  // Alt pressed away from the canvas: the next hover or press with Alt still held begins the picker hold.
+  let altPending = false;
+  // This pipeline acted on the Alt now down, so its release is prevented too.
+  let altClaimed = false;
 
-  /**
-   * Reads the input element's viewport offset. Hoisted out of
-   * {@link buildPointerInput} so a coalesced batch pays for one layout read
-   * instead of one per sample — the whole batch comes from a single event, so
-   * the element cannot have moved between its samples.
-   */
+  /** One layout read per coalesced batch; the element cannot move between a single event's samples. */
   const inputOrigin = (): { left: number; top: number } =>
     deps.getInputElement()?.getBoundingClientRect() ?? { left: 0, top: 0 };
+
+  const observeControlUp = (): void => {
+    controlKey = deps.hasFocus?.() === false ? 'unknown' : 'up';
+  };
+
+  const observePointerControl = (event: PointerEvent): void => {
+    if (event.ctrlKey) {
+      controlKey = 'down';
+    } else {
+      observeControlUp();
+    }
+  };
 
   const buildPointerInput = (event: PointerEvent, origin = inputOrigin()): PointerInput => {
     const screenPoint: Vec2 = { x: event.clientX - origin.left, y: event.clientY - origin.top };
@@ -203,7 +194,7 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       documentPoint: deps.viewport.screenToDocument(screenPoint),
       modifiers: { alt: event.altKey, ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey },
       pointerType: toPointerType(event.pointerType),
-      pressure: event.pressure > 0 ? event.pressure : 0.5,
+      pressure: event.pressure > 0 ? event.pressure : UNREPORTED_PRESSURE,
       screenPoint,
       timeStamp: event.timeStamp,
     };
@@ -217,33 +208,53 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
     return [buildPointerInput(event, origin)];
   };
 
-  /**
-   * Enter belongs to the canvas only when focus is on its keyboard root (or nowhere), no control claims it and no modal
-   * dialog is open: focus can rest on the document body beneath one.
-   */
-  const ownsKeyboard = (event: KeyboardEvent): boolean => {
-    if (event.defaultPrevented || isModalPresent(event) || isInteractiveTarget(event.target)) {
-      return false;
+  const focusOnSurface = (event: KeyboardEvent): boolean =>
+    !isInteractiveTarget(event.target) &&
+    (isDocumentRootTarget(event.target) || deps.getKeyboardRoot()?.contains(event.target as Node) === true);
+
+  /** Null when refused outright; focus can rest on the body beneath a modal dialog. */
+  const keyOwner = (event: KeyboardEvent): CanvasKeyOwner | null => {
+    const target = event.target as KeyTarget;
+    if (
+      event.defaultPrevented ||
+      isModalPresent(event) ||
+      isEditableTarget(event.target) ||
+      target?.closest?.(OVERLAY_SELECTOR)
+    ) {
+      return null;
     }
-    return isDocumentRootTarget(event.target) || deps.getKeyboardRoot()?.contains(event.target as Node) === true;
+    const clicked = event.target !== null && event.target === pointerFocused?.deref();
+    if (isInteractiveTarget(event.target) && !clicked) {
+      return null;
+    }
+    const resolve = deps.getKeyOwnerResolver?.();
+    if (resolve) {
+      return resolve(event);
+    }
+    if (focusOnSurface(event)) {
+      return 'surface';
+    }
+    return clicked ? 'companion' : null;
   };
 
-  /**
-   * Hold keys and Escape also reach the canvas after a pointer click left focus on a control (a tool button, a layer
-   * row), but not over an editable field, a control reached by keyboard or an open overlay.
-   */
-  const ownsCanvasKey = (event: KeyboardEvent): boolean => {
-    if (event.defaultPrevented || isModalPresent(event) || isEditableTarget(event.target)) {
-      return false;
+  const ownsEnter = (event: KeyboardEvent): boolean => focusOnSurface(event) && keyOwner(event) === 'surface';
+
+  const ownsSessionKey = (event: KeyboardEvent): boolean => {
+    const owner = keyOwner(event);
+    return owner === 'surface' || owner === 'companion';
+  };
+
+  /** Pointer-led: any owner while the canvas is hovered, otherwise only the surface. */
+  const holdOwner = (event: KeyboardEvent): CanvasKeyOwner | null => {
+    const owner = keyOwner(event);
+    return owner !== null && (hovered || owner === 'surface') ? owner : null;
+  };
+
+  const setGestureActive = (active: boolean): void => {
+    if (gestureActive !== active) {
+      gestureActive = active;
+      deps.onGestureChange?.(active);
     }
-    if (ownsKeyboard(event)) {
-      return true;
-    }
-    return (
-      event.target !== null &&
-      event.target === pointerFocused?.deref() &&
-      !(event.target as KeyTarget)?.closest?.(OVERLAY_SELECTOR)
-    );
   };
 
   const releaseCapture = (pointerId: number): void => {
@@ -254,7 +265,7 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
     if (!gestureActive) {
       return;
     }
-    gestureActive = false;
+    setGestureActive(false);
     if (activePointerId !== null) {
       releaseCapture(activePointerId);
       cancelledPointerId = activePointerId;
@@ -368,35 +379,44 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       cancelGesture();
     },
     endForToolSwitch: () => {
+      altPending = false;
       cancelGesture();
       if (tempHold) {
         endTempTool();
       }
     },
+    onKeyCapture: (event) => {
+      // Browsers may still report ctrlKey on the Control key's own release.
+      const released = event.type === 'keyup' && event.key === 'Control';
+      controlKey = !released && (event.key === 'Control' || event.ctrlKey) ? 'down' : 'up';
+    },
     onKeyDown: (event) => {
       if (event.key === 'Escape') {
-        // Cancel the gesture before the engine Escape ladder. Editable fields keep Escape; gesture-consuming
-        // Escape may cancel a session but must preserve committed selection.
         const gestureWasActive = gestureActive;
         cancelGesture();
-        if (ownsCanvasKey(event)) {
+        if (ownsSessionKey(event)) {
           deps.handleEscape?.({ gestureWasActive });
         }
         return;
       }
-      // Editable fields own temporary-tool and Enter keys.
       if (isEditableTarget(event.target)) {
         return;
       }
       if (event.key === 'Enter') {
-        // Enter applies a session-bearing tool's edit (transform). No-op otherwise.
-        if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && ownsKeyboard(event)) {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && ownsEnter(event)) {
           deps.getActiveTool()?.onKeyCommand?.(deps.getToolContext(), 'apply');
         }
         return;
       }
       if (event.code === 'Space' && !event.repeat) {
-        if (event.ctrlKey || event.metaKey || event.altKey || !ownsCanvasKey(event)) {
+        if (event.ctrlKey || event.metaKey || holdOwner(event) === null) {
+          return;
+        }
+        if (deps.getActiveTool()?.onModifierKey?.(deps.getToolContext(), 'Space', true)) {
+          event.preventDefault();
+          return;
+        }
+        if (event.altKey) {
           return;
         }
         beginTempTool('space', SPACE_TEMP_TOOL);
@@ -406,32 +426,63 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
         return;
       }
       if (isAltKey(event) && !event.repeat) {
-        if (!deps.getActiveTool()?.usesAltKey && ownsCanvasKey(event)) {
+        if (holdOwner(event) === null) {
+          return;
+        }
+        // Firefox and Windows activate the menu bar on a lone Alt unless both press and release are prevented.
+        event.preventDefault();
+        altClaimed = true;
+        if (deps.getActiveTool()?.onModifierKey?.(deps.getToolContext(), 'Alt', true)) {
+          return;
+        }
+        // A tool that reads Alt as a gesture modifier keeps it; pointer events still carry `altKey`.
+        if (deps.getActiveTool()?.usesAltKey) {
+          return;
+        }
+        if (hovered) {
           beginTempTool('alt', ALT_TEMP_TOOL);
+        } else if (!tempHold && !gestureActive) {
+          altPending = true;
         }
         return;
       }
-      if (isBboxKey(event) && !event.repeat && ownsCanvasKey(event)) {
+      if (isBboxKey(event) && !event.repeat && ownsSessionKey(event)) {
         beginBboxTempTool();
       }
+      if (event.key === 'Shift' && holdOwner(event) !== null) {
+        deps.getActiveTool()?.onModifierKey?.(deps.getToolContext(), 'Shift', true);
+      }
     },
+    controlKeyState: () => controlKey,
+    heldRestoreToolId: () => (tempHold && tempSwitched ? priorToolId : null),
     hoverPoint: () => hoverPoint,
     isGestureActive: () => gestureActive,
     onFocusIn: (event) => {
       pointerFocused = event.target && arrivedByPointer(event.target) ? new WeakRef(event.target) : null;
     },
     onKeyUp: (event) => {
+      const modifier =
+        event.code === 'Space' ? 'Space' : isAltKey(event) ? 'Alt' : event.key === 'Shift' ? 'Shift' : null;
+      if (modifier) {
+        deps.getActiveTool()?.onModifierKey?.(deps.getToolContext(), modifier, false);
+      }
       if (event.code === 'Space' && tempHold === 'space') {
         releaseTempTool();
-      } else if (isAltKey(event) && tempHold === 'alt') {
-        releaseTempTool();
+      } else if (isAltKey(event)) {
+        altPending = false;
+        if (altClaimed) {
+          altClaimed = false;
+          event.preventDefault();
+        }
+        if (tempHold === 'alt') {
+          releaseTempTool();
+        }
       } else if (isBboxKey(event) && tempHold === 'bbox') {
         releaseBboxTempTool();
       }
     },
     onPointerCancel: (event) => {
-      // Ignore cancel events from a pointer other than the one driving the active gesture/pan
-      // (pointer capture on the active pointer does not suppress other pointers' events).
+      // Pointer capture does not suppress other pointers' events.
       if (activePointerId !== null && event.pointerId !== activePointerId) {
         return;
       }
@@ -442,11 +493,10 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
         activePointerId = null;
         return;
       }
-      // `cancelGesture` releases the captured pointer itself.
       cancelGesture();
     },
     onPointerDown: (event) => {
-      // Ignore extra/secondary buttons pressed during an active gesture or pan.
+      observePointerControl(event);
       if (gestureActive || middlePanning) {
         return;
       }
@@ -466,8 +516,13 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
         return;
       }
       cancelledPointerId = null;
-      // Commit and consume modal text presses before gesture activation; prevent default focus/selection after
-      // closing the session.
+      if (altPending) {
+        altPending = false;
+        hovered = true;
+        if (event.altKey) {
+          beginTempTool('alt', ALT_TEMP_TOOL);
+        }
+      }
       if (deps.maybeCommitModalSession?.()) {
         event.preventDefault();
         return;
@@ -475,13 +530,19 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       markBboxHold();
       el?.setPointerCapture?.(event.pointerId);
       activePointerId = event.pointerId;
-      gestureActive = true;
+      setGestureActive(true);
       event.preventDefault();
       deps.getActiveTool()?.onPointerDown?.(deps.getToolContext(), buildPointerInput(event));
       deps.updateCursor();
     },
-    onPointerEnter: () => {
+    onPointerEnter: (event) => {
       hovered = true;
+      if (altPending) {
+        altPending = false;
+        if (event?.altKey) {
+          beginTempTool('alt', ALT_TEMP_TOOL);
+        }
+      }
     },
     onPointerLeave: () => {
       hovered = false;
@@ -490,10 +551,10 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       }
     },
     onPointerMove: (event) => {
-      // Ignore move events from a pointer other than the one driving the active gesture/pan.
       if (activePointerId !== null && event.pointerId !== activePointerId) {
         return;
       }
+      observePointerControl(event);
       const origin = inputOrigin();
       hoverPoint = { x: event.clientX - origin.left, y: event.clientY - origin.top };
       if (middlePanning && middleLast) {
@@ -502,8 +563,6 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
         middleLast = screenPoint;
         return;
       }
-      // A cancelled gesture's pointer stays pressed until release; its moves reach the tool only as hover, so the
-      // cursor keeps tracking but nothing resumes the gesture.
       const cancelledPress = cancelledPointerId === event.pointerId && event.buttons !== 0;
       if (cancelledPointerId === event.pointerId && !cancelledPress) {
         cancelledPointerId = null;
@@ -515,10 +574,10 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       if (!last) {
         return;
       }
+      lastToolMove = last;
       deps.getActiveTool()?.onPointerMove?.(deps.getToolContext(), last, batch);
     },
     onPointerUp: (event) => {
-      // Ignore up events from a pointer other than the one driving the active gesture/pan.
       if (activePointerId !== null && event.pointerId !== activePointerId) {
         return;
       }
@@ -535,7 +594,7 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
       if (!gestureActive) {
         return;
       }
-      gestureActive = false;
+      setGestureActive(false);
       activePointerId = null;
       deps.getActiveTool()?.onPointerUp?.(deps.getToolContext(), buildPointerInput(event));
       deps.updateCursor();
@@ -543,20 +602,46 @@ export const createPointerPipeline = (deps: PointerPipelineDeps): PointerPipelin
         endTempTool();
       }
     },
+    onWheelWithoutControl: observeControlUp,
+    onWindowFocus: () => {
+      controlKey = 'unknown';
+    },
     replaceTemporaryRestoreTool: (current, replacement) => {
       if (tempHold && priorToolId === current) {
         priorToolId = replacement;
       }
     },
+    refreshHover: () => {
+      if (!hovered || !hoverPoint || !lastToolMove || gestureActive || middlePanning) {
+        return;
+      }
+      const input: PointerInput = {
+        ...lastToolMove,
+        buttons: 0,
+        documentPoint: deps.viewport.screenToDocument(hoverPoint),
+        pressure: UNREPORTED_PRESSURE,
+        screenPoint: hoverPoint,
+      };
+      deps.getActiveTool()?.onPointerMove?.(deps.getToolContext(), input, [input]);
+    },
     reset: () => {
-      // Cancel through the tool that owns the gesture before a held temporary tool is restored.
       cancelGesture();
       if (tempHold) {
         endTempTool();
       }
       clearBboxTapTimer();
+      // Tool-owned holds can outlive a press (polygon drafts) and miss keyup while the window is unfocused.
+      const tool = deps.getActiveTool();
+      const ctx = deps.getToolContext();
+      for (const modifier of ['Space', 'Alt', 'Shift'] as const) {
+        tool?.onModifierKey?.(ctx, modifier, false);
+      }
+      altPending = false;
+      altClaimed = false;
       hovered = false;
       hoverPoint = null;
+      lastToolMove = null;
+      controlKey = 'unknown';
       gestureActive = false;
       activePointerId = null;
       cancelledPointerId = null;

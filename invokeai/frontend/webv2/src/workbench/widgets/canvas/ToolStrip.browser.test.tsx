@@ -15,10 +15,8 @@ import { initReactI18next } from 'react-i18next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 
-/** The hotkeys the Canvas widget registered, as the workbench provides them; none unless a test installs some. */
 const workbench = vi.hoisted(() => ({ extensions: null as ExtensionRegistry | null }));
 
-// Saving the remap below would otherwise sync to a backend the browser tests do not run.
 vi.mock('@workbench/projects/api', async (importOriginal) => ({
   ...(await importOriginal<typeof projectsApi>()),
   setClientStateValue: async () => {},
@@ -36,7 +34,6 @@ import { ToolStrip } from './ToolStrip';
 
 type StripEngine = ComponentProps<typeof ToolStrip>['engine'];
 
-/** A live interaction-store double: real get/set/subscribe so the strip re-renders on changes. */
 const createFakeEngine = () => {
   const values = new Map<string, unknown>([
     ['activeTool', 'view'],
@@ -117,7 +114,7 @@ describe('tool strip family slots', () => {
     root = null;
   });
 
-  const renderStrip = async (props: Partial<ComponentProps<typeof ToolStrip>> = {}) => {
+  const renderStrip = async () => {
     const fake = createFakeEngine();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -125,7 +122,7 @@ describe('tool strip family slots', () => {
     await act(() => {
       root?.render(
         <ChakraProvider value={system}>
-          <ToolStrip engine={fake.engine} {...props} />
+          <ToolStrip engine={fake.engine} />
         </ChakraProvider>
       );
     });
@@ -140,7 +137,6 @@ describe('tool strip family slots', () => {
       slot.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     });
     await expect.element(menu()).toBeVisible();
-    // The menu takes focus once it has registered its dismiss handlers.
     await expect.poll(() => document.activeElement?.getAttribute('role')).toBe('menu');
   };
 
@@ -177,8 +173,6 @@ describe('tool strip family slots', () => {
     await expect.element(menu()).toBeVisible();
     expect(shape.getAttribute('aria-expanded')).toBe('true');
 
-    // Pointer capture routes the moves and the release to the button; the
-    // coordinates say which entry they are over.
     const triangle = (await entry('Triangle').element()) as HTMLElement;
     const over = centre(triangle);
     await act(() => {
@@ -237,7 +231,6 @@ describe('tool strip family slots', () => {
       item.textContent?.trim()
     );
     expect(names).toEqual(['Rectangle', 'Ellipse', 'Triangle', 'Star', 'Polygon', 'Freehand']);
-    // Opens rightward, clear of the strip, starting level with the slot.
     const content = (await menu().element()) as HTMLElement;
     const strip = (await page.getByRole('toolbar').element()) as HTMLElement;
     await expect
@@ -252,7 +245,6 @@ describe('tool strip family slots', () => {
     expect(fake.shapeKind).toBe('ellipse');
     await expect.element(menu()).not.toBeInTheDocument();
 
-    // The slot now stands for the ellipse: reopen and the check moved with it.
     await openByContextMenu(shape);
     await expect.element(entry('Ellipse')).toHaveAttribute('aria-checked', 'true');
     await expect.element(entry('Rectangle')).toHaveAttribute('aria-checked', 'false');
@@ -279,7 +271,6 @@ describe('tool strip family slots', () => {
   it('opens from the keyboard with ArrowRight, navigates, selects, and ArrowLeft returns to the slot', async () => {
     const fake = await renderStrip();
     const shape = (await button('Shape').element()) as HTMLElement;
-    // Workbench hotkeys (ArrowRight nudges the selected layer) listen on window.
     const windowKeys: string[] = [];
     const recordKey = (event: KeyboardEvent) => windowKeys.push(event.key);
     window.addEventListener('keydown', recordKey);
@@ -326,7 +317,7 @@ describe('tool strip family slots', () => {
     const extensions = createExtensionRegistry();
     const source = { instanceId: 'canvas', projectId: 'project-1', region: 'center', typeId: 'canvas' } as const;
     for (const [id, key] of [
-      ['canvas.tool.marquee', 'u'],
+      ['canvas.tool.marquee', 'm'],
       ['canvas.tool.lasso', 'l'],
     ] as const) {
       extensions.hotkeys.register({ commandId: id, defaultKeys: [key], id, source, title: id });
@@ -338,10 +329,8 @@ describe('tool strip family slots', () => {
       const select = (await button('Marquee select').element()) as HTMLElement;
       await openByContextMenu(select);
       const lasso = (await page.getByRole('menuitemradio', { name: /^Lasso select/ }).element()) as HTMLElement;
-      // The keycap shows the remap, not the default L.
       expect(lasso.textContent).toBe('Lasso selectk');
 
-      // The workbench hotkeys listen on window; the chosen entry's press must not also run there.
       const windowKeys: string[] = [];
       const recordKey = (event: KeyboardEvent) => windowKeys.push(event.key);
       window.addEventListener('keydown', recordKey);
@@ -357,6 +346,50 @@ describe('tool strip family slots', () => {
     }
   });
 
+  const hoverSlot = async (slot: HTMLElement) => {
+    await act(() => userEvent.unhover(slot));
+    await act(() => userEvent.hover(slot));
+  };
+  const tooltipText = () => document.querySelector('[role="tooltip"]')?.textContent ?? null;
+  const MARQUEE_HELP =
+    "Drag a rectangle or ellipse to select pixels on the active layer. Fill, erase, or move them to a new layer. Doesn't change the generation frame.";
+  const LASSO_HELP =
+    "Draw a freehand or polygon outline to select pixels on the active layer. Fill, erase, or move them to a new layer. Doesn't change the generation frame.";
+
+  it('titles the selection slot with the current tool’s effective key and its help line, remaps included', async () => {
+    accountLifecycle.activate('tool-strip-test');
+    await patchWorkbenchPreferences({ customHotkeys: { 'canvas.tool.lasso': ['k'] } });
+    const extensions = createExtensionRegistry();
+    const source = { instanceId: 'canvas', projectId: 'project-1', region: 'center', typeId: 'canvas' } as const;
+    for (const [id, key] of [
+      ['canvas.tool.marquee', 'm'],
+      ['canvas.tool.lasso', 'l'],
+    ] as const) {
+      extensions.hotkeys.register({ commandId: id, defaultKeys: [key], id, source, title: id });
+    }
+    workbench.extensions = extensions;
+
+    try {
+      await renderStrip();
+      const marquee = (await button('Marquee select').element()) as HTMLElement;
+      await hoverSlot(marquee);
+      await expect.poll(tooltipText).toBe(`Marquee select (M)${MARQUEE_HELP}`);
+
+      await openByContextMenu(marquee);
+      await act(() => userEvent.click(page.getByRole('menuitemradio', { name: /^Lasso select/ })));
+      await hoverSlot((await button('Lasso select').element()) as HTMLElement);
+      await expect.poll(tooltipText).toBe(`Lasso select (K)${LASSO_HELP}`);
+    } finally {
+      await patchWorkbenchPreferences({ customHotkeys: {} });
+    }
+  });
+
+  it('titles a slot without a binding by its label alone', async () => {
+    await renderStrip();
+    await hoverSlot((await button('Marquee select').element()) as HTMLElement);
+    await expect.poll(tooltipText).toBe(`Marquee select${MARQUEE_HELP}`);
+  });
+
   it('remembers the last-used selection tool across tool switches', async () => {
     const fake = await renderStrip();
     await act(() => userEvent.click(button('Marquee select')));
@@ -367,42 +400,40 @@ describe('tool strip family slots', () => {
     await act(() => userEvent.click(entry('Lasso select')));
     expect(fake.activeTool).toBe('lasso');
 
-    // Leave the family and come back with a plain click: the slot restores lasso.
     await act(() => userEvent.click(button('Brush')));
     expect(fake.activeTool).toBe('brush');
     await act(() => userEvent.click(button('Lasso select')));
     expect(fake.activeTool).toBe('lasso');
   });
 
-  it('disables the open menu entries when an interaction lock engages', async () => {
-    const fake = await renderStrip();
-    const shape = (await button('Shape').element()) as HTMLElement;
-    await openByContextMenu(shape);
-    await act(() => {
-      root?.render(
-        <ChakraProvider value={system}>
-          <ToolStrip isInteractionLocked engine={fake.engine} />
-        </ChakraProvider>
-      );
-    });
-    await expect.element(entry('Star')).toHaveAttribute('aria-disabled', 'true');
-    await act(() => userEvent.click(entry('Star'), { force: true }));
-    expect(fake.shapeKind).toBe('rect');
-  });
+  it('names the key that selects each tool in its tooltip, remaps included', async () => {
+    accountLifecycle.activate('tool-strip-test');
+    await patchWorkbenchPreferences({ customHotkeys: { 'canvas.tool.eraser': ['q'] } });
+    const extensions = createExtensionRegistry();
+    const source = { instanceId: 'canvas', projectId: 'project-1', region: 'center', typeId: 'canvas' } as const;
+    for (const [id, key] of [
+      ['canvas.tool.brush', 'b'],
+      ['canvas.tool.eraser', 'e'],
+      ['canvas.transformSelected', 'shift+t'],
+    ] as const) {
+      extensions.hotkeys.register({ commandId: id, defaultKeys: [key], id, source, title: id });
+    }
+    workbench.extensions = extensions;
 
-  it('disables the family slots under an interaction lock, hold included', async () => {
-    await renderStrip({ isInteractionLocked: true });
-    const shape = (await button('Shape').element()) as HTMLElement;
-    expect((shape as HTMLButtonElement).disabled).toBe(true);
-    const at = centre(shape);
-    await act(() => {
-      shape.dispatchEvent(pointerAt('pointerdown', at.x, at.y));
-    });
-    await act(() => wait(450));
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    await act(() => {
-      shape.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
-    });
-    expect(document.querySelector('[role="menu"]')).toBeNull();
+    try {
+      await renderStrip();
+      await hoverSlot((await button('Brush').element()) as HTMLElement);
+      await expect.poll(tooltipText).toBe('Brush (B)');
+      await hoverSlot((await button('Eraser').element()) as HTMLElement);
+      await expect.poll(tooltipText).toBe('Eraser (Q)');
+      await hoverSlot((await button('Transform').element()) as HTMLElement);
+      await expect.poll(tooltipText).toBe('Transform (Shift+T)');
+      await hoverSlot((await button('Generation frame').element()) as HTMLElement);
+      await expect
+        .poll(tooltipText)
+        .toBe('Generation frame (C)Hold C to use it until you let go; tap C to stay on it.');
+    } finally {
+      await patchWorkbenchPreferences({ customHotkeys: {} });
+    }
   });
 });

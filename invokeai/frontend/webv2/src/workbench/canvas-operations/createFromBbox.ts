@@ -1,5 +1,5 @@
 import type { GalleryImage } from '@features/gallery';
-import type { AdjustmentRefusal, CanvasLayerCapability } from '@workbench/canvas-engine/api';
+import type { AdjustmentRefusal, CanvasLayerCapability, LayerUnreadable } from '@workbench/canvas-engine/api';
 import type { CanvasImageUploadResult } from '@workbench/canvas-engine/document/imageUpload';
 import type { CanvasProjectMutation } from '@workbench/canvasProjectMutations';
 import type { Project } from '@workbench/projectContracts';
@@ -29,6 +29,7 @@ export type CreateFromBboxResult =
   | { status: 'created'; destination: CreateFromBboxLayerDestination; layerIds: string[] }
   | { status: 'uploaded'; image: CanvasImageUploadResult }
   | { status: 'empty' | 'stale' | 'not-ready' | 'over-budget' }
+  | LayerUnreadable
   | AdjustmentRefusal
   | { status: 'blocked' | 'stale-document' | 'stale-project' };
 
@@ -38,8 +39,8 @@ type CreateFromBboxEngine = CanvasCompositeExportEngine & {
 };
 
 /**
- * Upload visible raster content inside the bbox for a global reference or layer at the bbox origin. The shared
- * import pipeline rechecks document identity after export/upload.
+ * Upload visible raster content inside the bbox for a global reference or layer at the bbox origin. The shared import
+ * pipeline rechecks document identity after export/upload.
  */
 export const createFromBbox = async (options: {
   applyCanvasMutation: (projectId: string, mutation: CanvasProjectMutation) => boolean | void;
@@ -113,8 +114,8 @@ export const createFromBbox = async (options: {
         // Unreachable: exactly one image is always passed. Kept for exhaustiveness.
         return { status: 'blocked' };
       case 'capabilities-unavailable':
-        // Unreachable: only 'control-resized' consults the capability table, and this flow never
-        // asks for it -- CreateFromBboxLayerDestination excludes that destination.
+        // Unreachable: only 'control-resized' consults the capability table, and this flow never asks for it --
+        // CreateFromBboxLayerDestination excludes that destination.
         return { status: 'blocked' };
     }
   } catch (error) {

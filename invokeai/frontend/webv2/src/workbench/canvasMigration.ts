@@ -1,3 +1,4 @@
+import type { AutoSwitchMode } from '@features/queue/contracts';
 import type {
   CanvasDocumentContractV3,
   CanvasGroupContract,
@@ -8,20 +9,27 @@ import type {
   CanvasSnapshotContract,
   CanvasStackForests,
   CanvasStagingAreaContractV2,
+  CanvasStagingCandidateContract,
   CanvasStateContractV3,
   LayerStackKind,
 } from '@workbench/canvas-engine/api';
 
-import { getControlAdapterMinWeight } from '@features/generation/graph';
 import { createItemId } from '@platform/browser/randomUuid';
-import { CANVAS_MAX_NODE_COUNT, CANVAS_MAX_NODE_DEPTH, LAYER_STACK_ORDER } from '@workbench/canvas-engine/api';
+import {
+  CANVAS_MAX_NODE_COUNT,
+  CANVAS_MAX_NODE_DEPTH,
+  CANVAS_REGIONAL_LAYOUT_KINDS,
+  CONTROL_TYPES,
+  LAYER_STACK_ORDER,
+} from '@workbench/canvas-engine/api';
+import { repairControlDerivationRecord } from '@workbench/canvas-engine/document/controlDerivation';
 import { repairSelectedLayerId } from '@workbench/canvas-engine/document/selectionRepair';
 import { z } from 'zod';
 
 import type { CanvasLoadDiagnostic, CanvasLoadResult, CanvasVersionScope } from './canvasLoadContracts';
 
 import { MAX_SUPPORTED_CANVAS_SCHEMA_VERSION, MIN_SUPPORTED_CANVAS_SCHEMA_VERSION } from './canvasSchemaVersion';
-import { normalizeControlAdapter } from './controlAdapters';
+import { isStorableControlStepRange, isStorableControlWeight, normalizeControlAdapter } from './controlAdapters';
 
 export const DEFAULT_CANVAS_DOCUMENT_WIDTH = 1024;
 export const DEFAULT_CANVAS_DOCUMENT_HEIGHT = 1024;
@@ -42,6 +50,8 @@ const zPaintSource = z.object({
   offset: zCoordinate.optional(),
   type: z.literal('paint'),
 });
+const zImageSource = z.object({ image: zImageRef, type: z.literal('image') });
+const zPixelSource = z.discriminatedUnion('type', [zPaintSource, zImageSource]);
 const zTextFontRef = z.object({
   contentHash: z.string().regex(/^[a-f0-9]{64}$/u),
   family: z.string(),
@@ -50,7 +60,7 @@ const zTextFontRef = z.object({
 });
 const zLayerSource = z.discriminatedUnion('type', [
   zPaintSource,
-  z.object({ image: zImageRef, type: z.literal('image') }),
+  zImageSource,
   z.object({
     align: z.enum(['left', 'center', 'right']),
     color: z.string(),
@@ -156,14 +166,12 @@ const zControlAdapter = z
     model: z.string().nullable(),
     weight: zFiniteNumber,
   })
-  .refine(({ beginEndStepPct }) => {
-    const [begin, end] = beginEndStepPct;
-    return begin >= 0 && end <= 1 && begin < end;
-  })
-  .refine(({ kind, weight }) => weight >= getControlAdapterMinWeight(kind) && weight <= 2);
+  // Same bounds for every kind: the stored kind is advisory, and a refusal here rejects the whole document.
+  .refine(({ beginEndStepPct }) => isStorableControlStepRange(beginEndStepPct))
+  .refine(({ weight }) => isStorableControlWeight(weight));
 const zMaskFill = z.object({
   color: z.string(),
-  style: z.enum(['solid', 'grid', 'crosshatch', 'diagonal', 'horizontal', 'vertical']),
+  style: z.enum(['solid', 'grid', 'crosshatch', 'diagonal', 'diagonal_left', 'horizontal', 'vertical']),
 });
 const zMask = z.object({
   bitmap: zImageRef.nullable(),
@@ -242,6 +250,41 @@ const zLayerBase = z.object({
 });
 const zCanvasLayer = z.discriminatedUnion('type', [
   zLayerBase.extend({
+    isHidden: z.boolean().optional(),
+    paths: z.array(
+      z.object({
+        id: z.string(),
+        name: z.string().nullable(),
+        isClosed: z.boolean(),
+        points: z.array(
+          z.object({
+            anchor: zCoordinate,
+            inHandle: zCoordinate.nullable(),
+            outHandle: zCoordinate.nullable(),
+            type: z.enum(['corner', 'smooth', 'symmetric']),
+          })
+        ),
+      })
+    ),
+    type: z.literal('vector'),
+    guideColor: z
+      .string()
+      .regex(/^#[0-9a-f]{6}([0-9a-f]{2})?$/i)
+      .optional()
+      .catch(undefined),
+    fillColor: z
+      .string()
+      .regex(/^#[0-9a-f]{6}([0-9a-f]{2})?$/i)
+      .optional()
+      .catch(undefined),
+    fillEnabled: z.boolean().optional().catch(undefined),
+    strokeColor: z.string().regex(/^#[0-9a-f]{6}([0-9a-f]{2})?$/i),
+    strokeWidth: z.number().int().min(1).max(600),
+    strokeEnabled: z.boolean().optional().catch(undefined),
+    traceTaperEnds: z.boolean().optional().catch(undefined),
+    traceTaper: z.number().int().min(1).max(500).optional().catch(undefined),
+  }),
+  zLayerBase.extend({
     // A pre-stack adjustments OBJECT is dropped rather than failing the document.
     adjustments: zAdjustments.optional().catch(undefined),
     inpaint: z
@@ -255,7 +298,12 @@ const zCanvasLayer = z.discriminatedUnion('type', [
   }),
   zLayerBase.extend({
     adapter: zControlAdapter,
+    // An unknown type refuses the document like an unknown adapter kind; detector strings stay open.
+    controlType: z.enum(CONTROL_TYPES).optional(),
+    detection: zFilter.nullable().optional(),
     filter: zFilter.optional(),
+    original: zPixelSource.optional(),
+    originalTransform: zTransform.optional(),
     // Missing display-only visibility means visible for older documents; only overlay types carry it.
     isHidden: z.boolean().optional(),
     source: zLayerSource,
@@ -265,6 +313,12 @@ const zCanvasLayer = z.discriminatedUnion('type', [
   zLayerBase.extend({
     autoNegative: z.boolean(),
     isHidden: z.boolean().optional(),
+    // A broken layout role drops; an unknown one refuses the canvas, since rewriting it would lose the user's choice.
+    layout: z
+      .object({ kind: z.string(), text: z.string().optional() })
+      .optional()
+      .catch(undefined)
+      .pipe(z.object({ kind: z.enum(CANVAS_REGIONAL_LAYOUT_KINDS), text: z.string().optional() }).optional()),
     mask: zMask,
     negativePrompt: z.string().nullable(),
     positivePrompt: z.string().nullable(),
@@ -288,11 +342,9 @@ const asPositiveNumber = (value: unknown, fallback: number): number => {
   return numeric > 0 ? numeric : fallback;
 };
 
-/** A positive whole-pixel dimension, shared by creation and every load path. */
 const asPositiveInteger = (value: unknown, fallback: number): number =>
   Math.max(1, Math.round(asPositiveNumber(value, fallback)));
 
-/** The canonical whole-pixel geometry for a live or persisted canvas document. */
 const normalizeCanvasDocumentGeometry = (rawWidth: unknown, rawHeight: unknown, rawBbox?: unknown) => {
   const width = asPositiveInteger(rawWidth, DEFAULT_CANVAS_DOCUMENT_WIDTH);
   const height = asPositiveInteger(rawHeight, DEFAULT_CANVAS_DOCUMENT_HEIGHT);
@@ -351,7 +403,7 @@ const createInitialInpaintMaskLayer = (): CanvasInpaintMaskLayerContract => ({
   type: 'inpaint_mask',
 });
 
-/** A fresh canvas state for a newly created project: an empty document with one selected empty inpaint mask. */
+/** Nothing is selected, so the first brush stroke lands on a new paint layer. */
 export const createNewCanvasState = (
   width = DEFAULT_CANVAS_DOCUMENT_WIDTH,
   height = DEFAULT_CANVAS_DOCUMENT_HEIGHT
@@ -360,7 +412,7 @@ export const createNewCanvasState = (
   const mask = createInitialInpaintMaskLayer();
   return {
     ...base,
-    document: { ...base.document, selectedLayerId: mask.id, stacks: { ...base.document.stacks, inpaint_mask: [mask] } },
+    document: { ...base.document, stacks: { ...base.document.stacks, inpaint_mask: [mask] } },
   };
 };
 
@@ -404,35 +456,62 @@ const hasV5Adjustment = (node: Record<string, unknown>): boolean =>
   Array.isArray(node.adjustments) &&
   node.adjustments.some((entry) => isRecord(entry) && V5_ADJUSTMENT_TYPES.has(entry.type));
 
-/** v4: custom-font typography. v5: a noise or spatial adjustment, enabled or not, which a v4 reader would drop. */
-const nodeSchemaRequirement = (node: unknown): CanvasSchemaVersion => {
-  if (!isRecord(node)) {
-    return 3;
+/** The control derivation fields a v5 reader would strip on load, losing the kept original on its next save. */
+const CONTROL_DERIVATION_KEYS = ['controlType', 'detection', 'original', 'originalTransform'] as const;
+
+const controlLayerRequiresV6 = (node: Record<string, unknown>): boolean =>
+  node.type === 'control' && CONTROL_DERIVATION_KEYS.some((key) => node[key] !== undefined);
+
+// A v7 reader drops a raster regenerate region whose fill it cannot parse instead of refusing the document.
+const rasterRegionRequiresV8 = (node: Record<string, unknown>): boolean =>
+  node.type === 'raster' &&
+  isRecord(node.inpaint) &&
+  isRecord(node.inpaint.fill) &&
+  node.inpaint.fill.style === 'diagonal_left';
+
+const ownSchemaRequirement = (node: Record<string, unknown>): CanvasSchemaVersion => {
+  if (rasterRegionRequiresV8(node)) {
+    return 8;
+  }
+  if (controlLayerRequiresV6(node)) {
+    return 6;
   }
   if (hasV5Adjustment(node)) {
     return 5;
   }
-  let required: CanvasSchemaVersion = textSourceRequiresV4(node.source) ? 4 : 3;
+  return textSourceRequiresV4(node.source) ? 4 : 3;
+};
+
+/**
+ * The newest schema a node or any descendant needs. v4: custom-font typography. v5: a noise or spatial adjustment,
+ * enabled or not, which a v4 reader would drop. v6: control derivation fields. v8: a Diagonal Left raster regenerate
+ * region.
+ */
+const nodeSchemaRequirement = (node: unknown): CanvasSchemaVersion => {
+  if (!isRecord(node)) {
+    return 3;
+  }
+  let required = ownSchemaRequirement(node);
   if (Array.isArray(node.children)) {
     for (const child of node.children) {
-      required = Math.max(required, nodeSchemaRequirement(child)) as CanvasSchemaVersion;
       if (required === MAX_SUPPORTED_CANVAS_SCHEMA_VERSION) {
         break;
       }
+      required = Math.max(required, nodeSchemaRequirement(child)) as CanvasSchemaVersion;
     }
   }
   return required;
 };
 
-/**
- * The schema a document is written as: the newest it already declares (adoption is sticky) or the newest its content
- * needs, so a build that cannot read that content refuses the document rather than dropping it on load.
- */
+/** Adoption is sticky, so a build that cannot read the content refuses the document rather than dropping it. */
 export const writableCanvasSchemaVersion = (
   declaredVersions: Iterable<unknown>,
   document: Pick<CanvasDocumentContractV3, 'stacks'>
 ): CanvasSchemaVersion => {
   let version = newestCanvasSchemaVersion(declaredVersions);
+  if (document.stacks.vector !== undefined) {
+    version = Math.max(version, 7) as CanvasSchemaVersion;
+  }
   for (const roots of Object.values(document.stacks)) {
     for (const root of roots) {
       if (version === MAX_SUPPORTED_CANVAS_SCHEMA_VERSION) {
@@ -456,14 +535,19 @@ export const placementToTransform = (
   y: placement.y,
 });
 
-const AUTO_SWITCH_MODES: CanvasStagingAreaContractV2['autoSwitchMode'][] = ['off', 'latest', 'progress'];
+type StagingAutoSwitchMode = CanvasStagingAreaContractV2['autoSwitchMode'];
+type IsSameUnion<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
-const asAutoSwitchMode = (value: unknown): CanvasStagingAreaContractV2['autoSwitchMode'] =>
-  AUTO_SWITCH_MODES.includes(value as CanvasStagingAreaContractV2['autoSwitchMode'])
-    ? (value as CanvasStagingAreaContractV2['autoSwitchMode'])
+/** Keyed by both unions so a mode added to either alone fails to compile, never resetting stored values to `off`. */
+const STAGING_AUTO_SWITCH_MODES: Readonly<
+  Record<StagingAutoSwitchMode, IsSameUnion<StagingAutoSwitchMode, AutoSwitchMode>>
+> = { latest: true, off: true, progress: true };
+
+const asAutoSwitchMode = (value: unknown): StagingAutoSwitchMode =>
+  typeof value === 'string' && Object.hasOwn(STAGING_AUTO_SWITCH_MODES, value)
+    ? (value as StagingAutoSwitchMode)
     : 'off';
 
-/** Fills the known optional defaults of a staging area. */
 const normalizeStagingArea = (rawCanvas: Record<string, unknown>): CanvasStagingAreaContractV2 => {
   const rawStagingArea = isRecord(rawCanvas.stagingArea) ? rawCanvas.stagingArea : {};
   const defaults = createDefaultStagingArea();
@@ -498,15 +582,7 @@ type LoadStep<T> = Extract<CanvasLoadResult<T>, { status: 'loaded' }> | Refusal;
 type DeclaredVersion = { kind: 'current' } | { kind: 'other'; version: number } | { kind: 'malformed' };
 
 const classifyVersion = (value: unknown): DeclaredVersion => {
-  if (value === MAX_SUPPORTED_CANVAS_SCHEMA_VERSION) {
-    return { kind: 'current' };
-  }
-  if (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= MIN_SUPPORTED_CANVAS_SCHEMA_VERSION &&
-    value < MAX_SUPPORTED_CANVAS_SCHEMA_VERSION
-  ) {
+  if (isSupportedCanvasSchemaVersion(value)) {
     return { kind: 'current' };
   }
   if (typeof value === 'number' && Number.isInteger(value) && value >= 1) {
@@ -529,7 +605,6 @@ const unsupported = (scope: CanvasVersionScope, version: number): Refusal => ({
   version,
 });
 
-/** Refuses unsupported declared versions before anything is defaulted or parsed. */
 const checkVersion = (value: Record<string, unknown>, scope: CanvasVersionScope, path: string): Refusal | null => {
   const version = classifyVersion(value.version);
   switch (version.kind) {
@@ -572,15 +647,14 @@ interface ParseContext {
   count: number;
 }
 
-/** Fills the known optional defaults on a leaf, then validates it strictly. */
 const parseLeaf = (value: Record<string, unknown>, path: string, context: ParseContext): CanvasLayerContract | null => {
   let candidate: Record<string, unknown> = value;
   if (value.type === 'control') {
-    candidate = {
+    candidate = repairControlDerivationRecord({
       ...value,
       adapter: normalizeControlAdapter(value.adapter),
       withTransparencyEffect: value.withTransparencyEffect === undefined ? true : value.withTransparencyEffect,
-    };
+    });
   } else if (value.type === 'regional_guidance') {
     candidate = {
       ...value,
@@ -635,8 +709,7 @@ const parseNode = (value: unknown, path: string, depth: number, context: ParseCo
   if (context.stack === 'raster' || shell.data.isHidden === false) {
     delete shell.data.isHidden;
   }
-  // Overlay groups carry coverage, not color. Drop raster-only properties silently because diagnostics reject the
-  // whole document.
+  // Overlay groups carry coverage, not color: drop raster-only properties silently.
   if (context.stack !== 'raster') {
     delete shell.data.adjustments;
     delete shell.data.blendMode;
@@ -674,6 +747,9 @@ const parseStacks = (value: unknown, path: string): ParsedStacks => {
     }
   }
   for (const stack of LAYER_STACK_ORDER) {
+    if (stack === 'vector' && value.vector === undefined) {
+      continue;
+    }
     const roots = value[stack] === undefined ? [] : value[stack];
     if (!Array.isArray(roots)) {
       context.diagnostics.push({ message: `${stack} stack is not an array`, path: `${path}.${stack}` });
@@ -686,7 +762,6 @@ const parseStacks = (value: unknown, path: string): ParsedStacks => {
   return context.diagnostics.length > 0 ? { diagnostics: context.diagnostics } : { stacks };
 };
 
-/** Re-validates an in-memory document, filling known optional defaults; `null` when any node is invalid. */
 export const normalizeCanvasDocumentContract = (
   document: CanvasDocumentContractV3
 ): CanvasDocumentContractV3 | null => {
@@ -743,6 +818,14 @@ const loadCanvasDocument = (
   };
 };
 
+const isStagedImageRecord = (value: unknown): boolean =>
+  isRecord(value) &&
+  typeof value.imageName === 'string' &&
+  value.imageName.length > 0 &&
+  typeof value.sourceQueueItemId === 'string' &&
+  Number.isFinite(value.width) &&
+  Number.isFinite(value.height);
+
 const loadCanvasSnapshot = (value: unknown, path: string): LoadStep<CanvasSnapshotContract> => {
   if (!isRecord(value)) {
     return invalid('snapshot', [{ message: 'snapshot is not an object', path }]);
@@ -755,13 +838,27 @@ const loadCanvasSnapshot = (value: unknown, path: string): LoadStep<CanvasSnapsh
     );
   }
   const document = loadCanvasDocument(value.document, 'snapshot', `${path}.document`);
-  return document.status === 'loaded'
-    ? {
-        diagnostics: document.diagnostics,
-        status: 'loaded',
-        value: { ...value, document: document.value } as CanvasSnapshotContract,
-      }
-    : document;
+  if (document.status !== 'loaded') {
+    return document;
+  }
+  // Restore points from before kinds and staged results existed restore the document alone, as they always did.
+  const kind = value.kind === 'clear-canvas' || value.kind === 'discard-results' ? value.kind : undefined;
+  // Results the point keeps, minus any entry that could never be staged again (no image, size or source batch).
+  const stagedImages = Array.isArray(value.stagedImages)
+    ? (value.stagedImages.filter(isStagedImageRecord) as CanvasStagingCandidateContract[])
+    : undefined;
+  return {
+    diagnostics: document.diagnostics,
+    status: 'loaded',
+    value: {
+      createdAt: value.createdAt as string,
+      document: document.value,
+      id: value.id as string,
+      name: value.name as string,
+      ...(kind ? { kind } : {}),
+      ...(stagedImages && stagedImages.length > 0 ? { stagedImages } : {}),
+    },
+  };
 };
 
 const loadCanvasStateStep = (canvas: unknown): LoadStep<CanvasStateContractV3> => {
@@ -810,10 +907,7 @@ const loadCanvasStateStep = (canvas: unknown): LoadStep<CanvasStateContractV3> =
   };
 };
 
-/**
- * Check versions before defaulting: absent state is fresh, current state is validated, and other versions retain
- * raw payloads for recovery.
- */
+/** Other versions keep their raw payloads for recovery. */
 export const loadCanvasState = (canvas: unknown): CanvasLoadResult<CanvasStateContractV3> => {
   const step = loadCanvasStateStep(canvas);
   return step.status === 'loaded' ? step : { ...step, raw: canvas };

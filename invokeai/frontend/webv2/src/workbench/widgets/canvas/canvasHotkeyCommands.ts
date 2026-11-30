@@ -1,9 +1,12 @@
 import type {
   AdjustmentRefusal,
+  LayerUnreadable,
   CanvasDocumentContractV3,
   CanvasEngine,
+  DocumentRefusal,
   LayerStackMoveKind,
   StructuralCommitResult,
+  ToolId,
 } from '@workbench/canvas-engine/api';
 import type { CanvasProjectMutationDispatch } from '@workbench/useCanvasProjectMutationDispatch';
 
@@ -14,19 +17,77 @@ import {
   isNodeHidden,
   isOverlayStack,
 } from '@workbench/canvas-engine/api';
-import { publishLayerPanelSelection } from '@workbench/layerPanelState';
+import {
+  CANVAS_HISTORY_HOTKEYS,
+  CANVAS_MERGE_DOWN_HOTKEY,
+  executeCanvasToolCommand,
+  isCanvasToolCommand,
+  mergeSelectedLayerDown,
+  showCanvasRefusalNotice,
+  type CanvasToolCommandContext,
+  type HotkeyTableEntry,
+} from '@workbench/widgets/canvas/canvasToolCommands';
 import {
   commitPreparedEdit,
+  isFlipLayerRefusal,
   type LayerOperationRefusal,
   type PreparedCommitOutcome,
 } from '@workbench/widgets/canvas/useStructuralCommit';
 import {
-  canGroupSelection,
-  canUngroupSelection,
+  deleteLayers,
+  duplicateLayers,
   groupLayers,
+  prepareNewRasterLayer,
   ungroupLayers,
-} from '@workbench/widgets/layers/layerGroupCommands';
-import { canMergeLayerDown } from '@workbench/widgets/layers/layerOps';
+  type LayerCommandDeps,
+} from '@workbench/widgets/layers/layerCommands';
+
+/** Keys that act only while the Canvas itself holds focus; rows and fields own them elsewhere. */
+export const CANVAS_ONLY_HOTKEYS = [
+  ...CANVAS_HISTORY_HOTKEYS,
+  // With several results staged or generating `alt+[` / `alt+]` step through them; otherwise they walk the layers.
+  ['canvas.prevEntity', 'widgets.canvas.commands.previousEntity', ['alt+[']],
+  ['canvas.nextEntity', 'widgets.canvas.commands.nextEntity', ['alt+]']],
+  ['canvas.quickSwitch', 'widgets.canvas.commands.quickSwitch', ['q']],
+  ['canvas.deleteSelected', 'widgets.canvas.commands.deleteSelected', ['delete', 'backspace']],
+  ['canvas.resetSelected', 'widgets.canvas.commands.resetSelected', ['shift+c']],
+  ['canvas.toggleNonRasterLayers', 'widgets.canvas.commands.toggleNonRasterLayers', ['shift+h']],
+  ['canvas.copySelection', 'widgets.canvas.commands.copySelection', ['mod+c']],
+  ['canvas.cutSelection', 'widgets.canvas.commands.cutSelection', ['mod+x']],
+  ['canvas.pasteImage', 'widgets.canvas.commands.pasteImage', ['mod+v']],
+  // Selection: select all / deselect / invert (engine-owned transient selection).
+  ['canvas.selectAll', 'widgets.canvas.commands.selectAll', ['mod+a']],
+  ['canvas.deselect', 'widgets.canvas.commands.deselect', ['mod+d']],
+  ['canvas.invertSelection', 'widgets.canvas.commands.invertSelection', ['mod+shift+i']],
+  // Move the selected layer: arrows nudge 1px, shift+arrows 10px.
+  ['canvas.nudgeLeft', 'widgets.canvas.commands.nudgeLeft', ['arrowleft']],
+  ['canvas.nudgeRight', 'widgets.canvas.commands.nudgeRight', ['arrowright']],
+  ['canvas.nudgeUp', 'widgets.canvas.commands.nudgeUp', ['arrowup']],
+  ['canvas.nudgeDown', 'widgets.canvas.commands.nudgeDown', ['arrowdown']],
+  ['canvas.nudgeLeftLarge', 'widgets.canvas.commands.nudgeLeftLarge', ['shift+arrowleft']],
+  ['canvas.nudgeRightLarge', 'widgets.canvas.commands.nudgeRightLarge', ['shift+arrowright']],
+  ['canvas.nudgeUpLarge', 'widgets.canvas.commands.nudgeUpLarge', ['shift+arrowup']],
+  ['canvas.nudgeDownLarge', 'widgets.canvas.commands.nudgeDownLarge', ['shift+arrowdown']],
+  // Mod+Shift+N is reserved by browsers; creation stays unbound until customized.
+  ['canvas.newRasterLayer', 'widgets.canvas.commands.newRasterLayer', [], { ignoreRepeat: true }],
+  ['canvas.duplicateLayer', 'widgets.canvas.commands.duplicateLayer', ['mod+j']],
+  ['canvas.groupLayers', 'widgets.canvas.commands.groupLayers', ['mod+g']],
+  ['canvas.ungroupLayers', 'widgets.canvas.commands.ungroupLayers', ['mod+shift+g']],
+  CANVAS_MERGE_DOWN_HOTKEY,
+  ['canvas.layerForward', 'widgets.canvas.commands.layerForward', ['mod+]']],
+  ['canvas.layerBackward', 'widgets.canvas.commands.layerBackward', ['mod+[']],
+  ['canvas.layerToFront', 'widgets.canvas.commands.layerToFront', ['mod+shift+]']],
+  ['canvas.layerToBack', 'widgets.canvas.commands.layerToBack', ['mod+shift+[']],
+  // No default key — assignable through the hotkeys settings; the canvas menu offers the same action.
+  ['canvas.cropAllLayersToFrame', 'widgets.canvas.contextMenu.cropAllLayersToBbox', []],
+  ['canvas.flipHorizontal', 'widgets.transform.flipHorizontal', []],
+  ['canvas.flipVertical', 'widgets.transform.flipVertical', []],
+] as const satisfies readonly HotkeyTableEntry[];
+
+const FLIP_LABEL_KEYS = {
+  horizontal: 'widgets.transform.flipHorizontal',
+  vertical: 'widgets.transform.flipVertical',
+} as const;
 
 /** Command id → document-space nudge delta (shift variants are ×10). */
 const NUDGE_DELTAS: Record<string, { dx: number; dy: number }> = {
@@ -40,6 +101,9 @@ const NUDGE_DELTAS: Record<string, { dx: number; dy: number }> = {
   'canvas.nudgeUpLarge': { dx: 0, dy: -10 },
 };
 
+/** Tools that keep left/right as nudges while results are staged; elsewhere the arrows step results. */
+const STAGING_NUDGE_TOOLS: ReadonlySet<ToolId> = new Set(['move', 'transform']);
+
 /** Command id → z-reorder direction (index 0 = top-most; "forward" moves toward 0). */
 const REORDER_KINDS: Record<string, LayerStackMoveKind> = {
   'canvas.layerBackward': 'backward',
@@ -48,10 +112,7 @@ const REORDER_KINDS: Record<string, LayerStackMoveKind> = {
   'canvas.layerToFront': 'front',
 };
 
-/**
- * The layer `steps` away from the selection in layer order, wrapping. A selected group stands at its first
- * descendant leaf: next enters the group there, previous leaves it upward. None selected starts from either end.
- */
+/** The layer `steps` away in layer order, wrapping; a selected group stands at its first descendant leaf. */
 const cycleLayerId = (document: CanvasDocumentContractV3, steps: 1 | -1): string | null => {
   const { byId, leaves } = getDocumentIndex(document);
   if (leaves.length === 0) {
@@ -72,10 +133,7 @@ const cycleLayerId = (document: CanvasDocumentContractV3, steps: 1 | -1): string
   return leaves[(current + steps + leaves.length) % leaves.length]!.id;
 };
 
-/**
- * Q: the bookmarked layer when one is set and not already selected, else the previously selected layer. Ids whose
- * layer no longer exists are skipped rather than cleared, so a removed bookmark never selects nothing.
- */
+/** Q: the bookmark unless already selected, else the previous layer; ids of removed layers are skipped. */
 const quickSwitchLayerId = (document: CanvasDocumentContractV3, engine: CanvasEngine): string | null => {
   const { byId } = getDocumentIndex(document);
   const { bookmarkedLayerId, previousLayerId } = engine.interaction.get('layerQuickSwitch');
@@ -87,76 +145,50 @@ const quickSwitchLayerId = (document: CanvasDocumentContractV3, engine: CanvasEn
 };
 
 /** Pass hotkey dependencies explicitly so dispatch can be tested without mounting React. */
-export interface CanvasHotkeyContext {
+export interface CanvasHotkeyContext extends Omit<CanvasToolCommandContext, 'engine' | 'selectedLayerId'> {
   readonly document: CanvasDocumentContractV3;
   readonly engine: CanvasEngine | null;
-  /** Any staging slot exists, so left/right cycle candidates instead of nudging. */
-  readonly hasStagingSlots: boolean;
-  /** A staged candidate is selected, so Delete discards it instead of touching layers. */
-  readonly hasSelectedStagedCandidate: boolean;
-  readonly isInteractionLocked: boolean;
+  /** Several staging slots: alt+[ / alt+] (and left/right outside Move and Transform) step results. */
+  readonly hasMultipleStagingSlots: boolean;
   readonly selectedLayerIds: readonly string[];
   readonly dispatch: CanvasProjectMutationDispatch;
   readonly copySelection: (cut: boolean) => void;
-  /** Swaps the project foreground/background pair — a preference, never a document edit. */
-  readonly swapActiveColors: () => void;
-  /** Resets the pair to the black-on-white default. */
-  readonly resetActiveColors: () => void;
+  /** Crops every unlocked layer to the frame and reports the outcome, as the canvas menu does. */
+  readonly cropAllLayers: () => void;
+  /** Delete, duplicate, group and ungroup run on `selectedLayerIds` through these, as every layer surface does. */
+  readonly layerCommands: LayerCommandDeps;
   readonly pasteFromClipboard: () => void;
-  readonly notifyLayerDuplicateFailed: () => void;
   readonly reportStructuralCommit: (result: StructuralCommitResult) => void;
   readonly reportPreparedCommit: (outcome: PreparedCommitOutcome) => void;
-  readonly reportLayerOperation: (refusal: LayerOperationRefusal | AdjustmentRefusal) => void;
+  readonly reportLayerOperation: (refusal: LayerOperationRefusal | AdjustmentRefusal | LayerUnreadable) => void;
+  readonly reportMergeDownRefusal: (refusal: DocumentRefusal) => void;
   readonly t: (key: string) => string;
 }
 
-/**
- * Routes one canvas command id to its effect.
- *
- * Ordering is load-bearing and reads top-down as a precedence list: staging
- * cycling and staged-candidate discard win over layer commands, the interaction
- * lock then blocks everything except the view tool, and only after those do
- * nudge, reorder, and the per-command table apply.
- */
 export const executeCanvasHotkeyCommand = (commandId: string, ctx: CanvasHotkeyContext): void => {
   const { dispatch, document, engine, t } = ctx;
+  if (commandId === 'canvas.deleteSelected' && engine?.interaction.get('vectorEditSession')) {
+    engine.layers.vectorEdit.deleteSelection();
+    return;
+  }
   const { selectedLayerId } = document;
   const index = getDocumentIndex(document);
   const selected = selectedLayerId ? index.byId.get(selectedLayerId) : undefined;
   const selectedLayer = selected && !isGroupNode(selected.node) ? selected.node : undefined;
-  const selectedFrozen = !!selected && (selected.ancestorsLocked || selected.node.isLocked);
 
-  if ((commandId === 'canvas.prevEntity' || commandId === 'canvas.nudgeLeft') && ctx.hasStagingSlots) {
-    dispatch({ direction: -1, type: 'cycleStagedImage' });
+  const stepsResults =
+    commandId === 'canvas.prevEntity' ||
+    commandId === 'canvas.nextEntity' ||
+    ((commandId === 'canvas.nudgeLeft' || commandId === 'canvas.nudgeRight') &&
+      !STAGING_NUDGE_TOOLS.has(engine?.interaction.get('activeTool') ?? 'move'));
+  if (stepsResults && ctx.hasMultipleStagingSlots) {
+    const isNext = commandId === 'canvas.nextEntity' || commandId === 'canvas.nudgeRight';
+    dispatch({ direction: isNext ? 1 : -1, type: 'cycleStagedImage' });
     return;
   }
 
-  if ((commandId === 'canvas.nextEntity' || commandId === 'canvas.nudgeRight') && ctx.hasStagingSlots) {
-    dispatch({ direction: 1, type: 'cycleStagedImage' });
-    return;
-  }
-
-  if (commandId === 'canvas.deleteSelected' && ctx.hasSelectedStagedCandidate) {
-    dispatch({ type: 'discardSelectedStagedImage' });
-    return;
-  }
-
-  // The color pair is a preference, not a document edit, so X/D stay live even
-  // while the surface is interaction-locked.
-  if (commandId === 'canvas.toggleFillColor') {
-    ctx.swapActiveColors();
-    return;
-  }
-
-  if (commandId === 'canvas.setFillColorsToDefault') {
-    ctx.resetActiveColors();
-    return;
-  }
-
-  if (ctx.isInteractionLocked) {
-    if (commandId === 'canvas.tool.view') {
-      engine?.tools.setTool('view');
-    }
+  if (isCanvasToolCommand(commandId)) {
+    executeCanvasToolCommand(commandId, { ...ctx, selectedLayerId: selectedLayer?.id ?? null });
     return;
   }
 
@@ -175,6 +207,15 @@ export const executeCanvasHotkeyCommand = (commandId: string, ctx: CanvasHotkeyC
   // Arrow-key nudge: engine owns the bounds/lock logic (no-op with no/locked selection).
   const nudge = NUDGE_DELTAS[commandId];
   if (nudge) {
+    const vectorSession = engine?.interaction.get('vectorEditSession');
+    if (
+      engine &&
+      vectorSession &&
+      (vectorSession.activePathId !== null || vectorSession.selectedPoints.length > 0 || vectorSession.pathTransform)
+    ) {
+      engine.layers.vectorEdit.nudge(nudge.dx, nudge.dy);
+      return;
+    }
     const nudged = engine?.layers.nudgeSelectedLayer(nudge.dx, nudge.dy);
     // A nudge with nothing eligible selected is an expected no-op; only a broken commit is news.
     if (nudged?.status === 'postcondition-failed') {
@@ -201,17 +242,30 @@ export const executeCanvasHotkeyCommand = (commandId: string, ctx: CanvasHotkeyC
     // Delete clears selected pixels before falling back to layer deletion.
     if (engine?.interaction.get('hasSelection')) {
       engine.selection.eraseSelection();
-    } else if (engine && selected && !selectedFrozen) {
-      ctx.reportPreparedCommit(
-        commitPreparedEdit(engine, t('widgets.canvas.commands.deleteLayer'), (model) =>
-          model.prepare({ ids: ctx.selectedLayerIds, type: 'remove' })
-        )
-      );
+    } else {
+      deleteLayers(ctx.layerCommands, ctx.selectedLayerIds);
     }
   } else if (commandId === 'canvas.copySelection' || commandId === 'canvas.cutSelection') {
     ctx.copySelection(commandId === 'canvas.cutSelection');
   } else if (commandId === 'canvas.pasteImage') {
     ctx.pasteFromClipboard();
+  } else if (commandId === 'canvas.newRasterLayer') {
+    ctx.reportPreparedCommit(
+      commitPreparedEdit(engine, t('widgets.layers.actions.addRasterLayer'), prepareNewRasterLayer)
+    );
+  } else if (commandId === 'canvas.cropAllLayersToFrame') {
+    ctx.cropAllLayers();
+  } else if (commandId === 'canvas.flipHorizontal' || commandId === 'canvas.flipVertical') {
+    const direction = commandId === 'canvas.flipHorizontal' ? 'horizontal' : 'vertical';
+    const flipped =
+      selectedLayer && engine?.layers.flipLayer(selectedLayer.id, direction, t(FLIP_LABEL_KEYS[direction]));
+    if (selected && isGroupNode(selected.node)) {
+      showCanvasRefusalNotice('flip:group', t('widgets.transform.noSelection'), t('widgets.transform.groupSelected'));
+    } else if (flipped && isFlipLayerRefusal(flipped)) {
+      ctx.reportLayerOperation(flipped.status);
+    } else if (flipped && flipped.status !== 'previewed') {
+      ctx.reportStructuralCommit(flipped);
+    }
   } else if (commandId === 'canvas.toggleNonRasterLayers') {
     // Hide overlays without disabling generation content; showing restores individually hidden nodes too.
     const overlays = index.nodes.filter((entry) => isOverlayStack(entry.stack));
@@ -242,127 +296,27 @@ export const executeCanvasHotkeyCommand = (commandId: string, ctx: CanvasHotkeyC
     engine?.history.undo();
   } else if (commandId === 'canvas.redo') {
     engine?.history.redo();
-  } else if (commandId === 'canvas.tool.view') {
-    engine?.tools.setTool('view');
-  } else if (commandId === 'canvas.tool.move') {
-    engine?.tools.setTool('move');
-  } else if (commandId === 'canvas.transformSelected') {
-    // Selecting the transform tool opens a session on the selected layer (if any
-    // eligible one); Apply/Cancel (enter/esc) are handled engine-side.
-    engine?.tools.setTool('transform');
-  } else if (commandId === 'canvas.tool.bbox') {
-    engine?.tools.setTool('bbox');
-  } else if (commandId === 'canvas.tool.brush') {
-    engine?.tools.setTool('brush');
-  } else if (commandId === 'canvas.tool.eraser') {
-    engine?.tools.setTool('eraser');
-  } else if (commandId === 'canvas.tool.lasso') {
-    if (engine) {
-      // Repeating the active tool shortcut cycles its shape.
-      if (engine.interaction.get('activeTool') === 'lasso') {
-        const lasso = engine.interaction.get('lassoOptions');
-        engine.interaction.set('lassoOptions', {
-          ...lasso,
-          shape: lasso.shape === 'freehand' ? 'polygon' : 'freehand',
-        });
-      } else {
-        engine.tools.setTool('lasso');
-      }
-    }
-  } else if (commandId === 'canvas.tool.marquee') {
-    if (engine) {
-      if (engine.interaction.get('activeTool') === 'marquee') {
-        const marquee = engine.interaction.get('marqueeOptions');
-        engine.interaction.set('marqueeOptions', {
-          ...marquee,
-          kind: marquee.kind === 'rect' ? 'ellipse' : 'rect',
-        });
-      } else {
-        engine.tools.setTool('marquee');
-      }
-    }
-  } else if (commandId === 'canvas.tool.shape') {
-    if (engine) {
-      if (engine.interaction.get('activeTool') === 'shape') {
-        // Repeat presses cycle the kind, like the marquee hotkey.
-        const shape = engine.interaction.get('shapeOptions');
-        const order = ['rect', 'ellipse', 'triangle', 'star', 'polygon', 'freehand'] as const;
-        const next = order[(order.indexOf(shape.kind) + 1) % order.length]!;
-        engine.interaction.set('shapeOptions', { ...shape, kind: next });
-      } else {
-        engine.tools.setTool('shape');
-      }
-    }
-  } else if (commandId === 'canvas.tool.text') {
-    engine?.tools.setTool('text');
-  } else if (commandId === 'canvas.tool.gradient') {
-    engine?.tools.setTool('gradient');
   } else if (commandId === 'canvas.selectAll') {
     engine?.selection.selectAll();
   } else if (commandId === 'canvas.deselect') {
     engine?.selection.deselect();
   } else if (commandId === 'canvas.invertSelection') {
     engine?.selection.invertSelection();
-  } else if (commandId === 'canvas.brushSizeDown') {
-    engine?.tools.stepBrushSize(-1);
-  } else if (commandId === 'canvas.brushSizeUp') {
-    engine?.tools.stepBrushSize(1);
   } else if (commandId === 'canvas.duplicateLayer') {
-    // With a live pixel selection, mod+J is "layer via copy" — it lifts just
-    // the selected pixels. With none, it duplicates the whole layer.
+    // With a live pixel selection, mod+J is "layer via copy" — it lifts just the selected pixels.
     if (engine?.interaction.get('hasSelection')) {
       const result = engine.selection.liftSelectionToLayer();
       if (result.status !== 'created' && result.status !== 'empty') {
         ctx.reportLayerOperation(result.status);
       }
-    } else if (engine && selected) {
-      void engine.layers
-        .duplicateLayers(ctx.selectedLayerIds)
-        .then((result) => {
-          if (result.status === 'duplicated') {
-            publishLayerPanelSelection({
-              primaryId: result.selectedLayerId,
-              projectId: engine.projectId,
-              selectedIds: result.duplicateIds,
-            });
-            return;
-          }
-          if (result.status === 'busy') {
-            return;
-          }
-          if (result.status === 'nothing') {
-            ctx.notifyLayerDuplicateFailed();
-            return;
-          }
-          ctx.reportLayerOperation(result.status);
-        })
-        .catch(() => {
-          // The engine keeps rejected transactions atomic; route both rejection
-          // and preflight refusal through the same user-facing command feedback.
-          ctx.notifyLayerDuplicateFailed();
-        });
+    } else {
+      void duplicateLayers(ctx.layerCommands, ctx.selectedLayerIds);
     }
   } else if (commandId === 'canvas.groupLayers') {
-    if (engine && selected && canGroupSelection(engine.document.model(), ctx.selectedLayerIds)) {
-      ctx.reportPreparedCommit(
-        groupLayers(engine, engine.projectId, ctx.selectedLayerIds, t('widgets.canvas.commands.groupLayers'))
-      );
-    }
+    groupLayers(ctx.layerCommands, ctx.selectedLayerIds);
   } else if (commandId === 'canvas.ungroupLayers') {
-    if (engine && selected && canUngroupSelection(engine.document.model(), ctx.selectedLayerIds)) {
-      ctx.reportPreparedCommit(ungroupLayers(engine, ctx.selectedLayerIds, t('widgets.canvas.commands.ungroupLayers')));
-    }
+    ungroupLayers(ctx.layerCommands, ctx.selectedLayerIds);
   } else if (commandId === 'canvas.mergeDown') {
-    // Share canMergeLayerDown with the layer menu so shortcuts respect identical eligibility.
-    if (engine && selectedLayer && canMergeLayerDown(document, selectedLayer.id, true)) {
-      void engine.layers.mergeLayerDown(selectedLayer.id).then(
-        (result) => {
-          if (result !== 'merged') {
-            ctx.reportLayerOperation(result);
-          }
-        },
-        () => ctx.reportLayerOperation('failed')
-      );
-    }
+    mergeSelectedLayerDown(engine, document, ctx.reportLayerOperation, ctx.reportMergeDownRefusal);
   }
 };

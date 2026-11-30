@@ -1,3 +1,4 @@
+/* oxlint-disable react-perf/jsx-no-new-object-as-prop, react-perf/jsx-no-new-array-as-prop */
 import type {
   GenerateLora,
   GenerateModelConfig,
@@ -6,9 +7,9 @@ import type {
 } from '@features/generation/core/types';
 
 import { ChakraProvider } from '@chakra-ui/react';
-import { seedArchitectureCapabilities } from '@features/generation/core/architectureCapabilities.testing';
 import { getDefaultGenerateSettings } from '@features/generation/core/baseGenerationPolicies';
 import { flushGenerateDrafts } from '@features/generation/react';
+import { seedArchitectureCapabilities } from '@features/models/core/architectureCapabilities.testing';
 import { system } from '@theme/system';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -18,6 +19,7 @@ import type { GenerateSettingsUpdate } from './generateDebounce';
 
 import { GenerateConceptsContent } from './GenerateConceptsSection';
 import { GenerationUiProvider, type GenerationUiAdapter } from './GenerationUiContext';
+import { GenerateIssuesProvider } from './shared/GenerateIssues';
 
 vi.mock('react-i18next', () => {
   const t = (key: string) => key;
@@ -29,7 +31,7 @@ seedArchitectureCapabilities();
 const LORA_MODEL: LoraModelConfig = { base: 'sdxl', key: 'lora-1', name: 'Ink Wash', type: 'lora' };
 const ADDED_LORA_MODEL: LoraModelConfig = { base: 'sdxl', key: 'lora-2', name: 'Chalk', type: 'lora' };
 const MAIN_MODEL: GenerateModelConfig = { base: 'sdxl', key: 'main-1', name: 'Base', type: 'main' };
-const SD3_MODEL: GenerateModelConfig = { base: 'sd-3', key: 'sd3', name: 'SD3', type: 'main' };
+const COGVIEW4_MODEL: GenerateModelConfig = { base: 'cogview4', key: 'cogview4', name: 'CogView4', type: 'main' };
 const LORA_MODELS = [LORA_MODEL];
 const LORA: GenerateLora = { isEnabled: true, model: LORA_MODEL, weight: 0.75 };
 const SETTINGS: GenerateSettings = { ...getDefaultGenerateSettings(), loras: [LORA] };
@@ -77,7 +79,6 @@ const render = async (selectedModel: GenerateModelConfig = MAIN_MODEL, settings 
   return { onCommit, renderProject, row: host };
 };
 
-/** The settings a recorded commit produces from the rendered ones. */
 const applied = (update: GenerateSettingsUpdate | undefined): GenerateLora | undefined =>
   (typeof update === 'function' ? update(SETTINGS) : { ...SETTINGS, ...update }).loras[0];
 
@@ -126,7 +127,6 @@ describe('GenerateConceptsContent', () => {
     expect(onCommit).toHaveBeenCalledTimes(1);
     const update = onCommit.mock.calls[0]?.[0];
     expect(typeof update).toBe('function');
-    // A weight that landed after this render must survive the add.
     const latest = { ...SETTINGS, loras: [{ ...LORA, weight: 0.9 }] };
     expect((update as (settings: GenerateSettings) => GenerateSettings)(latest).loras).toEqual([
       { ...LORA, weight: 0.9 },
@@ -185,7 +185,7 @@ describe('GenerateConceptsContent', () => {
   });
 
   it('explains instead of offering an always-empty picker when the model cannot use concepts', async () => {
-    const { row } = await render(SD3_MODEL, { ...SETTINGS, loras: [] });
+    const { row } = await render(COGVIEW4_MODEL, { ...SETTINGS, loras: [] });
 
     expect(row.querySelector('[data-testid="concept-picker"]')).toBeNull();
     expect(row.textContent).toContain('widgets.generate.conceptsUnsupported');
@@ -193,7 +193,7 @@ describe('GenerateConceptsContent', () => {
   });
 
   it('keeps concepts from another model removable when the model cannot use concepts', async () => {
-    const { row, onCommit } = await render(SD3_MODEL);
+    const { row, onCommit } = await render(COGVIEW4_MODEL);
 
     expect(row.textContent).toContain('Ink Wash');
     expect(row.textContent).toContain('widgets.generate.incompatible');
@@ -210,12 +210,68 @@ describe('GenerateConceptsContent', () => {
   });
 
   it('marks a same-family concept incompatible when the model cannot use concepts', async () => {
-    const sd3Lora: LoraModelConfig = { base: 'sd-3', key: 'sd3-lora', name: 'Glow', type: 'lora' };
-    const { row } = await render(SD3_MODEL, {
+    const cogView4Lora: LoraModelConfig = { base: 'cogview4', key: 'cogview4-lora', name: 'Glow', type: 'lora' };
+    const { row } = await render(COGVIEW4_MODEL, {
       ...SETTINGS,
-      loras: [{ isEnabled: true, model: sd3Lora, weight: 0.8 }],
+      loras: [{ isEnabled: true, model: cogView4Lora, weight: 0.8 }],
     });
 
     expect(row.textContent).toContain('widgets.generate.incompatible');
+  });
+});
+
+describe('a concept that is not installed', () => {
+  it('reads as blocked: its saved state, a locked switch, an error badge, and an issue icon with its Remove fix', async () => {
+    const missing: LoraModelConfig = { base: 'sdxl', key: 'gone', name: 'Gone', type: 'lora' };
+    const applyFix = vi.fn();
+    const issue = {
+      fix: { kind: 'removeConcept' as const, modelKey: missing.key },
+      id: `concepts:notInstalled:${missing.key}`,
+      message: 'Concept "Gone" is not installed. Remove it, or reinstall it.',
+      messageKey: 'widgets.generate.issues.conceptNotInstalled',
+      target: { field: 'concepts' as const, section: 'guidance' as const },
+    };
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    await act(() =>
+      root?.render(
+        <ChakraProvider value={system}>
+          <GenerationUiProvider
+            adapter={{ models: { ...ADAPTER.models, status: 'loaded' } } as unknown as GenerationUiAdapter}
+          >
+            <GenerateIssuesProvider applyFix={applyFix} issues={[issue]}>
+              <GenerateConceptsContent
+                loraModels={LORA_MODELS}
+                loras={[LORA, { isEnabled: true, model: missing, weight: 0.5 }]}
+                projectId="project-1"
+                selectedModel={MAIN_MODEL}
+                onCommit={vi.fn()}
+              />
+            </GenerateIssuesProvider>
+          </GenerationUiProvider>
+        </ChakraProvider>
+      )
+    );
+    const missingRow = host.querySelector('[role="group"][aria-label="Gone"]')!.closest('[role="listitem"]')!;
+    const installedRow = host.querySelector('[role="group"][aria-label="Ink Wash"]')!.closest('[role="listitem"]')!;
+    const toggle = missingRow.querySelector<HTMLElement>('[role="switch"], input[type="checkbox"]')!;
+
+    expect(missingRow.textContent).toContain('widgets.generate.notInstalled');
+    expect(toggle.matches(':checked') || toggle.getAttribute('aria-checked') === 'true').toBe(true);
+    expect(toggle.matches(':disabled') || toggle.getAttribute('aria-disabled') === 'true').toBe(true);
+    const icon = missingRow.querySelector<HTMLButtonElement>('button[data-issue-ids]')!;
+    expect(icon.getAttribute('data-issue-ids')).toBe(issue.id);
+    expect(icon.getAttribute('aria-label')).toBe('widgets.generate.issuesNamed');
+    expect(installedRow.querySelector('[data-issue-ids]')).toBeNull();
+
+    await act(() => icon.click());
+    await expect.poll(() => document.querySelector('[data-issue-id] [data-issue-fix]')).not.toBeNull();
+    expect(document.querySelector('[data-issue-id]')?.textContent).toContain(
+      'widgets.generate.issues.conceptNotInstalled'
+    );
+    await act(() => document.querySelector<HTMLButtonElement>('[data-issue-id] [data-issue-fix]')!.click());
+
+    expect(applyFix).toHaveBeenCalledExactlyOnceWith(issue.fix);
   });
 });

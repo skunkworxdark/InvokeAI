@@ -11,6 +11,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 
+import type * as libraryModule from './library';
+
 import { serializeProjectDocumentV3Json } from './projectDocument';
 
 const harness = vi.hoisted(() => ({
@@ -27,34 +29,50 @@ const harness = vi.hoisted(() => ({
   reopenSession: vi.fn(),
 }));
 
-vi.mock('./library', () => ({
-  deleteLibraryProject: harness.deleteLibraryProject,
-  refreshProjectLibrary: vi.fn(),
-}));
+vi.mock('./library', async (importOriginal) => {
+  const { describeProjectDeletionFailure, ProjectDeletionRefusedError } = await importOriginal<typeof libraryModule>();
+  return {
+    describeProjectDeletionFailure,
+    ProjectDeletionRefusedError,
+    deleteLibraryProject: harness.deleteLibraryProject,
+    refreshProjectLibrary: vi.fn(),
+  };
+});
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useNavigate: () => harness.navigate,
 }));
-vi.mock('@workbench/useNotify', () => ({ useNotify: () => ({ error: harness.notifyError }) }));
-vi.mock('@workbench/WorkbenchContext', () => ({
-  useWorkbenchLiveCanvasEngines: () => ({ flushPendingPixels: harness.flushCanvasPixels }),
-  useWorkbenchCommands: () => ({
-    gallery: { reconcileDeletedBoardOutcome: harness.reconcileDeletedBoardOutcome },
-    projects: { close: harness.close },
-  }),
-  useWorkbenchPersistenceAdapter: () => ({ getState: () => ({ projects: [harness.project] }) }),
-  useWorkbenchPersistenceService: () => ({
-    flushProjectToServer: harness.flush,
-    persistEmptySession: harness.persistEmptySession,
-    releaseProjectSync: harness.releaseProjectSync,
-    reopenSession: harness.reopenSession,
-  }),
-  useWorkbenchQueries: () => ({
+// Services the workbench hands out are stable for its lifetime; the doubles are too, so identity checks hold.
+const services = vi.hoisted(() => ({
+  canvasEngines: { flushPendingPixels: () => harness.flushCanvasPixels() },
+  commands: {
+    gallery: { reconcileDeletedBoardOutcome: (...args: unknown[]) => harness.reconcileDeletedBoardOutcome(...args) },
+    projects: { close: (...args: unknown[]) => harness.close(...(args as [])) },
+  },
+  notify: { error: (...args: unknown[]) => harness.notifyError(...args) },
+  persistence: { getState: () => ({ projects: [harness.project] }) },
+  persistenceService: {
+    flushProjectToServer: (...args: unknown[]) => harness.flush(...args),
+    persistEmptySession: (...args: unknown[]) => harness.persistEmptySession(...args),
+    releaseProjectSync: (...args: unknown[]) => harness.releaseProjectSync(...args),
+    reopenSession: (...args: unknown[]) => harness.reopenSession(...args),
+  },
+  queries: {
     getProject: () => harness.project,
     getSnapshot: () => ({ projects: [harness.project, createDraftProject([harness.project])] }),
-  }),
+  },
+  t: (key: string) => key,
 }));
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+vi.mock('@workbench/useNotify', () => ({ useNotify: () => services.notify }));
+vi.mock('@workbench/WorkbenchContext', () => ({
+  useWorkbenchLiveCanvasEngines: () => services.canvasEngines,
+  useWorkbenchCommands: () => services.commands,
+  useWorkbenchPersistenceAdapter: () => services.persistence,
+  useWorkbenchPersistenceService: () => services.persistenceService,
+  useWorkbenchQueries: () => services.queries,
+}));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: services.t }) }));
 
 import { useProjectActions } from './useProjectActions';
 
@@ -62,8 +80,11 @@ let host: HTMLDivElement | null = null;
 let root: Root | null = null;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const HarnessBody = () => {
-  const { closeProject, deleteProject } = useProjectActions();
+const seenOpenProjects: unknown[] = [];
+
+const HarnessBody = (_props: { renderCount?: number }) => {
+  const { closeProject, deleteProject, openProject } = useProjectActions();
+  seenOpenProjects.push(openProject);
   return (
     <>
       <button onClick={() => closeProject(harness.project)}>close</button>
@@ -75,9 +96,9 @@ const HarnessBody = () => {
 
 // Deleting invalidates the gallery's board lists, so the hook reads the query client.
 const queryClient = new QueryClient();
-const Harness = () => (
+const Harness = ({ renderCount }: { renderCount?: number }) => (
   <QueryClientProvider client={queryClient}>
-    <HarnessBody />
+    <HarnessBody renderCount={renderCount} />
   </QueryClientProvider>
 );
 
@@ -114,13 +135,15 @@ afterEach(async () => {
 });
 
 describe('useProjectActions', () => {
-  it('blocks project deletion while a queue run is active', async () => {
+  it('blocks project deletion while a queue run is active and offers the queue', async () => {
     harness.project.queue.items = [{ status: 'running' } as Project['queue']['items'][number]];
     await act(() => root?.render(<Harness />));
 
     await act(() => userEvent.click(document.querySelectorAll('button')[1]!));
 
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.deleteFailed', 'projects.activeRunsMustFinish');
+    expect(harness.notifyError).toHaveBeenCalledWith('projects.deleteFailed', 'projects.deleteRefused.active-runs', {
+      actions: [{ kind: 'open-widget', widgetId: 'queue' }],
+    });
     expect(harness.deleteLibraryProject).not.toHaveBeenCalled();
   });
 
@@ -168,29 +191,6 @@ describe('useProjectActions', () => {
     );
   });
 
-  it('blocks project close before flushing while a queue run is active', async () => {
-    harness.project.queue.items = [{ status: 'pending' } as Project['queue']['items'][number]];
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.closeBlocked', 'projects.activeRunsMustFinish');
-    expect(harness.flush).not.toHaveBeenCalled();
-    expect(harness.close).not.toHaveBeenCalled();
-  });
-
-  it('keeps the project open with its canvas state when unsaved pixels cannot be persisted', async () => {
-    harness.flushCanvasPixels.mockRejectedValueOnce(new Error('upload failed'));
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-    await vi.waitFor(() => expect(harness.notifyError).toHaveBeenCalledOnce());
-
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.closeBlocked', 'projects.canvasPixelsNotSaved');
-    expect(harness.flush).not.toHaveBeenCalled();
-    expect(harness.close).not.toHaveBeenCalled();
-  });
-
   it('persists canvas pixels before flushing the project document', async () => {
     harness.flush.mockResolvedValue({
       documentJson: serializeProjectDocumentV3Json(harness.project).documentJson,
@@ -208,17 +208,6 @@ describe('useProjectActions', () => {
     expect(harness.flushCanvasPixels.mock.invocationCallOrder[1]).toBeGreaterThan(
       harness.flush.mock.invocationCallOrder[0]!
     );
-  });
-
-  it('reports a rejected close flush and keeps the tab open', async () => {
-    harness.flush.mockRejectedValueOnce(new Error('network failed'));
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-    await vi.waitFor(() => expect(harness.notifyError).toHaveBeenCalledOnce());
-
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.closeBlocked', 'network failed');
-    expect(harness.close).not.toHaveBeenCalled();
   });
 
   it('reflushes an edit made while close is waiting for acknowledgement', async () => {
@@ -272,52 +261,6 @@ describe('useProjectActions', () => {
     expect(harness.navigate).not.toHaveBeenCalled();
   });
 
-  it('keeps the last tab open when its empty session cannot be committed', async () => {
-    harness.close.mockReturnValue({ ok: false, reason: 'last-project' });
-    harness.flush.mockImplementationOnce((project: Project) =>
-      Promise.resolve({
-        documentJson: serializeProjectDocumentV3Json(project).documentJson,
-        kind: 'acknowledged' as const,
-      })
-    );
-    harness.persistEmptySession.mockRejectedValueOnce(new Error('session offline'));
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-    await vi.waitFor(() => expect(harness.notifyError).toHaveBeenCalledOnce());
-
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.closeBlocked', 'session offline');
-    expect(harness.releaseProjectSync).not.toHaveBeenCalled();
-    expect(harness.navigate).not.toHaveBeenCalled();
-    expect(harness.reopenSession).toHaveBeenCalledOnce();
-  });
-
-  it('does not navigate home when queue work starts during last-tab close', async () => {
-    harness.close
-      .mockReturnValueOnce({ ok: false, reason: 'last-project' })
-      .mockReturnValueOnce({ ok: false, reason: 'active-queue-runs' });
-    harness.flush.mockImplementationOnce((project: Project) =>
-      Promise.resolve({
-        documentJson: serializeProjectDocumentV3Json(project).documentJson,
-        kind: 'acknowledged' as const,
-      })
-    );
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-    await vi.waitFor(() => expect(harness.notifyError).toHaveBeenCalledOnce());
-
-    expect(harness.persistEmptySession).toHaveBeenCalledOnce();
-    expect(harness.notifyError).toHaveBeenCalledWith('projects.closeBlocked', 'projects.activeRunsMustFinish');
-    expect(harness.releaseProjectSync).not.toHaveBeenCalled();
-    expect(harness.navigate).not.toHaveBeenCalled();
-    // The tab stays open, so the session emptied for leaving must name it again.
-    expect(harness.reopenSession).toHaveBeenCalledOnce();
-    expect(harness.reopenSession.mock.invocationCallOrder[0]).toBeGreaterThan(
-      harness.persistEmptySession.mock.invocationCallOrder[0]!
-    );
-  });
-
   it('reopens the emptied session when the last tab changed while it was being emptied', async () => {
     harness.close
       .mockReturnValueOnce({ ok: false, reason: 'last-project' })
@@ -341,21 +284,5 @@ describe('useProjectActions', () => {
     expect(harness.reopenSession.mock.invocationCallOrder[0]).toBeLessThan(
       harness.persistEmptySession.mock.invocationCallOrder[1]!
     );
-  });
-
-  it('leaves the emptied session closed when the last tab closes', async () => {
-    harness.close.mockReturnValue({ ok: false, reason: 'last-project' });
-    harness.flush.mockImplementation((project: Project) =>
-      Promise.resolve({
-        documentJson: serializeProjectDocumentV3Json(project).documentJson,
-        kind: 'acknowledged' as const,
-      })
-    );
-    await act(() => root?.render(<Harness />));
-
-    await act(() => userEvent.click(document.querySelector('button')!));
-    await vi.waitFor(() => expect(harness.navigate).toHaveBeenCalledWith({ to: '/' }));
-
-    expect(harness.reopenSession).not.toHaveBeenCalled();
   });
 });

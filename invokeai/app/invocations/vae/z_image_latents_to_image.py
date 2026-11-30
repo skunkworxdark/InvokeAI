@@ -22,6 +22,7 @@ from invokeai.backend.util.vae_tiling_scope import MIN_TILE_SAMPLE_SIZE, scoped_
 from invokeai.backend.util.vae_working_memory import (
     estimate_vae_working_memory_flux,
     should_pretile_vae_decode,
+    vae_compute_dtype,
 )
 
 
@@ -51,7 +52,9 @@ class ZImageLatentsToImageInvocation(BaseInvocation, WithMetadata, WithBoard):
 
     @torch.no_grad()
     def invoke(self, context: InvocationContext) -> ImageOutput:
-        latents = context.tensors.load(self.latents.latents_name)
+        # The node returns the first image only, so decode only the first sample: the VAE and its working-memory
+        # estimate see a batch of one however many samples the latents carry.
+        latents = context.tensors.load(self.latents.latents_name)[:1]
 
         vae_info = context.models.load(self.vae.vae)
         if not isinstance(vae_info.model, AutoencoderKL):
@@ -98,7 +101,7 @@ class ZImageLatentsToImageInvocation(BaseInvocation, WithMetadata, WithBoard):
                     "VAE model type changed unexpectedly after loading."
                 )
 
-            vae_dtype = next(iter(vae.parameters())).dtype
+            vae_dtype = vae_compute_dtype(vae)
             # Use the VAE's intended compute device (CUDA/MPS, or CPU if configured cpu_only). Do NOT infer it from
             # current param residency: partial loading may have temporarily offloaded all weights to RAM, which would
             # wrongly place the latents (and thus the whole decode) on the CPU (see #9373).

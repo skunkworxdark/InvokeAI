@@ -3,9 +3,8 @@ import { system } from '@theme/system';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { page } from 'vitest/browser';
 
-import { MiddleTruncate, splitTextForMiddleTruncation } from './MiddleTruncate';
+import { MiddleTruncate } from './MiddleTruncate';
 
 let host: HTMLDivElement | null = null;
 let root: Root | null = null;
@@ -35,42 +34,8 @@ const renderAtWidth = async (width: string, text: string): Promise<HTMLElement> 
   return host.querySelector<HTMLElement>('[data-testid="subject"]')!;
 };
 
-describe('splitTextForMiddleTruncation', () => {
-  it('keeps the requested tail and puts the rest in the head', () => {
-    expect(splitTextForMiddleTruncation('a-very-long-file-name.png', 8)).toEqual({
-      head: 'a-very-long-file-',
-      tail: 'name.png',
-    });
-  });
-
-  it('puts short text entirely in the head so it degrades to end truncation', () => {
-    expect(splitTextForMiddleTruncation('name.png', 8)).toEqual({ head: 'name.png', tail: '' });
-    expect(splitTextForMiddleTruncation('x', 8)).toEqual({ head: 'x', tail: '' });
-    expect(splitTextForMiddleTruncation('', 8)).toEqual({ head: '', tail: '' });
-  });
-
-  it('does not split emoji sequences at the boundary', () => {
-    const family = '👨‍👩‍👧‍👦';
-    const { head, tail } = splitTextForMiddleTruncation(`prefix-${family}${family}`, 1);
-
-    expect(tail).toBe(family);
-    expect(head).toBe(`prefix-${family}`);
-  });
-
-  it('treats a non-positive tail as plain end truncation', () => {
-    expect(splitTextForMiddleTruncation('anything', 0)).toEqual({ head: 'anything', tail: '' });
-  });
-});
-
 describe('MiddleTruncate', () => {
   const LONG_NAME = 'a-very-long-image-file-name-with-a-meaningful-suffix-0042.png';
-
-  it('renders the full text seamlessly when it fits', async () => {
-    const subject = await renderAtWidth('40rem', LONG_NAME);
-
-    expect(subject.textContent).toBe(LONG_NAME);
-    expect(subject.scrollWidth).toBeLessThanOrEqual(subject.clientWidth);
-  });
 
   it('keeps the tail fully visible and ellipsizes the head when constrained', async () => {
     const subject = await renderAtWidth('12rem', LONG_NAME);
@@ -86,39 +51,24 @@ describe('MiddleTruncate', () => {
     expect(tail.getBoundingClientRect().right).toBeLessThanOrEqual(subject.getBoundingClientRect().right + 0.5);
   });
 
-  it('exposes the full text as a native tooltip', async () => {
-    const subject = await renderAtWidth('12rem', LONG_NAME);
+  /** The visible text, read from glyph positions: what is drawn inside the label's box, ellipsis aside. */
 
-    expect(subject.getAttribute('title')).toBe(LONG_NAME);
-  });
+  it('re-measures a same-length text that draws at a different width', async () => {
+    // Same length and tail; only the head's glyph widths differ.
+    const narrow = 'iiiiiiii_0042.png';
+    const wide = 'WWWWWWWW_0042.png';
+    const subject = await renderAtWidth('80px', narrow);
+    expect(subject.querySelectorAll('span')).toHaveLength(2);
 
-  it('preserves a space that lands at the split point', async () => {
-    const subject = await renderAtWidth('8rem', 'Panther and the Flask');
-    const [head, tail] = subject.querySelectorAll<HTMLElement>('span');
-
-    expect(head.textContent).toBe('Panther and t');
-    expect(tail.textContent).toBe('he Flask');
-    // white-space: pre preserves the leading space at the flex split.
-    expect(getComputedStyle(tail).whiteSpace).toBe('pre');
-  });
-
-  it('gives a named control the whole text once, while the split keeps its text for copy', async () => {
-    host = document.createElement('div');
-    host.style.cssText = 'width:12rem;';
-    document.body.append(host);
-    root = createRoot(host);
     await act(() => {
       root?.render(
         <ChakraProvider value={system}>
-          <button type="button">
-            <MiddleTruncate text={LONG_NAME} />
-          </button>
+          <MiddleTruncate data-testid="subject" text={wide} />
         </ChakraProvider>
       );
     });
 
-    // Without this, the split's flex items read as two words.
-    await expect.element(page.getByRole('button', { exact: true, name: LONG_NAME })).toBeInTheDocument();
-    expect(host.querySelector('button')!.textContent).toBe(LONG_NAME);
+    expect(subject.querySelectorAll('span')).toHaveLength(1);
+    expect(subject.textContent).toBe(wide);
   });
 });

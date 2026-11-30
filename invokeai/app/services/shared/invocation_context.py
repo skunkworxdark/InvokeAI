@@ -1,7 +1,8 @@
+from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+from typing import IO, TYPE_CHECKING, Any, Callable, Optional, Union
 
 from dynamicprompts.wildcards import WildcardManager
 from PIL.Image import Image
@@ -21,6 +22,7 @@ from invokeai.app.services.board_access.board_access_common import (
 from invokeai.app.services.board_records.board_records_common import BoardRecordNotFoundException, BoardRecordOrderBy
 from invokeai.app.services.boards.boards_common import BoardDTO
 from invokeai.app.services.config.config_default import InvokeAIAppConfig
+from invokeai.app.services.files.files_common import FileDTO
 from invokeai.app.services.image_records.image_records_common import ImageCategory, ResourceOrigin
 from invokeai.app.services.images.images_common import ImageDTO
 from invokeai.app.services.invocation_services import InvocationServices
@@ -30,10 +32,13 @@ from invokeai.app.services.shared.execution_effects import ExecutionEffectsRecor
 from invokeai.app.services.shared.pagination import SQLiteDirection
 from invokeai.app.services.videos.videos_common import VideoDTO
 from invokeai.app.services.wildcard_records.wildcard_records_common import build_wildcard_manager
-from invokeai.app.util.step_callback import diffusion_step_callback
+from invokeai.app.util.step_callback import PreviewRender, diffusion_step_callback
+from invokeai.app.util.tiny_autoencoder_previews import TinyAutoencoderPreviews
 from invokeai.backend.model_manager.configs.base import Config_Base
 from invokeai.backend.model_manager.configs.factory import AnyModelConfig
+from invokeai.backend.model_manager.configs.roles import serves_as, view_as
 from invokeai.backend.model_manager.load.load_base import LoadedModel, LoadedModelWithoutConfig
+from invokeai.backend.model_manager.load.model_cache.model_cache import MODEL_LOAD_LOCK
 from invokeai.backend.model_manager.taxonomy import AnyModel, BaseModelType, ModelFormat, ModelType, SubModelType
 from invokeai.backend.stable_diffusion.diffusers_pipeline import PipelineIntermediateState
 from invokeai.backend.stable_diffusion.diffusion.conditioning_data import ConditioningFieldData
@@ -42,6 +47,7 @@ from invokeai.backend.util.devices import TorchDevice
 if TYPE_CHECKING:
     from invokeai.app.invocations.baseinvocation import BaseInvocation
     from invokeai.app.invocations.model import ModelIdentifierField
+    from invokeai.app.services.files.files_base import FileServiceBase
     from invokeai.app.services.session_queue.session_queue_common import SessionQueueItem
     from invokeai.app.services.shared.execution_engine.child import ChildExecutionCapability
 
@@ -90,6 +96,10 @@ class InvocationContextData:
     """Engine-owned saved-workflow authorization callback, when enabled."""
     execution_workflow_inputs: dict[str, Any] | None = None
     """Resolved saved-workflow inputs supplied by the execution adapter."""
+    invocation_resources: ExitStack = field(default_factory=ExitStack)
+    """What the context holds for this run of the invocation, such as a Tiny AutoEncoder locked for previews.
+
+    Whoever runs the invocation closes it once the invocation returns or raises."""
 
 
 class InvocationContextInterface:
@@ -248,6 +258,47 @@ class LoggerInterface(InvocationContextInterface):
         self._services.logger.error(message)
 
 
+class FilesInterface(InvocationContextInterface):
+    def get_dto(self, file_id: str) -> FileDTO:
+        """Gets metadata for a managed file.
+
+        Args:
+            file_id: The managed file ID.
+
+        Returns:
+            The file DTO.
+        """
+        return self._get_files_service().get_dto(file_id, user_id=self._data.queue_item.user_id)
+
+    def get_path(self, file_id: str) -> Path:
+        """Gets the server-side path to a managed file.
+
+        Args:
+            file_id: The managed file ID.
+
+        Returns:
+            The path to the managed file on the InvokeAI server.
+        """
+        return self._get_files_service().get_path(file_id, user_id=self._data.queue_item.user_id)
+
+    def open(self, file_id: str, mode: str = "rb") -> IO[Any]:
+        """Opens a managed file for reading.
+
+        Args:
+            file_id: The managed file ID.
+            mode: The read mode to use. Supported values are "rb" and "r".
+
+        Returns:
+            A readable file object.
+        """
+        return self._get_files_service().open(file_id, mode=mode, user_id=self._data.queue_item.user_id)
+
+    def _get_files_service(self) -> "FileServiceBase":
+        if self._services.files is None:
+            raise RuntimeError("The managed files service is not available.")
+        return self._services.files
+
+
 class ImagesInterface(InvocationContextInterface):
     def __init__(self, services: InvocationServices, data: InvocationContextData, util: "UtilInterface") -> None:
         super().__init__(services, data)
@@ -322,8 +373,14 @@ class ImagesInterface(InvocationContextInterface):
         workflow_ = self._get_workflow_json()
 
         graph_ = None
+        resolved_inputs = None
         if self._data.queue_item.session.graph:
+            # The editor's graph-only fallback needs the complete authoring graph.
             graph_ = self._data.queue_item.session.graph.model_dump_json()
+            # Record resolved inputs for this image, without expanding metadata with sibling iterations.
+            resolved_inputs = self._data.queue_item.session.execution_graph._get_invocation_input_graph(
+                self._data.invocation
+            ).model_dump_json()
 
         return self._services.images.create(
             image=image,
@@ -334,6 +391,7 @@ class ImagesInterface(InvocationContextInterface):
             image_origin=ResourceOrigin.INTERNAL,
             workflow=workflow_,
             graph=graph_,
+            resolved_inputs=resolved_inputs,
             session_id=self._data.queue_item.session_id,
             node_id=self._data.invocation.id,
             user_id=self._data.queue_item.user_id,
@@ -360,6 +418,8 @@ class ImagesInterface(InvocationContextInterface):
                 self._services.logger.warning(
                     f"Could not convert image from {image.mode} to {mode}. Using original mode instead."
                 )
+                # the service hands out its cached object: the fallback must not return it
+                image = image.copy()
         else:
             # copy the image to prevent the user from modifying the original
             image = image.copy()
@@ -570,6 +630,20 @@ class ModelsInterface(InvocationContextInterface):
         super().__init__(services, data)
         self._util = util
 
+    def _resolve(self, identifier: Union[str, "ModelIdentifierField"]) -> AnyModelConfig:
+        """The record an identifier names, or its view in the role the identifier asks for.
+
+        A key names the stored record. A field names the type the model is asked for in: when that is not the record's
+        own type but one it serves as, the result is the record's view in that role. Any other type returns the record
+        unchanged, so the node's own validation sees a mismatch.
+        """
+        if isinstance(identifier, str):
+            return self._services.model_manager.store.get_model(identifier)
+        config = self._services.model_manager.store.get_model(identifier.key)
+        if identifier.type != config.type and serves_as(config, identifier.type):
+            return view_as(config, identifier.type)
+        return config
+
     def exists(self, identifier: Union[str, "ModelIdentifierField"]) -> bool:
         """Check if a model exists.
 
@@ -590,7 +664,8 @@ class ModelsInterface(InvocationContextInterface):
         """Load a model.
 
         Args:
-            identifier: The key or ModelField representing the model.
+            identifier: The key or ModelField representing the model. A ModelField's `type` is the type the model is
+                loaded as, its own type or a role it serves as (see `Config_Base.roles`).
             submodel_type: The submodel of the model to get.
 
         Returns:
@@ -600,11 +675,9 @@ class ModelsInterface(InvocationContextInterface):
         # The model manager emits events as it loads the model. It needs the context data to build
         # the event payloads.
 
-        if isinstance(identifier, str):
-            model = self._services.model_manager.store.get_model(identifier)
-        else:
+        if not isinstance(identifier, str):
             submodel_type = submodel_type or identifier.submodel_type
-            model = self._services.model_manager.store.get_model(identifier.key)
+        model = self._resolve(identifier)
 
         self._raise_if_external(model)
 
@@ -653,6 +726,8 @@ class ModelsInterface(InvocationContextInterface):
         so the next, larger load does not have to compete with it for VRAM. The model stays in the RAM cache, so
         a subsequent load only re-streams it back to VRAM rather than rebuilding it from disk.
 
+        The caller must not hold `MODEL_LOAD_LOCK`; this method acquires its read lock.
+
         Args:
             identifier: The key or ModelField representing the model to offload.
 
@@ -660,7 +735,8 @@ class ModelsInterface(InvocationContextInterface):
             The number of VRAM bytes freed.
         """
         key = identifier if isinstance(identifier, str) else identifier.key
-        return self._services.model_manager.load.ram_cache.offload_model_from_vram(key)
+        with MODEL_LOAD_LOCK.read_lock():
+            return self._services.model_manager.load.ram_cache.offload_model_from_vram(key)
 
     def make_room_in_vram(self, vram_bytes_needed: int) -> int:
         """Offload unlocked cached models from VRAM until `vram_bytes_needed` bytes are free on this thread's
@@ -672,6 +748,8 @@ class ModelsInterface(InvocationContextInterface):
         and would otherwise only get whatever they happened to leave free. The configured working-memory reserve
         is kept free on top of the request.
 
+        The caller must not hold `MODEL_LOAD_LOCK`; this method acquires its read lock.
+
         Args:
             vram_bytes_needed: The VRAM footprint the caller is about to allocate.
 
@@ -680,7 +758,8 @@ class ModelsInterface(InvocationContextInterface):
             (in-use) models are never offloaded, so the request is not guaranteed: compare the result with
             `vram_bytes_needed` before allocating.
         """
-        return self._services.model_manager.load.ram_cache.make_room_in_vram(vram_bytes_needed)
+        with MODEL_LOAD_LOCK.read_lock():
+            return self._services.model_manager.load.ram_cache.make_room_in_vram(vram_bytes_needed)
 
     @staticmethod
     def _raise_if_external(model: AnyModelConfig) -> None:
@@ -691,15 +770,14 @@ class ModelsInterface(InvocationContextInterface):
         """Get a model's config.
 
         Args:
-            identifier: The key or ModelField representing the model.
+            identifier: The key or ModelField representing the model. A ModelField's `type` selects the role. The
+                config is the record's view in that type when it serves as it (see `Config_Base.roles`), else the
+                stored record.
 
         Returns:
             The model's config.
         """
-        if isinstance(identifier, str):
-            return self._services.model_manager.store.get_model(identifier)
-        else:
-            return self._services.model_manager.store.get_model(identifier.key)
+        return self._resolve(identifier)
 
     def search_by_path(self, path: Path) -> list[AnyModelConfig]:
         """Search for models by path.
@@ -762,6 +840,7 @@ class ModelsInterface(InvocationContextInterface):
         self,
         model_path: Path,
         loader: Optional[Callable[[Path], AnyModel]] = None,
+        part_of: Optional[tuple[str, str]] = None,
     ) -> LoadedModelWithoutConfig:
         """
         Load the model file located at the indicated path
@@ -774,13 +853,16 @@ class ModelsInterface(InvocationContextInterface):
         Args:
             path: A model Path
             loader: A Callable that expects a Path and returns a dict[str|int, Any]
+            part_of: (model key, part name) for a part of an installed model, dropped along with that model.
 
         Returns:
             A LoadedModelWithoutConfig object.
         """
 
         self._util.signal_progress(f"Loading model {model_path.name}")
-        return self._services.model_manager.load.load_model_from_path(model_path=model_path, loader=loader)
+        return self._services.model_manager.load.load_model_from_path(
+            model_path=model_path, loader=loader, part_of=part_of
+        )
 
     def load_remote_model(
         self,
@@ -851,6 +933,7 @@ class UtilInterface(InvocationContextInterface):
     ) -> None:
         super().__init__(services, data)
         self._is_canceled = is_canceled
+        self._previews: TinyAutoencoderPreviews | None = None
 
     def is_canceled(self) -> bool:
         """Checks if the current session has been canceled.
@@ -873,10 +956,11 @@ class UtilInterface(InvocationContextInterface):
         """
 
         diffusion_step_callback(
-            signal_progress=self.signal_progress,
+            signal_preview=self._signal_preview,
             intermediate_state=intermediate_state,
             base_model=base_model,
             is_canceled=self.is_canceled,
+            render=self._get_previews().render,
         )
 
     def flux_step_callback(self, intermediate_state: PipelineIntermediateState) -> None:
@@ -891,10 +975,11 @@ class UtilInterface(InvocationContextInterface):
         """
 
         diffusion_step_callback(
-            signal_progress=self.signal_progress,
+            signal_preview=self._signal_preview,
             intermediate_state=intermediate_state,
             base_model=BaseModelType.Flux,
             is_canceled=self.is_canceled,
+            render=self._get_previews().render,
         )
 
     def flux2_step_callback(self, intermediate_state: PipelineIntermediateState) -> None:
@@ -906,10 +991,11 @@ class UtilInterface(InvocationContextInterface):
         """
 
         diffusion_step_callback(
-            signal_progress=self.signal_progress,
+            signal_preview=self._signal_preview,
             intermediate_state=intermediate_state,
             base_model=BaseModelType.Flux2,
             is_canceled=self.is_canceled,
+            render=self._get_previews().render,
         )
 
     def signal_progress(
@@ -966,6 +1052,22 @@ class UtilInterface(InvocationContextInterface):
                 original size.
         """
 
+        if image is not None:
+            self._signal_preview(message, percentage, lambda: (image, image_size))
+            return
+
+        # See _signal_preview: imageless progress is a step boundary too.
+        TorchDevice.flush_deferred_empty_cache()
+        self._services.events.emit_invocation_progress(
+            queue_item=self._data.queue_item,
+            invocation=self._data.invocation,
+            message=message,
+            percentage=percentage,
+        )
+
+    def _signal_preview(self, message: str, percentage: float | None, render: PreviewRender) -> None:
+        """Signal an image-bearing progress frame, rendering the image only if the frame is emitted."""
+
         # Every denoise loop reports here once per step, so this is where a busy worker reaches a
         # natural boundary in its own GPU work. If a peer deferred a process-global empty_cache
         # (skipped so as not to stall THIS worker mid-step), run it now, from this thread, where
@@ -973,33 +1075,45 @@ class UtilInterface(InvocationContextInterface):
         # blocks. A flag test when nothing is pending.
         TorchDevice.flush_deferred_empty_cache()
 
-        queue_item = self._data.queue_item
-
-        if image is None:
-            self._services.events.emit_invocation_progress(
-                queue_item=queue_item,
-                invocation=self._data.invocation,
-                message=message,
-                percentage=percentage,
-            )
-            return
-
         # Image-bearing frames are revisioned and throttled by the preview store, and the emitted
         # event is retained there so a reconnecting client can be given the latest frame instead
-        # of waiting for the next step. Throttled frames are dropped before the JPEG encode.
+        # of waiting for the next step. Throttled frames are dropped before the render and the
+        # JPEG encode. A Tiny AutoEncoder's frames are expensive enough to widen the interval.
+        queue_item = self._data.queue_item
         previews = self._services.progress_previews
-        revision = previews.reserve_revision(queue_item.item_id, queue_item.session_id, percentage)
+        renderer = self._get_previews()
+        revision = previews.reserve_revision(
+            queue_item.item_id, queue_item.session_id, percentage, min_interval_s=renderer.min_frame_interval_s
+        )
         if revision is None:
             return
+        with renderer.measure_frame():
+            image, image_size = render()
+            progress_image = ProgressImage.build(image, image_size)
         event = self._services.events.emit_invocation_progress(
             queue_item=queue_item,
             invocation=self._data.invocation,
             message=message,
             percentage=percentage,
-            image=ProgressImage.build(image, image_size),
+            image=progress_image,
             revision=revision,
         )
         previews.record(event)
+
+    def _get_previews(self) -> TinyAutoencoderPreviews:
+        """What renders and paces this invocation's preview frames, created on the first one.
+
+        With `tiny_autoencoder_previews` off, it renders every frame linearly at the store's interval.
+        """
+        if self._previews is None:
+            self._previews = TinyAutoencoderPreviews(
+                self._services,
+                user_id=self._data.queue_item.user_id,
+                enabled=self._services.configuration.tiny_autoencoder_previews,
+            )
+            # A TAE stays locked from the first preview until the invocation's runner closes this.
+            self._data.invocation_resources.callback(self._previews.close)
+        return self._previews
 
 
 class WildcardsInterface(InvocationContextInterface):
@@ -1024,6 +1138,7 @@ class InvocationContext:
         config (ConfigInterface): The app config.
         util (UtilInterface): Utility methods, including a method to check if an invocation was canceled and step callbacks.
         boards (BoardsInterface): Methods to interact with boards.
+        files (FilesInterface): Methods to read managed files uploaded for node inputs.
         wildcards (WildcardsInterface): Access to the queueing user's wildcards.
     """
 
@@ -1038,6 +1153,7 @@ class InvocationContext:
         config: ConfigInterface,
         util: UtilInterface,
         boards: BoardsInterface,
+        files: FilesInterface,
         wildcards: WildcardsInterface,
         data: InvocationContextData,
         services: InvocationServices,
@@ -1061,6 +1177,8 @@ class InvocationContext:
         """Utility methods, including a method to check if an invocation was canceled and step callbacks."""
         self.boards = boards
         """Methods to interact with boards."""
+        self.files = files
+        """Methods to read managed files uploaded for node inputs."""
         self.wildcards = wildcards
         """Access to the queueing user's wildcards."""
         self._data = data
@@ -1104,6 +1222,7 @@ def build_invocation_context(
     images = ImagesInterface(services=services, data=data, util=util)
     videos = VideosInterface(services=services, data=data, util=util)
     boards = BoardsInterface(services=services, data=data)
+    files = FilesInterface(services=services, data=data)
     wildcards = WildcardsInterface(services=services, data=data)
 
     if execution_effects is None:
@@ -1121,6 +1240,7 @@ def build_invocation_context(
         conditioning=conditioning,
         services=services,
         boards=boards,
+        files=files,
         wildcards=wildcards,
         execution_effects=execution_effects,
     )

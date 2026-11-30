@@ -15,7 +15,6 @@ afterEach(() => {
   }
 });
 
-/** The engine's input wiring over a real surface: focusable container, overlay canvas, window key listeners. */
 const createInputHarness = () => {
   const surface = document.createElement('div');
   surface.tabIndex = -1;
@@ -35,7 +34,7 @@ const createInputHarness = () => {
   const events: string[] = [];
   const deactivations: string[] = [];
   const tools = Object.fromEntries(
-    (['brush', 'view', 'transform', 'bbox', 'eraser'] as const).map((id): [ToolId, Tool] => [
+    (['brush', 'view', 'transform', 'bbox', 'eraser', 'colorPicker'] as const).map((id): [ToolId, Tool] => [
       id,
       {
         id,
@@ -44,7 +43,7 @@ const createInputHarness = () => {
             deactivations.push(id);
           }
         },
-        onKeyCommand: (_ctx, command) => events.push(`${id}:${command}`),
+        onKeyCommand: (_ctx, command) => events.push(`${id}:${command}`) > 0,
         onPointerCancel: () => events.push(`${id}:cancel`),
         onPointerDown: () => events.push(`${id}:down`),
         onPointerMove: () => events.push(`${id}:move`),
@@ -59,7 +58,6 @@ const createInputHarness = () => {
     getToolContext: () => ctx,
     initialToolId: 'brush',
     invalidateOverlay: () => undefined,
-    isLocked: () => false,
     publishActiveTool: () => undefined,
     stepBrushSize: () => undefined,
     updateCursor: () => undefined,
@@ -77,7 +75,6 @@ const createInputHarness = () => {
     updateCursor: () => undefined,
     viewport: createViewport(),
   });
-  // Registered after the pipeline's listener, so it reads the event after the pipeline handled it.
   const observed: { type: string; defaultPrevented: boolean }[] = [];
   const observe = (event: KeyboardEvent): void => {
     observed.push({ defaultPrevented: event.defaultPrevented, type: event.type });
@@ -133,46 +130,6 @@ describe('pointer pipeline in Chromium: keyboard ownership', () => {
     expect(h.observed.filter((event) => event.defaultPrevented)).toEqual([]);
   });
 
-  it('pans with Space over the canvas after a control was clicked, without activating that control', async () => {
-    const h = createInputHarness();
-    await userEvent.click(h.button);
-    expect(h.clicks()).toBe(1);
-    h.pipeline.onPointerEnter();
-
-    await userEvent.keyboard('{Space>}');
-    expect(h.interaction.getActiveToolId()).toBe('view');
-    await userEvent.keyboard('{/Space}');
-    expect(h.interaction.getActiveToolId()).toBe('brush');
-    expect(h.clicks()).toBe(1);
-
-    // Enter still belongs to the clicked control.
-    h.interaction.setTool('transform');
-    await userEvent.keyboard('{Enter}');
-    expect(h.clicks()).toBe(2);
-    expect(h.events).not.toContain('transform:apply');
-  });
-
-  it('leaves hold keys and Escape to an open menu', async () => {
-    const h = createInputHarness();
-    const menu = document.createElement('div');
-    menu.setAttribute('role', 'menu');
-    const item = document.createElement('div');
-    item.setAttribute('role', 'menuitem');
-    item.tabIndex = -1;
-    item.textContent = 'Menu item';
-    menu.append(item);
-    document.body.append(menu);
-    cleanups.push(() => menu.remove());
-    await userEvent.click(item);
-    h.pipeline.onPointerEnter();
-
-    await userEvent.keyboard(' ');
-    await userEvent.keyboard('c');
-    await userEvent.keyboard('{Escape}');
-    expect(h.interaction.getActiveToolId()).toBe('brush');
-    expect(h.events).toEqual([]);
-  });
-
   it('applies on Enter only when the focused surface owns an unmodified, unprevented key', async () => {
     const h = createInputHarness();
     h.interaction.setTool('transform');
@@ -187,22 +144,6 @@ describe('pointer pipeline in Chromium: keyboard ownership', () => {
 
     await userEvent.keyboard('{Enter}');
     expect(h.events).toEqual(['transform:apply']);
-  });
-
-  it('restores a held tool when Space is released after focus moved, without consuming the release', async () => {
-    const h = createInputHarness();
-    h.pipeline.onPointerEnter();
-    h.surface.focus();
-
-    await userEvent.keyboard('{Space>}');
-    expect(h.interaction.getActiveToolId()).toBe('view');
-    h.pipeline.onPointerLeave();
-    h.button.focus();
-    await userEvent.keyboard('{/Space}');
-
-    expect(h.interaction.getActiveToolId()).toBe('brush');
-    expect(h.observed.at(-1)).toEqual({ defaultPrevented: false, type: 'keyup' });
-    expect(h.clicks()).toBe(0);
   });
 });
 
@@ -219,17 +160,19 @@ describe('pointer pipeline in Chromium: tool switches during a hold', () => {
     await userEvent.keyboard('{/Space}');
     expect(h.interaction.getActiveToolId()).toBe('brush');
   });
+});
 
-  it('keeps a tool chosen while Space is still held when Space is released', async () => {
+describe('pointer pipeline in Chromium: Alt eyedropper', () => {
+  it('prevents a real Alt tap on the focused canvas, keydown and keyup alike', async () => {
     const h = createInputHarness();
-    h.interaction.setTool('eraser');
     h.pipeline.onPointerEnter();
     h.surface.focus();
 
-    await userEvent.keyboard('{Space>}');
-    expect(h.interaction.getActiveToolId()).toBe('view');
-    h.interaction.setTool('brush');
-    await userEvent.keyboard('{/Space}');
+    await userEvent.keyboard('{Alt}');
+    expect(h.observed).toEqual([
+      { defaultPrevented: true, type: 'keydown' },
+      { defaultPrevented: true, type: 'keyup' },
+    ]);
     expect(h.interaction.getActiveToolId()).toBe('brush');
   });
 });

@@ -1,14 +1,13 @@
 """LTX-2 denoise: joint video and audio sampling from one transformer."""
 
 from contextlib import nullcontext
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from tqdm import tqdm
 
 from invokeai.app.invocations.baseinvocation import (
     BaseInvocation,
-    BaseInvocationOutput,
     Classification,
     invocation,
     invocation_output,
@@ -22,7 +21,14 @@ from invokeai.app.invocations.fields import (
     LTX2ConditioningField,
     LTX2FullVideoConditioningField,
     LTX2VideoConditioningField,
+    MetadataField,
     OutputField,
+    WithMetadata,
+)
+from invokeai.app.invocations.metadata import (
+    MetadataOutput,
+    build_denoise_metadata,
+    serialize_lora_metadata,
 )
 from invokeai.app.invocations.model import LTX2TransformerField
 from invokeai.app.services.shared.invocation_context import InvocationContext
@@ -71,7 +77,7 @@ LTX2_SCHEDULE_LABELS: dict[str, str] = {
 
 
 @invocation_output("ltx2_denoise_output")
-class LTX2DenoiseOutput(BaseInvocationOutput):
+class LTX2DenoiseOutput(MetadataOutput):
     """Joint video and audio latents from one LTX-2 denoise run."""
 
     video_latents: LatentsField = OutputField(description="Video latents [1, 128, T_lat, H/32, W/32].")
@@ -86,10 +92,10 @@ class LTX2DenoiseOutput(BaseInvocationOutput):
     title="Denoise - LTX-2",
     tags=["ltx", "ltx2", "video", "audio", "denoise"],
     category="latents",
-    version="1.5.0",
+    version="1.6.0",
     classification=Classification.Prototype,
 )
-class LTX2DenoiseInvocation(BaseInvocation):
+class LTX2DenoiseInvocation(BaseInvocation, WithMetadata):
     """Generates LTX-2 video and audio latents together.
 
     One transformer forward produces both modalities at every step, so the soundtrack is generated
@@ -394,6 +400,45 @@ class LTX2DenoiseInvocation(BaseInvocation):
             )
         return context.tensors.load(self.video_conditioning.latents_name)
 
+    def _build_metadata(self) -> MetadataField:
+        if (
+            getattr(self, "video_conditioning", None) is not None
+            and getattr(self, "keyframe_conditioning", None) is not None
+        ):
+            gen_mode = "ltx2_flf2v"
+        elif getattr(self, "keyframe_conditioning", None) is not None:
+            gen_mode = "ltx2_lf2v"
+        elif getattr(self, "video_conditioning", None) is not None:
+            gen_mode = "ltx2_i2v"
+        elif getattr(self, "audio_conditioning", None) is not None:
+            gen_mode = "ltx2_a2v"
+        elif getattr(self, "full_video_conditioning", None) is not None:
+            gen_mode = "ltx2_v2a"
+        else:
+            gen_mode = "ltx2_t2v"
+        updates: dict[str, Any] = {
+            "generation_mode": gen_mode,
+            "width": self.width,
+            "height": self.height,
+            "num_frames": self.num_frames,
+            "fps": round(self.fps),
+            "steps": self.steps,
+            "cfg_scale": self.cfg_scale,
+            "ltx2_audio_cfg_scale": self.audio_cfg_scale,
+            "ltx2_stg_scale": self.stg_scale,
+            "ltx2_modality_scale": self.modality_scale,
+            "ltx2_guidance_rescale": self.guidance_rescale,
+            "ltx2_schedule": self.schedule,
+            "seed": self.seed,
+            "model": self.transformer.transformer,
+        }
+        if self.latents is not None:
+            updates["ltx2_noise_scale"] = self.noise_scale
+
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+
+        return build_denoise_metadata(getattr(self, "metadata", None), updates)
+
     @torch.no_grad()
     def invoke(self, context: InvocationContext) -> LTX2DenoiseOutput:
         # The canvas is checked by the fields themselves (`multiple_of`), so a bad one never
@@ -544,9 +589,9 @@ class LTX2DenoiseInvocation(BaseInvocation):
         # that while holding this one is the deadlock `apply_smart_model_patches` documents. It also
         # has to happen before the reservation below, which is sized from these patches.
         lora_patch_specs = self._materialize_lora_patches(context)
-        # Resolved from the unlocked model, like the dequant transient below: only a build whose
-        # weights are buffers rather than parameters takes the sidecar path, and only that path
-        # leaves patch tensors on the device.
+        # Resolved from the unlocked model, like the dequant transient below: only a quantized build
+        # (GGUF, or weights held as buffers rather than parameters) takes the sidecar path, and only
+        # that path leaves patch tensors on the device.
         # Walks the whole 22B module tree, so it is only asked when there is something to patch.
         force_sidecar = bool(lora_patch_specs) and requires_sidecar_patching(
             transformer_info.model, transformer_config.format
@@ -564,9 +609,9 @@ class LTX2DenoiseInvocation(BaseInvocation):
             # distilled accelerator (8.3 GiB) would cost a rank-16 style LoRA the same.
             sum(spec[0].calc_size() for spec in lora_patch_specs) if force_sidecar else 0,
         )
-        # An int8-convrot build materializes each linear's dequantized weight inside the forward,
-        # which the model's resident size does not account for. Read from the unlocked model, before
-        # the VRAM lock the reservation applies to; zero on a bf16 build.
+        # An int8-convrot, nvfp4 or GGUF build materializes each linear's dequantized weight inside the
+        # forward, which the model's resident size does not account for. Read from the unlocked model,
+        # before the VRAM lock the reservation applies to; zero on a bf16 build.
         estimated_working_memory += peak_dequant_transient_bytes(transformer_info.model, inference_dtype)
 
         with (
@@ -586,8 +631,8 @@ class LTX2DenoiseInvocation(BaseInvocation):
                     cached_weights=cached_weights,
                     # An int8-convrot / nvfp4 build keeps its weights as buffers rather than
                     # parameters, so the patcher's own fp8 and CPU fallbacks would answer "not
-                    # quantized" and merge the delta into a weight that is never read. This is the
-                    # only reliable signal.
+                    # quantized" and merge the delta into a weight that is never read; a GGUF
+                    # weight stays packed. This is the only reliable signal.
                     force_sidecar_patching=force_sidecar,
                 )
                 if lora_patch_specs
@@ -646,4 +691,5 @@ class LTX2DenoiseInvocation(BaseInvocation):
             width=self.width,
             height=self.height,
             num_frames=self.num_frames,
+            metadata=self._build_metadata(),
         )

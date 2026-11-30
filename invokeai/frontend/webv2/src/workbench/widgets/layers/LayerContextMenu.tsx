@@ -9,55 +9,60 @@ import type {
   CanvasMaskNoiseContract,
   BooleanRasterOperation,
   LayerStackMoveKind,
+  LayerUnreadable,
   RegionalGuidanceReferenceImage,
 } from '@workbench/canvas-engine/api';
 import type { CanvasEngineHandle } from '@workbench/canvas-operations/react';
-import type { CanvasProjectMutation } from '@workbench/canvasProjectMutations';
 import type { LucideIcon } from 'lucide-react';
-import type { ComponentProps, Dispatch, ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 
 import { HStack, Icon, Menu, Portal, Text } from '@chakra-ui/react';
 import { galleryTransfers } from '@features/gallery';
-import { useModelsSelector } from '@features/models';
 import { canCopyImage } from '@platform/browser/clipboard';
 import { IconButton, MenuActionItem, MenuContent, MenuIconItem, RenameDialog, Tooltip } from '@platform/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import {
+  advanceMaskFillColors,
+  getDocumentLeaves,
   canMergeSelectedRasters,
   getDocumentIndex,
   getDocumentLayer,
   getSourceContentRect,
+  inpaintMaskMergeEligibility,
   isAdjustmentRefusal,
   isGroupNode,
   isHideableLayer,
   isNodeHidden,
   isOverlayStack,
   lookupDocumentNodeState,
+  nextMaskFillColor,
   renderableSourceOf,
 } from '@workbench/canvas-engine/api';
 import { getCanvasOperations } from '@workbench/canvas-operations/api';
 import { useWorkbenchFocus } from '@workbench/focusRegions';
 import { ShortcutKeycaps } from '@workbench/hotkeys/keyGlyphs';
 import { formatHotkeyForPlatform } from '@workbench/hotkeys/keys';
-import { publishLayerPanelSelection, readLayerPanelState, useLayerPanelState } from '@workbench/layerPanelState';
+import { useLayerPanelState } from '@workbench/layerPanelState';
 import { useNotify } from '@workbench/useNotify';
-import { isCanvasInteractionLocked } from '@workbench/widgets/canvas/canvasInteractionLock';
+import { reportTransformRefusal, showCanvasRefusalNotice } from '@workbench/widgets/canvas/canvasToolCommands';
 import {
   useCanvasDocumentEditingLocked,
   useCanvasEngineRead,
   useLayerQuickSwitch,
 } from '@workbench/widgets/canvas/engineStoreHooks';
 import {
-  describeAdjustmentRefusal,
+  describeNamedRefusal,
   reportLayerOperation,
+  reportFlipLayer,
   usePreparedCommit,
 } from '@workbench/widgets/canvas/useStructuralCommit';
-import { useActiveProjectId, useActiveProjectSelector, useWorkbenchCommands } from '@workbench/WorkbenchContext';
+import { useActiveProjectId, useActiveProjectSelector } from '@workbench/WorkbenchContext';
 import {
   ArrowRightLeftIcon,
   ArrowUpDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  TrianglesCenterlineDashedVerticalIcon,
   MergeIcon,
   MoreVerticalIcon,
   PaletteIcon,
@@ -79,9 +84,18 @@ import type {
 } from './layerContextMenuLayout';
 import type { LayerMenuDialogKind, LayerMenuDialogState } from './layerMenuState';
 
-import { resolveDefaultControlModelForBase } from './controlModelOptions';
+import { clearLayerChildSelection } from './layerChildSelection';
+import {
+  deleteLayers,
+  duplicateLayers,
+  groupLayers,
+  ungroupLayers,
+  useLayerCommandAvailability,
+  useLayerCommandDeps,
+} from './layerCommands';
 import {
   actionTargets,
+  enabledToggleLabel,
   getLayerContextActions,
   type LayerConfigPatchKind,
   type LayerContextAction,
@@ -98,7 +112,6 @@ import {
   getLayerContextMenuRenderEntries,
 } from './layerContextMenuLayout';
 import { copyLayerToClipboard, saveLayerToBoard } from './layerExportActions';
-import { canGroupSelection, groupLayers } from './layerGroupCommands';
 import { resolveMenuTargetForRender } from './layerMenuState';
 import {
   DEFAULT_INPAINT_MASK_FILL,
@@ -123,8 +136,8 @@ import {
   MASK_MODIFIER_DEFAULTS,
   needsBakedControlPixels,
 } from './layerOps';
-import { requestLayerProperties } from './layerPropertiesRequestStore';
 import { LayerSaveToBoardSubmenu } from './LayerSaveToBoardSubmenu';
+import { revealLayerSection, useRevealLayerProperties } from './revealLayerProperties';
 import { RunLayerWorkflowDialog, useLayerWorkflowAvailability } from './RunLayerWorkflowDialog';
 import { useSelectedModelBase } from './useSelectedModelBase';
 
@@ -189,11 +202,9 @@ const hasPureExportableLayerContent = (layer: CanvasLayerContract, document: Can
 };
 
 interface LayerMenuProps {
-  dispatch: Dispatch<CanvasProjectMutation>;
   engine: LayerContextMenuEngine | null;
   layer: CanvasLayerContract;
-  /** Where the menu opens: the panel anchors to its trigger; the canvas uses a
-   * virtual rect at the cursor. */
+  /** Where the menu opens: the panel anchors to its trigger; the canvas uses a virtual rect at the cursor. */
   positioning: MenuPositioning;
   /** Render the panel's ⋯ trigger button. Off in the canvas' controlled, anchored
    * mode, where there is no trigger DOM. */
@@ -203,11 +214,7 @@ interface LayerMenuProps {
   onOpenChange?: MenuOpenChange;
   lazyMount?: boolean;
   unmountOnExit?: boolean;
-  /**
-   * Controlled sibling-dialog state. When provided (canvas right-click), the
-   * parent owns it so dialogs survive the menu closing. Undefined means the menu
-   * keeps this state internally (panel).
-   */
+  /** Parent-owned when provided (canvas right-click) so dialogs survive the menu closing. */
   dialogKind?: LayerMenuDialogKind | null;
   onDialogKindChange?: (kind: LayerMenuDialogKind | null) => void;
   /** After a sibling dialog's close animation; a controlling parent may stop retaining its target here. */
@@ -218,12 +225,8 @@ interface LayerMenuProps {
   showGroupLabels?: boolean;
 }
 
-/**
- * Share per-layer actions across panel and canvas menus. Arrange within type groups; merge uses global adjacency.
- * Keep dialogs outside the closing menu portal.
- */
+/** Per-layer actions shared by panel and canvas menus; dialogs live outside the closing menu portal. */
 const LayerMenu = ({
-  dispatch,
   engine,
   layer,
   positioning,
@@ -241,15 +244,11 @@ const LayerMenu = ({
   const commitPrepared = usePreparedCommit(engine);
   const { t } = useTranslation();
   const projectId = useActiveProjectId();
-  const { widgets } = useWorkbenchCommands();
   const notify = useNotify();
   const queryClient = useQueryClient();
   const base = useSelectedModelBase();
-  const models = useModelsSelector((snapshot) => snapshot.models);
-  const defaultControlModel = useMemo(() => resolveDefaultControlModelForBase(models, base), [base, models]);
   const workflowAvailability = useLayerWorkflowAvailability();
   const canvas = useActiveProjectSelector((project) => project.canvas);
-  const queueItems = useActiveProjectSelector((project) => project.queue.items);
   const { document } = canvas;
   const { bbox } = document;
   const documentRect = useMemo(
@@ -258,7 +257,6 @@ const LayerMenu = ({
   );
   const documentEditingLocked = useCanvasDocumentEditingLocked(engine);
   const { selectedIds } = useLayerPanelState(projectId, document.selectedLayerId);
-  const interactionLocked = isCanvasInteractionLocked(canvas, queueItems) || documentEditingLocked;
   const hasLiveContent = useCanvasEngineRead(
     engine,
     () => engine?.exports.hasExportableLayerContent(layer.id) ?? false
@@ -298,7 +296,8 @@ const LayerMenu = ({
   );
 
   const targets = actionTargets({ layer, selectedIds });
-  const canGroup = useCanvasEngineRead(engine, () => canGroupSelection(engine?.document.model() ?? null, targets));
+  const commandDeps = useLayerCommandDeps(engine);
+  const available = useLayerCommandAvailability(engine, targets);
   const canMerge = useCanvasEngineRead(engine, () => {
     const model = engine?.document.model() ?? null;
     return (
@@ -310,18 +309,25 @@ const LayerMenu = ({
       )
     );
   });
-  const canDeleteSelection = useCanvasEngineRead(
-    engine,
-    () => engine?.document.model()?.refusalFor({ ids: targets, type: 'remove' }) === null
-  );
+  const mergeMasksEligibility = useCanvasEngineRead(engine, () => {
+    const model = engine?.document.model() ?? null;
+    return engine && model
+      ? inpaintMaskMergeEligibility(model.compileLeaves(), new Set(targets), (layerId) =>
+          engine.exports.hasExportableLayerContent(layerId)
+        )
+      : 'ineligible';
+  });
   const hiddenByAncestor =
     (lookupDocumentNodeState(document, layer.id)?.documentHidden ?? false) && !isNodeHidden(layer);
   const isQuickSwitchBookmark = useLayerQuickSwitch(engine).bookmarkedLayerId === layer.id;
   const actionState = useMemo<LayerContextActionState>(
     () => ({
-      canDeleteSelection,
-      canGroupSelection: canGroup,
+      canDeleteSelection: available.delete,
+      canDuplicateSelection: available.duplicate,
+      canGroupSelection: available.group,
       canMergeSelection: canMerge,
+      // The item shows only for leaves of one group, where ungroup is exactly that lift.
+      canRemoveFromGroup: available.ungroup,
       hiddenByAncestor,
       isQuickSwitchBookmark,
       canRunWorkflow: workflowAvailability.canRunWorkflow,
@@ -329,8 +335,10 @@ const LayerMenu = ({
       hasEngine: engine !== null,
       hasSupportedContent,
       hasWorkflowBindings: workflowAvailability.hasWorkflowBindings,
-      interactionLocked,
+      // Generation and staged results never lock layer actions; only an operation holding the document does.
+      operationLocked: documentEditingLocked,
       layer,
+      mergeMasksEligibility,
       modelBase: base,
       selectedIds,
     }),
@@ -338,14 +346,14 @@ const LayerMenu = ({
       base,
       hiddenByAncestor,
       isQuickSwitchBookmark,
-      canDeleteSelection,
-      canGroup,
+      available,
       canMerge,
       document,
       engine,
       hasSupportedContent,
-      interactionLocked,
+      documentEditingLocked,
       layer,
+      mergeMasksEligibility,
       selectedIds,
       workflowAvailability.canRunWorkflow,
       workflowAvailability.hasWorkflowBindings,
@@ -363,63 +371,39 @@ const LayerMenu = ({
   );
 
   const makeStatusError = useCallback(
-    (status: LayerActionErrorStatus | AdjustmentRefusal): Error =>
-      new Error(typeof status === 'string' ? t(LAYER_ACTION_ERROR_KEYS[status]) : describeAdjustmentRefusal(status, t)),
+    (status: LayerActionErrorStatus | AdjustmentRefusal | LayerUnreadable): Error =>
+      new Error(typeof status === 'string' ? t(LAYER_ACTION_ERROR_KEYS[status]) : describeNamedRefusal(status, t)),
     [t]
   );
 
-  const handleDuplicate = useCallback(async () => {
-    if (engine) {
-      const panelSelection = readLayerPanelState(projectId, document.selectedLayerId);
-      const sourceIds = panelSelection.selectedIds.includes(layer.id) ? panelSelection.selectedIds : [layer.id];
-      try {
-        const result = await engine.layers.duplicateLayers(sourceIds);
-        if (result.status === 'duplicated') {
-          publishLayerPanelSelection({
-            primaryId: result.selectedLayerId,
-            projectId,
-            selectedIds: result.duplicateIds,
-          });
-          return;
-        }
-        if (result.status === 'busy') {
-          return;
-        }
-        if (result.status !== 'nothing') {
-          reportLayerOperation(result.status, notify.error, t);
-          return;
-        }
-      } catch {
-        // Report rejected transactions in the menu; the document remains unchanged.
-      }
-      notify.error(t('widgets.layers.actions.actionFailed'), t('widgets.layers.actions.copyFailed'));
-      return;
-    }
-    commitPrepared(t('widgets.layers.actions.duplicate'), (model) =>
-      model.prepare({ createId: createLayerId, ids: [layer.id], type: 'duplicate' })
-    );
-  }, [commitPrepared, document.selectedLayerId, engine, layer.id, notify, projectId, t]);
+  const handleDuplicate = useCallback(() => duplicateLayers(commandDeps, targets), [commandDeps, targets]);
+  const handleDelete = useCallback(() => deleteLayers(commandDeps, targets), [commandDeps, targets]);
+  const handleGroup = useCallback(() => groupLayers(commandDeps, targets), [commandDeps, targets]);
+  const handleRemoveFromGroup = useCallback(() => ungroupLayers(commandDeps, targets), [commandDeps, targets]);
 
-  const handleDelete = useCallback(() => {
-    const ids = actionTargets({ layer, selectedIds });
-    commitPrepared(getActionLabel('delete'), (model) => model.prepare({ ids, type: 'remove' }));
-  }, [commitPrepared, getActionLabel, layer, selectedIds]);
-
-  const handleGroup = useCallback(() => {
-    const ids = actionTargets({ layer, selectedIds });
-    const outcome = groupLayers(engine, projectId, ids, t('widgets.layers.actions.group'));
-    if (outcome.status === 'refused') {
-      throw makeStatusError(outcome.refusal.status === 'locked' ? 'locked' : 'unsupported');
+  const handleMergeMasks = useCallback(async () => {
+    if (!engine) {
+      throw makeStatusError('not-ready');
     }
-  }, [engine, layer, makeStatusError, projectId, selectedIds, t]);
+    const result = await engine.layers.mergeInpaintMasks(actionTargets({ layer, selectedIds }));
+    if (isAdjustmentRefusal(result) || result.status === 'unreadable') {
+      reportLayerOperation(result, notify.error, t);
+    } else if (result.status === 'ineligible') {
+      notify.error(t('widgets.layers.actions.actionFailed'), t('widgets.layers.actions.mergeMasksIneligible'));
+    } else if (result.status === 'settings-differ') {
+      notify.error(t('widgets.layers.actions.actionFailed'), t('widgets.layers.actions.mergeMasksSettingsDiffer'));
+    } else if (result.status !== 'merged') {
+      reportLayerOperation(result.status, notify.error, t);
+    }
+  }, [engine, layer, makeStatusError, notify, selectedIds, t]);
 
   const handleMergeSelected = useCallback(() => {
     if (!engine) {
       return;
     }
     void engine.layers.mergeSelectedRasterLayers(actionTargets({ layer, selectedIds })).then((result) => {
-      if (isAdjustmentRefusal(result)) {
-        notify.error(t('widgets.layers.actions.actionFailed'), describeAdjustmentRefusal(result, t));
+      if (typeof result === 'object') {
+        notify.error(t('widgets.layers.actions.actionFailed'), describeNamedRefusal(result, t));
       } else if (result === 'not-ready') {
         notify.error(t('widgets.layers.actions.actionFailed'), t('widgets.layers.groupActions.mergeNotReady'));
       } else if (result === 'over-budget') {
@@ -483,39 +467,43 @@ const LayerMenu = ({
       }
       const converted =
         layer.type === 'raster' && targetType === 'control'
-          ? convertRasterToControl(layer, base, defaultControlModel)
+          ? convertRasterToControl(layer, base)
           : layer.type === 'raster' && targetType === 'inpaint_mask'
-            ? convertRasterToInpaintMask(layer)
+            ? convertRasterToInpaintMask(
+                layer,
+                nextMaskFillColor('inpaint_mask', 0, getDocumentLeaves(canvas.document))
+              )
             : layer.type === 'raster' && targetType === 'regional_guidance'
-              ? convertRasterToRegionalGuidance(layer)
+              ? convertRasterToRegionalGuidance(
+                  layer,
+                  nextMaskFillColor('regional_guidance', 0, getDocumentLeaves(canvas.document))
+                )
               : targetType === 'raster'
                 ? convertRasterControlLayer(layer, 'raster')
                 : null;
       if (!converted) {
         throw makeStatusError('unsupported');
       }
-      // Pass the immutable live object: the engine rejects stale menu actions
-      // by identity and clones the inverse contract internally.
+      // Pass the immutable live object: the engine rejects stale menu actions by identity and clones the inverse
+      // contract internally.
       if (!engine?.layers.commitLayerConversion(label, layer, converted)) {
         throw makeStatusError('not-ready');
       }
+      if (converted.type === 'inpaint_mask' || converted.type === 'regional_guidance') {
+        advanceMaskFillColors(converted.type);
+      }
     },
-    [base, defaultControlModel, engine, layer, makeStatusError]
+    [base, canvas.document, engine, layer, makeStatusError]
   );
 
   const handleToggleVisibility = useCallback(() => {
     const targets = actionTargets({ layer, selectedIds });
-    if (targets.length > 1) {
-      const index = getDocumentIndex(document);
-      const isEnabled = !targets.every((id) => index.byId.get(id)?.node.isEnabled ?? true);
-      commitPrepared(
-        t(isEnabled ? 'widgets.layers.actions.enableSelected' : 'widgets.layers.actions.disableSelected'),
-        (model) => model.prepare({ type: 'set-enabled', updates: targets.map((id) => ({ id, isEnabled })) })
-      );
-      return;
-    }
-    patchBase(t('widgets.layers.actions.toggleVisibility'), { isEnabled: !layer.isEnabled });
-  }, [commitPrepared, document, layer, patchBase, selectedIds, t]);
+    const index = getDocumentIndex(document);
+    const isEnabled = !targets.every((id) => index.byId.get(id)?.node.isEnabled ?? true);
+    commitPrepared(t(enabledToggleLabel(document, targets, !isEnabled).key), (model) =>
+      model.prepare({ type: 'set-enabled', updates: targets.map((id) => ({ id, isEnabled })) })
+    );
+  }, [commitPrepared, document, layer, selectedIds, t]);
 
   const handleToggleHidden = useCallback(() => {
     const targets = actionTargets({ layer, selectedIds });
@@ -533,13 +521,15 @@ const LayerMenu = ({
       });
       const isHidden = !nodes.every((node) => isNodeHidden(node));
       commitPrepared(
-        t(isHidden ? 'widgets.layers.actions.hideSelectedLayers' : 'widgets.layers.actions.showSelectedLayers'),
+        t(isHidden ? 'widgets.layers.actions.hideSelectedOnCanvas' : 'widgets.layers.actions.showSelectedOnCanvas'),
         (model) => model.prepare({ type: 'set-hidden', updates: nodes.map((node) => ({ id: node.id, isHidden })) })
       );
       return;
     }
-    commitPrepared(t('widgets.layers.actions.toggleHidden'), (model) =>
-      model.prepare({ type: 'set-hidden', updates: [{ id: layer.id, isHidden: !isNodeHidden(layer) }] })
+    const isHidden = !isNodeHidden(layer);
+    commitPrepared(
+      t(isHidden ? 'widgets.layers.actions.hideOnCanvas' : 'widgets.layers.actions.showOnCanvas'),
+      (model) => model.prepare({ type: 'set-hidden', updates: [{ id: layer.id, isHidden }] })
     );
   }, [commitPrepared, document, layer, selectedIds, t]);
 
@@ -559,8 +549,8 @@ const LayerMenu = ({
 
   const handleSetColorLabel = useCallback(
     (label: CanvasColorLabel | null) => {
-      // `undefined` clears: the reducer writes the key as undefined and
-      // serialization drops it, so "no label" round-trips as absence.
+      // `undefined` clears: the reducer writes the key as undefined and serialization drops it, so "no label"
+      // round-trips as absence.
       patchBase(t('widgets.layers.menu.colorLabel'), { colorLabel: label ?? undefined });
     },
     [patchBase, t]
@@ -576,13 +566,7 @@ const LayerMenu = ({
     onDialogExitComplete?.();
   }, [onDialogExitComplete]);
   // Operations present their controls in the Properties pane, so starting one must bring that pane into view.
-  const revealProperties = useCallback(
-    (layerId: string) => {
-      widgets.open({ region: 'right', widgetId: 'layers' });
-      requestLayerProperties(layerId);
-    },
-    [widgets]
-  );
+  const revealProperties = useRevealLayerProperties();
   const startSelectObject = useCallback(
     (layerId: string) => {
       if (!engine) {
@@ -617,9 +601,19 @@ const LayerMenu = ({
   );
 
   const handleTransform = useCallback(() => {
-    dispatch({ id: layer.id, type: 'setCanvasSelectedLayer' });
-    engine?.tools.setTool('transform');
-  }, [dispatch, engine, layer.id]);
+    if (!engine) {
+      throw makeStatusError('not-ready');
+    }
+    const result = engine.layers.beginTransform(layer.id);
+    if (result !== 'started') {
+      reportTransformRefusal(
+        result,
+        { id: layer.id, name: layer.name },
+        { error: notify.error, notice: showCanvasRefusalNotice },
+        t
+      );
+    }
+  }, [engine, layer.id, layer.name, makeStatusError, notify, t]);
 
   const handleFitToBbox = useCallback(() => {
     const transform = fitLayerTransformToBbox(layer, bbox, documentRect);
@@ -628,6 +622,20 @@ const LayerMenu = ({
     }
     patchBase(getActionLabel('fit-to-bbox'), { transform });
   }, [bbox, documentRect, getActionLabel, layer, makeStatusError, patchBase]);
+
+  const handleFlip = useCallback(
+    (direction: 'horizontal' | 'vertical') => {
+      if (!engine) {
+        throw makeStatusError('not-ready');
+      }
+      reportFlipLayer(
+        engine.layers.flipLayer(layer.id, direction, getActionLabel(`flip-${direction}`)),
+        notify.error,
+        t
+      );
+    },
+    [engine, getActionLabel, layer.id, makeStatusError, notify, t]
+  );
 
   const handleSaveToBoard = useCallback(
     async (board: LayerContextBoardChoice) => {
@@ -682,6 +690,9 @@ const LayerMenu = ({
       case 'not-ready':
       case 'over-budget':
         throw makeStatusError(result.status);
+      case 'outside-frame':
+        throw new Error(t('widgets.layers.actions.cropOutsideFrame'));
+      case 'unreadable':
       case 'adjustment-refused':
         throw makeStatusError(result);
       case 'busy':
@@ -701,14 +712,17 @@ const LayerMenu = ({
     }
     const result = await engine.exports.extractMaskedArea(layer.id);
     if (result.status !== 'extracted') {
-      throw makeStatusError(isAdjustmentRefusal(result) ? result : result.status);
+      throw makeStatusError(isAdjustmentRefusal(result) || result.status === 'unreadable' ? result : result.status);
     }
   }, [engine, layer.id, makeStatusError]);
 
   const { focusRegion } = useWorkbenchFocus();
   const handleOpenProperties = useCallback(() => {
+    // A selected child row (reference image, mask modifier, adjustment) would keep its own editor in the pane.
+    clearLayerChildSelection();
     revealProperties(layer.id);
     focusRegion('right', 'layers');
+    revealLayerSection();
   }, [focusRegion, layer.id, revealProperties]);
 
   const handleBooleanRaster = useCallback(
@@ -734,7 +748,7 @@ const LayerMenu = ({
     }
     const result = await engine.layers.copyLayerToRaster(layer.id);
     if (result.status !== 'copied') {
-      throw makeStatusError(isAdjustmentRefusal(result) ? result : result.status);
+      throw makeStatusError(isAdjustmentRefusal(result) || result.status === 'unreadable' ? result : result.status);
     }
   }, [addCopy, engine, getActionLabel, layer, makeStatusError]);
 
@@ -743,10 +757,9 @@ const LayerMenu = ({
       return;
     }
     if (!needsBakedControlPixels(layer)) {
-      addCopy(
-        copyRasterToControl(layer, createLayerId(), base, defaultControlModel),
-        getActionLabel('copy-to-control')
-      );
+      const id = createLayerId();
+      addCopy(copyRasterToControl(layer, id, base), getActionLabel('use-as-control-layer'));
+      revealProperties(id);
       return;
     }
     if (!engine) {
@@ -754,35 +767,44 @@ const LayerMenu = ({
     }
     const result = await engine.layers.copyLayerToControl(layer.id);
     if (result.status !== 'copied') {
-      throw makeStatusError(isAdjustmentRefusal(result) ? result : result.status);
+      throw makeStatusError(isAdjustmentRefusal(result) || result.status === 'unreadable' ? result : result.status);
     }
-  }, [addCopy, base, defaultControlModel, engine, getActionLabel, layer, makeStatusError]);
+    revealProperties(result.layerId);
+  }, [addCopy, base, engine, getActionLabel, layer, makeStatusError, revealProperties]);
 
   const handleCopyToInpaintMask = useCallback(() => {
     const id = createLayerId();
+    const color = nextMaskFillColor('inpaint_mask', 0, getDocumentLeaves(canvas.document));
     const copied =
       layer.type === 'raster'
-        ? copyRasterToInpaintMask(layer, id)
+        ? copyRasterToInpaintMask(layer, id, color)
         : layer.type === 'control'
-          ? copyControlToInpaintMask(layer, id)
+          ? copyControlToInpaintMask(layer, id, color)
           : layer.type === 'regional_guidance'
             ? copyRegionalGuidanceToInpaintMask(layer, id)
             : null;
     addCopy(copied, getActionLabel('copy-to-inpaint-mask'));
-  }, [addCopy, getActionLabel, layer]);
+    if (layer.type === 'raster' || layer.type === 'control') {
+      advanceMaskFillColors('inpaint_mask');
+    }
+  }, [addCopy, canvas.document, getActionLabel, layer]);
 
   const handleCopyToRegionalGuidance = useCallback(() => {
     const id = createLayerId();
+    const color = nextMaskFillColor('regional_guidance', 0, getDocumentLeaves(canvas.document));
     const copied =
       layer.type === 'raster'
-        ? copyRasterToRegionalGuidance(layer, id)
+        ? copyRasterToRegionalGuidance(layer, id, color)
         : layer.type === 'control'
-          ? copyControlToRegionalGuidance(layer, id)
+          ? copyControlToRegionalGuidance(layer, id, color)
           : layer.type === 'inpaint_mask'
             ? copyMaskToRegionalGuidance(layer, id)
             : null;
     addCopy(copied, getActionLabel('copy-to-regional-guidance'));
-  }, [addCopy, getActionLabel, layer]);
+    if (layer.type === 'raster' || layer.type === 'control') {
+      advanceMaskFillColors('regional_guidance');
+    }
+  }, [addCopy, canvas.document, getActionLabel, layer]);
 
   const handleCopyTo = useCallback(
     (target: LayerType): void | Promise<void> => {
@@ -927,7 +949,9 @@ const LayerMenu = ({
       extractMaskedArea: handleExtractMaskedArea,
       group: handleGroup,
       fitToBbox: handleFitToBbox,
+      flip: handleFlip,
       mergeDown: handleMerge,
+      mergeMasks: handleMergeMasks,
       mergeSelected: handleMergeSelected,
       openProperties: handleOpenProperties,
       openRename,
@@ -936,6 +960,7 @@ const LayerMenu = ({
       startFilter,
       patchConfig: handleLayerConfigAction,
       rasterize: handleRasterize,
+      removeFromGroup: handleRemoveFromGroup,
       reorder: (kind, actionId) => reorder(kind, getActionLabel(actionId)),
       saveToBoard: handleSaveToBoard,
       setColorLabel: handleSetColorLabel,
@@ -960,12 +985,15 @@ const LayerMenu = ({
       handleDuplicate,
       handleExtractMaskedArea,
       handleFitToBbox,
+      handleFlip,
       handleGroup,
+      handleMergeMasks,
       handleMergeSelected,
       handleLayerConfigAction,
       handleMerge,
       handleOpenProperties,
       handleRasterize,
+      handleRemoveFromGroup,
       handleSaveToBoard,
       handleSetColorLabel,
       handleToggleLock,
@@ -1065,8 +1093,6 @@ const LayerMenu = ({
         onExitComplete={onDialogExitComplete}
         onSubmit={submitRename}
       />
-      {/* Mounted before it opens, like the rename dialog: a dialog that mounts open while the menu is closing is
-          dismissed as nested above the menu's departing layer. */}
       <RunLayerWorkflowDialog
         key={runWorkflowGeneration}
         availability={workflowAvailability}
@@ -1081,7 +1107,6 @@ const LayerMenu = ({
 };
 
 interface LayerRowMenuProps {
-  dispatch: Dispatch<CanvasProjectMutation>;
   engine: LayerContextMenuEngine | null;
   layer: CanvasLayerContract;
 }
@@ -1091,37 +1116,29 @@ export const LayerContextMenu = (props: LayerRowMenuProps) => (
   <LayerMenu {...props} positioning={PANEL_POSITIONING} showGroupLabels withTrigger />
 );
 
-/** The layer + pointer position a canvas right-click resolved to. */
 export interface CanvasLayerContextMenuTarget {
   layerId: string;
   x: number;
   y: number;
 }
 
-/**
- * Anchor {@link LayerMenu} at the cursor for the supplied layer id, resolved against the live document. Keep a
- * sticky dialog target after menu closure so sibling dialogs survive; changing layer resets their state.
- */
+/** Keeps a sticky dialog target after the menu closes so sibling dialogs survive. */
 export const CanvasLayerContextMenu = ({
   beforeDangerItems,
-  dispatch,
   engine,
   target,
   showGroupLabels,
   onClose,
 }: {
   beforeDangerItems?: ReactNode;
-  dispatch: Dispatch<CanvasProjectMutation>;
   engine: LayerContextMenuEngine | null;
   target: CanvasLayerContextMenuTarget | null;
   showGroupLabels?: boolean;
   onClose: () => void;
 }) => {
-  // The layer a sibling dialog is anchored to. Captured while the live target
-  // still exists, then retained until the dialog has animated out.
+  // The layer a sibling dialog is anchored to.
   const [dialogState, setDialogState] = useState<(LayerMenuDialogState & { isOpen: boolean }) | null>(null);
   // A menu for another layer remounts LayerMenu, cutting the retained dialog short before it reports its exit.
-  // Drop that dialog, or it would resurface as a hidden menu for its layer once this one closes.
   if (target && dialogState && target.layerId !== dialogState.target.layerId) {
     setDialogState(null);
   }
@@ -1173,7 +1190,6 @@ export const CanvasLayerContextMenu = ({
     <LayerMenu
       key={renderTarget.layerId}
       beforeDangerItems={beforeDangerItems}
-      dispatch={dispatch}
       dialogKind={dialogState?.isOpen ? dialogState.kind : null}
       engine={engine}
       layer={layer}
@@ -1203,6 +1219,7 @@ const SUBMENU_META: Record<LayerContextSubmenuId, { defaultLabel: string; icon: 
   'color-label': { defaultLabel: 'Color label', icon: PaletteIcon, labelKey: 'widgets.layers.menu.colorLabel' },
   'convert-to': { defaultLabel: 'Convert to', icon: ArrowRightLeftIcon, labelKey: 'widgets.layers.menu.convertTo' },
   'copy-to': { defaultLabel: 'Copy to', icon: CopyIcon, labelKey: 'widgets.layers.menu.copyTo' },
+  flip: { defaultLabel: 'Flip', icon: TrianglesCenterlineDashedVerticalIcon, labelKey: 'widgets.layers.menu.flip' },
 };
 
 /** Runs a layer action, reporting its failure; a `picker: 'board'` action runs with the board picked for it. */
@@ -1346,11 +1363,13 @@ const LayerMenuSubmenu = ({
 
 type LayerMenuTranslate = (key: string, options: { count?: number; defaultValue: string }) => string;
 
-/** Copying a layer needs the clipboard, which a plain-HTTP origin lacks; the item says so instead of failing. */
+/** The registry's disabled reason, or the missing clipboard on a plain-HTTP origin for copy. */
 const getUnavailableReason = (action: LayerContextAction, t: LayerMenuTranslate): string | undefined =>
   action.id === 'copy-to-clipboard' && !canCopyImage()
     ? t('common.copyUnavailable', { defaultValue: 'Copying needs HTTPS or localhost' })
-    : undefined;
+    : action.unavailableReasonKey
+      ? t(action.unavailableReasonKey, { defaultValue: '' }) || undefined
+      : undefined;
 
 const LayerMenuIconActionItem = ({
   action,
@@ -1389,6 +1408,7 @@ const LayerMenuActionItem = ({
 
   return (
     <LayerMenuItem
+      description={action.descriptionKey ? t(action.descriptionKey, { defaultValue: '' }) : undefined}
       disabled={action.isDisabled}
       hint={action.hint}
       icon={action.icon}
@@ -1403,6 +1423,7 @@ const LayerMenuActionItem = ({
 };
 
 const LayerMenuItem = ({
+  description,
   disabled,
   hint,
   icon,
@@ -1413,6 +1434,8 @@ const LayerMenuItem = ({
   unavailableReason,
   value,
 }: {
+  /** A second line under the label. */
+  description?: string;
   disabled?: boolean;
   /** A raw hotkey string, formatted per platform and shown as trailing keycaps. */
   hint?: string;
@@ -1432,6 +1455,7 @@ const LayerMenuItem = ({
   return (
     <MenuActionItem
       disabled={disabled}
+      hint={description}
       icon={icon}
       iconColor={iconColor}
       label={label}

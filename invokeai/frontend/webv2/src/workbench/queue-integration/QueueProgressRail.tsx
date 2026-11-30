@@ -14,8 +14,9 @@ import { useActiveProjectSelector, useWorkbenchSelector } from '@workbench/Workb
 import { useMemo } from 'react';
 
 /**
- * Share progress fills across hosts; callers own placement. Divide width among sessions, hide offline/idle, and
- * leave announcements to the queue's throttled live region.
+ * Share progress fills across hosts; callers own placement. Divide width among sessions, hide offline/idle (the queue
+ * button and status chip say the work is waiting on the connection), and leave announcements to the queue's throttled
+ * live region.
  */
 export const QueueProgressRail = ({ css }: { css: SystemStyleObject }) => {
   const queueItems = useActiveProjectSelector((project) => project.queue.items);
@@ -80,8 +81,8 @@ const INDETERMINATE_SX: SystemStyleObject = {
 };
 
 /**
- * One session's fill. Each segment subscribes to its own item so a step event
- * on one GPU does not re-render the other GPUs' segments — or the top bar.
+ * One session's fill. Each segment subscribes to its own item so a step event on one GPU does not re-render the other
+ * GPUs' segments — or the top bar.
  */
 const RailSegment = ({ isLoadingModels, itemId }: { isLoadingModels: boolean; itemId: number | null }) => {
   const progress = useItemProgress(itemId);

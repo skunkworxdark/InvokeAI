@@ -7,7 +7,7 @@ import { getLibraryWorkflowRecordCached, touchLibraryWorkflowOpenedAt } from '@f
 import { requestWorkflowFitView } from '@features/workflow/ui/editor/flowInstanceStore';
 import { useProjectGraphCommands } from '@features/workflow/ui/useProjectGraphCommands';
 import { useWorkflowNotifications, useWorkflowUi } from '@features/workflow/ui/WorkflowUiContext';
-import { parseWorkflowJson } from '@features/workflow/utility';
+import { parseWorkflowJson, summarizeWorkflowLoadWarnings } from '@features/workflow/utility';
 import {
   assertAccountScopeCurrent,
   captureAccountScope,
@@ -20,9 +20,9 @@ import { useTranslation } from 'react-i18next';
 import { findProjectCopiesOf } from './projectWorkflowEntries';
 
 /**
- * Opening a template always lands in the project's own collection. The first copy is added directly; once the
- * project holds one, the caller asks whether to open a copy, add another, or replace one with the library version.
- * Overlapping loads are dropped; a queued second load would add a second copy.
+ * Opening a template always lands in the project's own collection. The first copy is added directly; once the project
+ * holds one, the caller asks whether to open a copy, add another, or replace one with the library version. Overlapping
+ * loads are dropped; a queued second load would add a second copy.
  */
 
 export type WorkflowLoadPhase = 'applying' | 'fetching' | 'idle';
@@ -33,7 +33,6 @@ export type OpenLibraryWorkflowMode =
   /** Another, independent copy beside the existing ones. */
   | 'add-copy';
 
-/** What opening a template involves given the project's current copies. */
 export type LibraryWorkflowOpenPlan = { kind: 'add' } | { kind: 'choose'; copies: readonly ProjectWorkflowEntry[] };
 
 export const planLibraryWorkflowOpen = (
@@ -138,8 +137,10 @@ export const useOpenLibraryWorkflow = (onOpened: () => void): OpenLibraryWorkflo
           });
         }
 
-        for (const warning of warnings) {
-          notify.info(t('workflowLibrary.loadWarning'), warning);
+        const warningSummary = summarizeWorkflowLoadWarnings(warnings);
+
+        if (warningSummary) {
+          notify.info(t('workflowLibrary.loadWarning'), warningSummary);
         }
 
         void touchLibraryWorkflowOpenedAt(item.workflow_id, owner.signal).catch(() => {

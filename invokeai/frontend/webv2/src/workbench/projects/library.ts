@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next';
+
 import {
   assertAccountScopeCurrent,
   captureAccountScope,
@@ -8,7 +10,9 @@ import {
 import { createExternalStore } from '@platform/state/externalStore';
 import { createSingleFlight } from '@platform/state/singleFlight';
 import { normalizeServerTimestamp } from '@platform/time/serverTimestamp';
+import { getApiErrorMessage } from '@platform/transport/http';
 import { DEFAULT_PROJECT_CANVAS_SCHEMA_VERSION, isCanvasSchemaVersionSupported } from '@workbench/canvasSchemaVersion';
+import { forgetStartupLaunchProject } from '@workbench/launchpad/startupLaunch';
 
 import type { DuplicateProjectDeps } from './invk/duplicateProject';
 import type { ProjectTransferIssues } from './invk/transfer';
@@ -50,7 +54,6 @@ export interface ProjectSummary {
   createdAt: string;
   /** The later of the content's save and the caller's own workspace save: when they last worked on it. */
   updatedAt: string;
-  /** The cover index is independent of document-free listings; absent entries yield no cover. */
   coverUrl?: string;
 }
 
@@ -92,7 +95,6 @@ const toSummary = (dto: ProjectSummaryDTO): ProjectSummary =>
       .reduce((latest, timestamp) => (timestamp > latest ? timestamp : latest)),
   });
 
-/** Recompute summaries when the independent cover index changes. */
 subscribeProjectCovers(() => {
   const { status, summaries } = store.getSnapshot();
 
@@ -112,7 +114,6 @@ subscribeProjectCovers(() => {
   }
 });
 
-/** Most recently edited first — the order Home and the Open dialog present. */
 const sortSummaries = (summaries: ProjectSummary[]): ProjectSummary[] =>
   [...summaries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
@@ -122,7 +123,6 @@ export const useProjectLibrarySelector = store.useSelector;
 
 export const getProjectLibrary = (): ProjectLibrarySnapshot => store.getSnapshot();
 
-/** Adopt summaries already fetched elsewhere (the workbench boot pass). */
 export const seedProjectLibrary = (dtos: ProjectSummaryDTO[], owner: AccountScope): void => {
   if (!isAccountScopeCurrent(owner)) {
     return;
@@ -133,7 +133,6 @@ export const seedProjectLibrary = (dtos: ProjectSummaryDTO[], owner: AccountScop
 
 const refreshFlight = createSingleFlight<void>();
 
-/** Re-list from the server; concurrent calls share one request. */
 export const refreshProjectLibrary = (): Promise<void> =>
   (() => {
     const owner = captureAccountScope();
@@ -150,7 +149,7 @@ export const refreshProjectLibrary = (): Promise<void> =>
           }
 
           store.patchSnapshot({
-            error: error instanceof Error ? error.message : 'Failed to load projects.',
+            error: getApiErrorMessage(error, 'Failed to load projects.'),
             status: 'error',
           });
         })
@@ -189,12 +188,24 @@ export const isProjectSummaryCompatible = (summary: ProjectSummary): boolean =>
   isCanvasSchemaVersionSupported(summary.minimumCanvasSchemaVersion) &&
   (summary.minimumDocumentSchemaVersion ?? 0) <= PROJECT_SPLIT_DOCUMENT_SCHEMA_VERSION;
 
-/** Open projects mutate through their sync engine; closed projects use the HTTP API directly. */
+export type ProjectDeletionRefusal = 'active-runs' | 'runs-unverified' | 'coordination-unavailable';
 
-/**
- * Permanently remove a project from the server, its inbox with it. The only deletion path. Its other boards are
- * released to the Library unless asked to go too; media survives either way.
- */
+export class ProjectDeletionRefusedError extends Error {
+  constructor(readonly reason: ProjectDeletionRefusal) {
+    super(`Project deletion refused: ${reason}.`);
+    this.name = 'ProjectDeletionRefusedError';
+  }
+}
+
+export const describeProjectDeletionFailure = (
+  error: unknown,
+  t: TFunction
+): { message: string; offersQueue: boolean } =>
+  error instanceof ProjectDeletionRefusedError
+    ? { message: t(`projects.deleteRefused.${error.reason}`), offersQueue: error.reason === 'active-runs' }
+    : { message: getApiErrorMessage(error, t('common.unknownError')), offersQueue: false };
+
+/** The only deletion path. Other boards are released to the Library unless asked to go; media survives. */
 export const deleteLibraryProject = async (
   projectId: string,
   boards: DeleteProjectBoards = 'release'
@@ -206,10 +217,10 @@ export const deleteLibraryProject = async (
   const openProject = getOpenProject(projectId);
   const mutationLock = withSingleTabFallback(await acquireProjectMutationLock(owner.storageSuffix, projectId));
   if (mutationLock.kind === 'contended') {
-    throw new Error('Wait for active queue runs to finish before deleting this project.');
+    throw new ProjectDeletionRefusedError('active-runs');
   }
   if (mutationLock.kind === 'unavailable') {
-    throw new Error('Project deletion is unavailable because cross-tab coordination could not be established.');
+    throw new ProjectDeletionRefusedError('coordination-unavailable');
   }
   let journal;
 
@@ -217,10 +228,10 @@ export const deleteLibraryProject = async (
     journal = await createAccountOwnedQueueRunJournal(owner);
     const queueRuns = await journal.listForProject(projectId);
     if (queueRuns.kind === 'unavailable') {
-      throw new Error('Project deletion is unavailable because active queue runs could not be verified.');
+      throw new ProjectDeletionRefusedError('runs-unverified');
     }
     if (queueRuns.entries.length > 0) {
-      throw new Error('Wait for active queue runs to finish before deleting this project.');
+      throw new ProjectDeletionRefusedError('active-runs');
     }
 
     if (openProject) {
@@ -234,9 +245,9 @@ export const deleteLibraryProject = async (
     await journal.deleteForProject(projectId);
     openProject?.close();
     forgetProjectCover(projectId, owner);
+    forgetStartupLaunchProject(projectId);
     store.patchSnapshot({ summaries: store.getSnapshot().summaries.filter((summary) => summary.id !== projectId) });
 
-    // Remove deleted projects from durable session state so missing records do not reopen.
     await pruneSessionProject(projectId, owner.signal);
     await refreshOpenProjects();
   } finally {
@@ -245,10 +256,6 @@ export const deleteLibraryProject = async (
   }
 };
 
-/**
- * Rename a project. An open one renames through the reducer so its document, its revision chain and
- * its board stay in step; a closed one is a read-modify-write against the server.
- */
 export const renameLibraryProject = async (projectId: string, name: string): Promise<void> => {
   const owner = captureAccountScope();
   const openProject = getOpenProject(projectId);
@@ -256,7 +263,6 @@ export const renameLibraryProject = async (projectId: string, name: string): Pro
   if (openProject) {
     await openProject.rename(name);
     assertAccountScopeCurrent(owner);
-    // The flush has already told the server; this only keeps the grid from waiting for a refetch.
     upsertProjectSummary({ id: projectId, name, revision: null }, owner);
 
     return;
@@ -287,7 +293,6 @@ export const readAcknowledgedProject = async (
   const openProject = getOpenProject(projectId);
 
   if (openProject) {
-    // Written bytes must include canvas pixels that only the live engine holds.
     await openProject.flushPixels();
     assertProjectFlushed(await openProject.flush());
   }
@@ -297,7 +302,6 @@ export const readAcknowledgedProject = async (
   return apiGetProject(projectId, owner.signal);
 };
 
-/** Adopt a project this account just created elsewhere (an import, a duplication). */
 export const adoptCreatedProject = (record: ProjectRecordDTO, owner: AccountScope): ProjectSummary => {
   const summary = toSummary(record);
 
@@ -318,10 +322,6 @@ export interface DuplicatedProject extends ProjectTransferIssues {
   summary: ProjectSummary;
 }
 
-/**
- * Duplicate with a fresh identity and whole-board copy. Enumeration failure is fatal; restoration stays lazy and
- * shared.
- */
 export const duplicateLibraryProject = async (
   projectId: string,
   options: Pick<DuplicateProjectDeps, 'onProgress'> & { owner?: AccountScope } = {}

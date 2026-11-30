@@ -10,14 +10,17 @@ import {
   invalidateGallery,
 } from '@features/gallery/queries';
 import { galleryImageUrls } from '@features/gallery/utility';
-import { GenerationUiProvider } from '@features/generation/react';
+import { clearGenerateModelSwitchConfirmation, GenerationUiProvider } from '@features/generation/react';
 import { normalizeRebalancePresets } from '@features/generation/settings';
 import { useAuthSession, useCapabilities } from '@features/identity';
 import {
   ensureModelsLoaded,
+  refreshModels,
   getModelBaseColorPalette,
   getModelBaseLabel,
   getModelImageUrl,
+  getModelsSnapshot,
+  openModelManager,
   useModelsSelector,
   useOpenModelInManager,
 } from '@features/models';
@@ -29,17 +32,20 @@ import {
 } from '@features/queue/contracts';
 import { createUuid } from '@platform/browser/randomUuid';
 import { useMountEffect } from '@platform/react/useMountEffect';
+import { captureAccountScope } from '@platform/state/accountLifecycle';
 import { createProjectedExternalStore } from '@platform/state/projectedExternalStore';
 import { shallowEqual } from '@platform/state/selectors';
+import { createActionToast } from '@platform/ui/toaster';
 import { type QueryClient, QueryObserver, useQueryClient } from '@tanstack/react-query';
 import { useFindGalleryItem } from '@workbench/image-actions/useFindGalleryItem';
+import { useAspectRatioPresets } from '@workbench/settings/aspectRatioPresets';
 import {
   getWorkbenchPreferences,
   patchWorkbenchPreferences,
   useWorkbenchPreferenceSelector,
 } from '@workbench/settings/store';
 import { useNotify } from '@workbench/useNotify';
-import { getProjectWidgetValues } from '@workbench/widgetState';
+import { getProjectWidgetValues, getResolvedProjectWidgetValues } from '@workbench/widgetState';
 import { useActiveProjectSelector, useWorkbenchCommands, useWorkbenchInternalStore } from '@workbench/WorkbenchContext';
 import { lazy, useCallback, useMemo } from 'react';
 
@@ -62,12 +68,25 @@ const SEED_HISTORY_LIMIT = 6;
 
 type GenerationQueueInsights = ReturnType<GenerationUiAdapter['queueInsights']['getSnapshot']>;
 
+/** A removed preset put back at its old position (or last), or null while one with its id is still saved. */
+const reinsertPreset = <Preset extends { id: string }>(
+  presets: readonly Preset[],
+  preset: Preset,
+  index: number
+): Preset[] | null => {
+  if (presets.some((candidate) => candidate.id === preset.id)) {
+    return null;
+  }
+
+  const next = [...presets];
+
+  next.splice(Math.min(Math.max(index, 0), next.length), 0, preset);
+  return next;
+};
+
 const EMPTY_QUEUE_INSIGHTS: GenerationQueueInsights = { secondsPerRun: null, seedHistory: [] };
 
-/**
- * Join backend items to local Generate items to exclude other queue sources; use executed session-meta seeds for
- * randomized runs.
- */
+/** Excludes other queue sources; randomized runs use executed session-meta seeds. */
 const getQueueInsights = (
   backendItems: readonly QueueItemReadModel[],
   localQueueItems: readonly QueueItem[]
@@ -118,13 +137,8 @@ const getQueueInsights = (
 };
 
 /**
- * The project's queue read model is observed only while a Generate control subscribes, so a workbench without one
- * neither fetches it nor refetches it on every queue invalidation. Unsubscribed reads use whatever is cached.
- *
- * Insights derive from the read model's items and the local queue alone, keyed on their identities: structural
- * sharing keeps `items` stable across status-only refetches, so those leave the snapshot untouched. Every source
- * change notifies every subscriber; the subscribers' selectors drop the ones that change nothing they read. Comparing
- * against the cached snapshot here instead would miss a change that a render had already pulled into the cache.
+ * Observed only while a Generate control subscribes; structural sharing keeps `items` stable on status refetches.
+ * Comparing against the cached snapshot instead would miss a change a render already pulled in.
  */
 const createQueueInsightsStore = (
   queryClient: QueryClient,
@@ -184,11 +198,23 @@ const createQueueInsightsStore = (
 };
 
 export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode }) => {
-  // Preload the always-needed model picker; leave canvas-only sections lazy.
   useMountEffect(() => {
     void import('@features/models/react');
   });
   const store = useWorkbenchInternalStore();
+  // A pending model switch belongs to its project; leaving drops it so the dialog never pops up elsewhere.
+  useMountEffect(() => {
+    let activeProjectId = store.getSnapshot().activeProject.id;
+
+    return store.subscribe(() => {
+      const next = store.getSnapshot().activeProject.id;
+
+      if (next !== activeProjectId) {
+        activeProjectId = next;
+        clearGenerateModelSwitchConfirmation();
+      }
+    });
+  });
   const generateValues = useMemo(
     () =>
       createProjectedExternalStore({
@@ -202,7 +228,6 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
     activeProjectId: activeProject.id,
     invocationSourceId: activeProject.invocation.sourceId,
   }));
-  // Syntax highlighting is an account preference, not project data.
   const showPromptSyntaxHighlighting = useWorkbenchPreferenceSelector(
     (preferences) => preferences.showPromptSyntaxHighlighting
   );
@@ -236,13 +261,10 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
     (imageName) => findGalleryItem({ kind: 'image', name: imageName }),
     [findGalleryItem]
   );
-  // Save to Uploads lands where new results do: the auto-add board, judged against the listing of every readable
-  // board, ensured as the upload starts so an archived or revoked board is decided from a listing, not for want of
-  // one, and no listing is read while nothing uploads; a board the listing refuses falls back to the project's inbox.
-  // The board is read from the project before anything is awaited, so a later change cannot redirect an upload
-  // already under way.
+  // Uploads land on the auto-add board, read before any await; a board the listing refuses falls back to the inbox.
   const getUploadBoardId = useCallback<GenerationUiAdapter['gallery']['getUploadBoardId']>(async () => {
-    const galleryValues = getProjectWidgetValues(store.getSnapshot().activeProject, 'gallery');
+    const { activeProject, scopedDefaults } = store.getSnapshot();
+    const galleryValues = getResolvedProjectWidgetValues(activeProject, 'gallery', scopedDefaults);
     const pendingListing = ensureGalleryBoardDestinations(queryClient);
 
     if (pendingListing) {
@@ -268,48 +290,55 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
       ModelSelect,
       catalog: modelsCatalog,
       ensureLoaded: ensureModelsLoaded,
+      refresh: () => refreshModels(),
       error: modelsError,
       getBaseColorPalette: getModelBaseColorPalette,
       getBaseLabel: getModelBaseLabel,
       getImageUrl: getModelImageUrl,
       openInModelManager: openInModelManager ?? undefined,
-      // Use hash navigation and lazy filter seeding to keep router/manager code out of initial bundles; set the
-      // filter before navigation.
-      openManager: (options) => {
-        const navigateToManager = () => {
-          window.location.hash = `#/models?project=${encodeURIComponent(project.activeProjectId)}`;
-        };
-        const modelType = options?.modelType;
-
-        if (modelType === undefined) {
-          navigateToManager();
-          return;
-        }
-
-        void import('@features/models/launchpad').then(({ requestAddModelsTypeFilter }) => {
-          requestAddModelsTypeFilter(modelType);
-          navigateToManager();
-        });
-      },
+      openManager: (options) => openModelManager({ modelType: options?.modelType, projectId: project.activeProjectId }),
+      readCatalog: () => getModelsSnapshot().models,
       status: modelsStatus,
     }),
     [modelsCatalog, modelsError, modelsStatus, openInModelManager, project.activeProjectId]
   );
   const notificationsGroup = useMemo<GenerationUiAdapter['notifications']>(
-    () => ({ error: notify.error, info: notify.info, reportError: notifications.reportError }),
-    [notifications.reportError, notify.error, notify.info]
+    () => ({
+      error: notify.error,
+      info: notify.info,
+      offer: (title, { actions, message }) =>
+        void createActionToast({
+          actions,
+          description: message,
+          duration: Number.POSITIVE_INFINITY,
+          signal: captureAccountScope().signal,
+          title,
+          type: 'info',
+        }),
+      reportError: notifications.reportError,
+      undoable: notify.undoable,
+    }),
+    [notifications.reportError, notify.error, notify.info, notify.undoable]
   );
   const promptHistoryGroup = useMemo<GenerationUiAdapter['promptHistory']>(
     () => ({
-      clear: () => generation.clearPromptHistory(),
+      clear: generation.clearPromptHistory,
       items: promptHistoryItems,
       remove: generation.removePromptFromHistory,
+      restore: generation.restorePromptHistory,
     }),
     [generation, promptHistoryItems]
   );
   const settingsGroup = useMemo<GenerationUiAdapter['settings']>(
-    () => ({ patchGenerateSettings: generation.patchSettings }),
-    [generation]
+    () => ({
+      patchGenerateSettings: generation.patchSettings,
+      readGenerateValues: (projectId) => {
+        const project = store.getSnapshot().projects.find((candidate) => candidate.id === projectId);
+
+        return project ? getProjectWidgetValues(project, 'generate') : null;
+      },
+    }),
+    [generation, store]
   );
   const { canManagePromptTemplates, canManageSharedSystemPrompts } = useCapabilities();
   const capabilitiesGroup = useMemo<GenerationUiAdapter['capabilities']>(
@@ -323,6 +352,7 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
     }),
     [session.multiuserEnabled, session.user?.user_id]
   );
+  const aspectRatioPresets = useAspectRatioPresets();
   const krea2RebalancePresets = useWorkbenchPreferenceSelector((preferences) => preferences.krea2RebalancePresets);
   const rebalancePresetsGroup = useMemo<GenerationUiAdapter['rebalancePresets']>(
     () => ({
@@ -342,6 +372,13 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
           ),
         });
       },
+      restore: (preset, index) => {
+        const restored = reinsertPreset(getWorkbenchPreferences().krea2RebalancePresets, preset, index);
+
+        if (restored) {
+          void patchWorkbenchPreferences({ krea2RebalancePresets: restored });
+        }
+      },
       save: (label, weights, multiplier) => {
         const preset = { id: createUuid(), label, multiplier, weights };
 
@@ -355,8 +392,12 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
     [krea2RebalancePresets]
   );
   const generatePresets = useWorkbenchPreferenceSelector((preferences) => preferences.generatePresets);
+  const generatePresetsIncludePrompts = useWorkbenchPreferenceSelector(
+    (preferences) => preferences.generatePresetsIncludePrompts
+  );
   const presetsGroup = useMemo<GenerationUiAdapter['presets']>(
     () => ({
+      includePrompts: generatePresetsIncludePrompts,
       // Presets are shape-checked in storage and normalized against current models on application.
       presets: generatePresets,
       remove: (presetId) => {
@@ -371,6 +412,13 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
           ),
         });
       },
+      restore: (preset, index) => {
+        const restored = reinsertPreset(getWorkbenchPreferences().generatePresets, preset, index);
+
+        if (restored) {
+          void patchWorkbenchPreferences({ generatePresets: restored });
+        }
+      },
       save: (label, values) => {
         const preset = { id: createUuid(), label, values };
 
@@ -380,16 +428,26 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
 
         return preset;
       },
+      setIncludePrompts: (includePrompts) => {
+        void patchWorkbenchPreferences({ generatePresetsIncludePrompts: includePrompts });
+      },
+      update: (presetId, values) => {
+        void patchWorkbenchPreferences({
+          generatePresets: getWorkbenchPreferences().generatePresets.map((preset) =>
+            preset.id === presetId ? { ...preset, values } : preset
+          ),
+        });
+      },
     }),
-    [generatePresets]
+    [generatePresets, generatePresetsIncludePrompts]
   );
   const generateSectionsOpen = useWorkbenchPreferenceSelector((preferences) => preferences.generateSectionsOpen);
   const sectionPreferencesGroup = useMemo<GenerationUiAdapter['sectionPreferences']>(
     () => ({
       sectionsOpen: generateSectionsOpen,
-      setSectionOpen: (sectionId, open) => {
+      setSectionsOpen: (changes) => {
         void patchWorkbenchPreferences({
-          generateSectionsOpen: { ...getWorkbenchPreferences().generateSectionsOpen, [sectionId]: open },
+          generateSectionsOpen: { ...getWorkbenchPreferences().generateSectionsOpen, ...changes },
         });
       },
     }),
@@ -402,6 +460,7 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
       CanvasGenerationSections: GenerateCanvasSections,
       CanvasRenderSize: GenerateCanvasRenderSize,
       account: accountGroup,
+      aspectRatioPresets,
       capabilities: capabilitiesGroup,
       gallery: galleryGroup,
       generateValues,
@@ -417,6 +476,7 @@ export const GenerationUiAdapterProvider = ({ children }: { children: ReactNode 
     }),
     [
       accountGroup,
+      aspectRatioPresets,
       capabilitiesGroup,
       galleryGroup,
       generateValues,

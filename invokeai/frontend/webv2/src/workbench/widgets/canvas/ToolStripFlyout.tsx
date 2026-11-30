@@ -1,13 +1,14 @@
 import type { KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 
-import { Box, Icon, Menu, Portal, useMenu } from '@chakra-ui/react';
+import { Box, Icon, Menu, Portal, Stack, Text, useMenu } from '@chakra-ui/react';
 import { useMountEffect } from '@platform/react/useMountEffect';
 import { IconButton } from '@platform/ui/Button';
 import { MenuContent } from '@platform/ui/Menu';
 import { Tooltip, useTooltipTriggerIds } from '@platform/ui/Tooltip';
 import { ShortcutKeycaps } from '@workbench/hotkeys/keyGlyphs';
-import { formatHotkeyForPlatform, isHotkeyPress } from '@workbench/hotkeys/keys';
-import { useCallback, useRef } from 'react';
+import { formatHotkeyForPlatform, formatHotkeyLabel, isHotkeyPress } from '@workbench/hotkeys/keys';
+import { useCallback, useMemo, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 
 const HOLD_OPEN_MS = 350;
 const TOOLTIP_POSITIONING = { placement: 'right' } as const;
@@ -21,6 +22,8 @@ export interface ToolFlyoutItem {
   label: string;
   /** The subtool's effective bindings, remaps included. The first shows as the entry's keycaps. */
   hotkeys?: readonly string[];
+  /** One help line the slot's tooltip shows under its title while this subtool is current. */
+  description?: string;
 }
 
 const isOverElement = (element: Element, event: ReactPointerEvent): boolean => {
@@ -38,14 +41,9 @@ const menuItemValueAt = (event: ReactPointerEvent): string | null =>
   document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>(MENU_ITEM_SELECTOR)?.dataset.value ??
   null;
 
-/**
- * A strip slot standing for a family of subtools. Click selects the current subtool; hold, right-click, ArrowRight
- * or the context-menu key open a menu of the family. Releasing a hold over an entry selects it; releasing elsewhere
- * leaves the menu open for a click.
- */
+/** A slot for a subtool family: click selects; hold, right-click or ArrowRight opens the family menu. */
 export const ToolFamilyButton = ({
   currentId,
-  disabled = false,
   icon,
   isActive,
   items,
@@ -55,7 +53,6 @@ export const ToolFamilyButton = ({
 }: {
   /** The subtool the slot currently stands for (checked in the menu). */
   currentId: string;
-  disabled?: boolean;
   icon: React.ElementType;
   isActive: boolean;
   items: readonly ToolFlyoutItem[];
@@ -64,8 +61,9 @@ export const ToolFamilyButton = ({
   onActivate: () => void;
   onSelectSubtool: (id: string) => void;
 }) => {
-  // The menu anchors to, and returns focus to, the element carrying the trigger id: the slot, through its tooltip.
-  // The slot is not a `Menu.Trigger`, whose click would open the menu instead of selecting the current subtool.
+  // The menu anchors to, and returns focus to, the element carrying the trigger id: the slot, through its tooltip. The
+  // slot is not a `Menu.Trigger`, whose click would open the menu instead of selecting the current subtool.
+  const { t } = useTranslation();
   const ids = useTooltipTriggerIds();
   const menuMachine = useMenu({ ids, positioning: MENU_POSITIONING });
   const menu = menuMachine.api;
@@ -80,7 +78,7 @@ export const ToolFamilyButton = ({
   }, []);
   useMountEffect(() => clearHoldTimer);
 
-  // Choosing an entry closes the menu itself; a locked slot's entries are disabled and never report a choice.
+  // Choosing an entry closes the menu itself.
   const onValueChange = useCallback((details: { value: string }) => onSelectSubtool(details.value), [onSelectSubtool]);
   const openFromKeyboard = useCallback(() => {
     menu.setOpen(true);
@@ -92,14 +90,14 @@ export const ToolFamilyButton = ({
 
   const onPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
-      if (disabled || event.button !== 0) {
+      if (event.button !== 0) {
         return;
       }
       openedByHold.current = false;
       clearHoldTimer();
       try {
-        // Without capture the release over a menu entry targets the entry,
-        // not this button, and the release-to-select path never runs.
+        // Without capture the release over a menu entry targets the entry, not this button, and the release-to-select
+        // path never runs.
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
         // Synthetic pointers have no active id to capture.
@@ -110,18 +108,13 @@ export const ToolFamilyButton = ({
         menu.setOpen(true);
       }, HOLD_OPEN_MS);
     },
-    [clearHoldTimer, disabled, menu]
+    [clearHoldTimer, menu]
   );
   const onPointerUp = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
-      if (disabled) {
-        return;
-      }
       if (holdTimer.current !== null) {
         clearHoldTimer();
-        // Short press: an ordinary click on the slot — but only released over
-        // it. Capture retargets the release here even after a drag-off, and a
-        // drag-off release must cancel, like any button.
+        // Short press: an ordinary click on the slot — but only released over it.
         if (!isOverElement(event.currentTarget, event)) {
           return;
         }
@@ -134,8 +127,7 @@ export const ToolFamilyButton = ({
       }
       if (menu.open && openedByHold.current) {
         openedByHold.current = false;
-        // Held open: releasing over an entry selects it; elsewhere keeps the
-        // menu open for a click.
+        // Held open: releasing over an entry selects it; elsewhere keeps the menu open for a click.
         const value = menuItemValueAt(event);
         if (value !== null) {
           onSelectSubtool(value);
@@ -143,21 +135,20 @@ export const ToolFamilyButton = ({
         }
       }
     },
-    [clearHoldTimer, disabled, menu, onActivate, onSelectSubtool]
+    [clearHoldTimer, menu, onActivate, onSelectSubtool]
   );
   const onPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
       if (holdTimer.current !== null) {
-        // Leaving the slot cancels a pending hold; capture keeps delivering
-        // moves here, so the bounds stand in for pointerleave.
+        // Leaving the slot cancels a pending hold; capture keeps delivering moves here, so the bounds stand in for
+        // pointerleave.
         if (!isOverElement(event.currentTarget, event)) {
           clearHoldTimer();
         }
         return;
       }
       if (menu.open && openedByHold.current) {
-        // Captured moves never reach the entries, so highlight the one the
-        // drag is over the way hovering would.
+        // Captured moves never reach the entries, so highlight the one the drag is over the way hovering would.
         const value = menuItemValueAt(event);
         if (value !== null && value !== menu.highlightedValue) {
           menu.setHighlightedValue(value);
@@ -167,29 +158,27 @@ export const ToolFamilyButton = ({
     [clearHoldTimer, menu]
   );
   const onPointerCancel = useCallback(() => {
-    // A canceled pointer (touch scroll takeover, OS gesture) must not open the
-    // menu later; an already-open menu stays for a click, like quick release.
+    // A canceled pointer (touch scroll takeover, OS gesture) must not open the menu later; an already-open menu stays
+    // for a click, like quick release.
     clearHoldTimer();
     openedByHold.current = false;
   }, [clearHoldTimer]);
   const onClick = useCallback(
     (event: ReactMouseEvent<HTMLButtonElement>) => {
-      // Pointer clicks are resolved on release above; a click with no pointer
-      // detail is Enter or Space on the focused slot.
-      if (event.detail === 0 && !disabled) {
+      // Pointer clicks are resolved on release above; a click with no pointer detail is Enter or Space on the focused
+      // slot.
+      if (event.detail === 0) {
         onActivate();
       }
     },
-    [disabled, onActivate]
+    [onActivate]
   );
   const onContextMenu = useCallback(
     (event: ReactMouseEvent<HTMLButtonElement>) => {
       event.preventDefault();
-      if (!disabled) {
-        menu.setOpen(true);
-      }
+      menu.setOpen(true);
     },
-    [disabled, menu]
+    [menu]
   );
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -210,11 +199,8 @@ export const ToolFamilyButton = ({
         menu.setOpen(false);
         return;
       }
-      // An open menu keeps unmodified keys from the workbench hotkeys, so the keycaps an entry shows are honoured
-      // here: the entry's binding chooses it, as a click would, instead of moving the typeahead highlight.
-      if (disabled) {
-        return;
-      }
+      // An open menu keeps unmodified keys from the workbench hotkeys, so the keycaps an entry shows are honoured here:
+      // the entry's binding chooses it, as a click would, instead of moving the typeahead highlight.
       const item = items.find((candidate) =>
         candidate.hotkeys?.some((hotkey) => isHotkeyPress(event.nativeEvent, hotkey))
       );
@@ -226,22 +212,42 @@ export const ToolFamilyButton = ({
         menu.setOpen(false);
       }
     },
-    [disabled, items, menu, onSelectSubtool]
+    [items, menu, onSelectSubtool]
+  );
+
+  // The title names the slot with the current subtool's first effective binding; its help line follows.
+  const current = items.find((item) => item.id === currentId);
+  const currentHotkey = current?.hotkeys?.[0];
+  const description = current?.description;
+  const title = currentHotkey
+    ? t('widgets.canvas.tools.withHotkey', { hotkey: formatHotkeyLabel(currentHotkey), label })
+    : label;
+  const tooltip = useMemo(
+    () =>
+      description ? (
+        <Stack gap="0.5" maxW="16rem">
+          <Text>{title}</Text>
+          <Text color="fg.muted" fontSize="sm">
+            {description}
+          </Text>
+        </Stack>
+      ) : (
+        title
+      ),
+    [description, title]
   );
 
   return (
     <Menu.RootProvider lazyMount unmountOnExit value={menuMachine}>
-      {/* Forcing `open={false}` (not `disabled`) suppresses the tooltip while
-          the menu is open: the disabled path unwraps the trigger and remounts
-          the button, dropping pointer capture mid-hold. */}
-      <Tooltip content={label} ids={ids} open={menu.open ? false : undefined} positioning={TOOLTIP_POSITIONING}>
+      {/* No tooltip while the menu is open. The root stays mounted: unwrapping the trigger would remount the button
+          and drop its pointer capture mid-hold. */}
+      <Tooltip content={tooltip} disabled={menu.open} ids={ids} keepsRootWhenDisabled positioning={TOOLTIP_POSITIONING}>
         <IconButton
           aria-controls={menu.open ? menu.getContentProps().id : undefined}
           aria-expanded={menu.open}
           aria-haspopup="menu"
           aria-label={label}
           aria-pressed={isActive}
-          disabled={disabled}
           variant={isActive ? 'solid' : 'ghost'}
           onClick={onClick}
           onContextMenu={onContextMenu}
@@ -272,7 +278,7 @@ export const ToolFamilyButton = ({
           <MenuContent aria-label={label} minW="10rem" onKeyDown={onMenuKeyDown}>
             <Menu.RadioItemGroup value={currentId} onValueChange={onValueChange}>
               {items.map((item) => (
-                <Menu.RadioItem key={item.id} disabled={disabled} value={item.id}>
+                <Menu.RadioItem key={item.id} value={item.id}>
                   <Menu.ItemIndicator />
                   <Icon as={item.icon} boxSize="3.5" color="fg.subtle" flexShrink={0} />
                   <Menu.ItemText fontSize="md">{item.label}</Menu.ItemText>

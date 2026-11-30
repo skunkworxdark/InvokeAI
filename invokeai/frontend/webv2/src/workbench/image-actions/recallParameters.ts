@@ -10,28 +10,24 @@ import type {
   IPAdapterMethod,
   VaeModelConfig,
 } from '@features/generation/contracts';
+import type { TFunction } from 'i18next';
 
 import {
+  addReferenceImages,
   cloneGenerateWidgetValues,
   createReferenceImageId,
   DEFAULT_LORA_WEIGHT_CONFIG,
-  getCompatibleReferenceImages,
   getDefaultGenerateSettings,
   getDefaultLoraWeight,
-  getDefaultReferenceImageConfig,
   getGenerateModelSelectionResult,
   getGenerationUiPolicy,
-  getMaxReferenceImages,
-  getModelDefaultVae,
+  getModelDefaultComponents,
   getSettingsWithModelDefaults,
-  hasArchitectureCapabilities,
-  hasModelDefaultVae,
   isLoraCompatibleWithModel,
   isLoraModelConfig,
   isMainModelConfig,
   isRefinerModel,
   isRefinerSupported,
-  isReferenceImageSupported,
   isVaeCompatibleWithGenerateModel,
   MAX_REFINER_AESTHETIC_SCORE,
   MAX_REFINER_START,
@@ -39,7 +35,10 @@ import {
   MIN_REFINER_CFG_SCALE,
   MIN_REFINER_START,
   MIN_REFINER_STEPS,
+  getRecallDefaultVae,
+  resolveModelDefaultVae,
 } from '@features/generation/settings';
+import { hasArchitectureCapabilities } from '@features/models/architectures';
 
 import {
   getBoolean,
@@ -54,11 +53,10 @@ import {
 } from './imageRecall';
 
 /**
- * Wire payload of the backend's `recall_parameters_updated` socket event, emitted
- * by `POST /api/v1/recall/{queue_id}`. `parameters` carries the request body after
- * the backend resolved model names to keys and image names to `{ image_name,
- * width, height }`; in strict mode every omitted key is present as `null` (lists
- * as `[]`), and `append: true` rides along as a pseudo-parameter.
+ * Wire payload of the backend's `recall_parameters_updated` socket event, emitted by `POST /api/v1/recall/{queue_id}`.
+ * `parameters` carries the request body after the backend resolved model names to keys and image names to `{
+ * image_name, width, height }`; in strict mode every omitted key is present as `null` (lists as `[]`), and `append:
+ * true` rides along as a pseudo-parameter.
  */
 export interface RecallParametersUpdatedEvent {
   parameters: Record<string, unknown>;
@@ -79,7 +77,8 @@ export type RecallParameterField =
   | 'clipSkip'
   | 'loras'
   | 'referenceImages'
-  | 'refiner';
+  | 'refiner'
+  | 'canvas';
 
 export type RecallParameterSkipReason = 'unsupported' | 'unresolved' | 'incompatible' | 'invalid' | 'limit';
 
@@ -127,6 +126,8 @@ export const isRecallParametersAvailable = (parameters: Record<string, unknown>)
 
 const HANDLED_KEYS = new Set([
   'append',
+  'control_layers',
+  'denoise_strength',
   'cfg_rescale_multiplier',
   'cfg_scale',
   'clip_skip',
@@ -179,8 +180,8 @@ const toReferenceImage = (config: GenerateReferenceImageConfig): GenerateReferen
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
 
 /**
- * Apply present payload keys; strict nulls reset to effective-model defaults. Report unsupported fields and
- * unresolved models in skipped. The caller verifies reference availability and commits.
+ * Apply present payload keys; strict nulls reset to effective-model defaults. Report unsupported fields and unresolved
+ * models in skipped. The caller verifies reference availability and commits.
  */
 export const buildRecallParametersSettings = ({
   currentValues,
@@ -228,12 +229,14 @@ export const buildRecallParametersSettings = ({
         model,
         models,
       });
-      values = {
-        ...values,
-        ...settings,
-        model,
-        ...(hasModelDefaultVae(model) ? { vae: getModelDefaultVae(model, vaeModels) } : {}),
+      // Components first: a default component source can bundle the VAE the default VAE then falls back to.
+      const selected = { ...values, ...settings, model };
+      const withComponents = {
+        ...selected,
+        ...getModelDefaultComponents(model, selected, models, { replace: true }),
       };
+      const vae = getRecallDefaultVae(resolveModelDefaultVae(model, withComponents, vaeModels));
+      values = { ...withComponents, ...(vae === undefined ? {} : { vae }) };
       fields.add('model');
     }
   }
@@ -257,7 +260,9 @@ export const buildRecallParametersSettings = ({
       fields.add('vae');
     }
   } else if (isReset('vae_model')) {
-    values = { ...values, vae: hasModelDefaultVae(values.model) ? getModelDefaultVae(values.model, vaeModels) : null };
+    // A strict null asks for the default, so anything the default cannot name is the bundled VAE, as before.
+    const defaultVae = resolveModelDefaultVae(values.model, values, vaeModels);
+    values = { ...values, vae: defaultVae.kind === 'apply' ? defaultVae.vae : null };
     fields.add('vae');
   }
 
@@ -456,8 +461,8 @@ export const buildRecallParametersSettings = ({
   );
 
   if (has('guidance') && parameters.guidance !== null) {
-    // Only meaningful for graphs that wire cfgScale to `guidance`; an explicit
-    // cfg_scale in the same request wins because it names the field directly.
+    // Only meaningful for graphs that wire cfgScale to `guidance`; an explicit cfg_scale in the same request wins
+    // because it names the field directly.
     if (!GUIDANCE_BASES.has(values.model.base)) {
       skip('guidance', 'incompatible', values.model.name);
     } else if (getCfgScale(parameters) !== null) {
@@ -587,6 +592,8 @@ export const buildRecallParametersSettings = ({
       }
     }
 
+    const recalledImages: GenerateReferenceImageAsset[] = [];
+
     for (const entry of referenceImages ?? []) {
       const image = isRecord(entry) ? toReferenceAsset(entry.image) : null;
 
@@ -595,10 +602,21 @@ export const buildRecallParametersSettings = ({
         continue;
       }
 
-      recalled.push(toReferenceImage(getDefaultReferenceImageConfig(values.model, models, image)));
+      recalledImages.push(image);
     }
 
-    if (recalled.length > 0 && !isReferenceImageSupported(values.model)) {
+    // Typed as one set, so a multi-image Krea-2 recall is an edit set.
+    const placed = addReferenceImages({
+      additions: recalledImages.map((image) => ({ id: createReferenceImageId(), image })),
+      mode: 'keep',
+      model: values.model,
+      models,
+      recalled,
+      referenceImages: append ? values.referenceImages : [],
+    });
+    const recalledCount = placed.refusal ? 0 : recalled.length + recalledImages.length;
+
+    if (placed.refusal && recalled.length + recalledImages.length > 0) {
       if (ipAdapters?.length) {
         skip('ip_adapters', 'incompatible', values.model.name);
       }
@@ -607,17 +625,12 @@ export const buildRecallParametersSettings = ({
       }
     }
 
-    const compatible = getCompatibleReferenceImages(recalled, values.model, models);
-    let next = append ? [...values.referenceImages, ...compatible] : compatible;
-    const limit = getMaxReferenceImages(values.model);
-
-    if (next.length > limit) {
-      skip('reference_images', 'limit', String(limit));
-      next = next.slice(0, limit);
+    if (placed.dropped > 0) {
+      skip('reference_images', 'limit', String(placed.limit));
     }
 
-    if (!append || compatible.length > 0) {
-      values = { ...values, referenceImages: next };
+    if (!append || recalledCount > 0) {
+      values = { ...values, referenceImages: placed.referenceImages };
       fields.add('referenceImages');
     }
   }
@@ -625,19 +638,17 @@ export const buildRecallParametersSettings = ({
   return { fields: [...fields], retainedReferenceImages, skipped, values };
 };
 
-const SKIP_REASON_LABELS: Record<RecallParameterSkipReason, string> = {
-  incompatible: 'incompatible with the current model',
-  invalid: 'invalid value',
-  limit: 'over the reference image limit',
-  unresolved: 'not found',
-  unsupported: 'not supported by the Generate panel',
-};
-
 /** One line naming every parameter that was not applied and why, for the notice. */
-export const getRecallParametersSkipMessage = (skipped: readonly RecallParameterSkip[]): string =>
+export const getRecallParametersSkipMessage = (skipped: readonly RecallParameterSkip[], t: TFunction): string =>
   skipped
-    .map(({ detail, key, reason }) => `${key}: ${SKIP_REASON_LABELS[reason]}${detail ? ` (${detail})` : ''}`)
+    .map(({ detail, key, reason: skipReason }) => {
+      const reason = t(`widgets.gallery.itemActions.recall.parameters.skipReasons.${skipReason}`);
+
+      return detail
+        ? t('widgets.gallery.itemActions.recall.parameters.skippedWithDetail', { detail, key, reason })
+        : t('widgets.gallery.itemActions.recall.parameters.skipped', { key, reason });
+    })
     .join('; ');
 
-export const getRecallParametersMessage = (fields: readonly RecallParameterField[]): string =>
-  `${fields.length} field${fields.length === 1 ? '' : 's'} applied to Generate.`;
+export const getRecallParametersMessage = (fields: readonly RecallParameterField[], t: TFunction): string =>
+  t('widgets.gallery.itemActions.recall.fieldsApplied', { count: fields.length });

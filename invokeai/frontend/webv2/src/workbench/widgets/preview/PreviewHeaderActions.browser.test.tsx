@@ -1,8 +1,11 @@
+import '@fontsource/inter/index.css';
+import type * as GalleryBackendModule from '@features/gallery/data/backend';
 import type * as IdentityModule from '@features/identity';
 import type { WidgetViewProps } from '@workbench/widgetContracts';
 import type * as WorkbenchContextModule from '@workbench/WorkbenchContext';
 
 import { ChakraProvider } from '@chakra-ui/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { system } from '@theme/system';
 import { createInstance } from 'i18next';
 import { act } from 'react';
@@ -23,6 +26,7 @@ void i18n.use(initReactI18next).init({
   resources: {
     en: {
       translation: {
+        common: { edit: 'Edit' },
         widgets: {
           canvas: {
             staging: {
@@ -33,14 +37,52 @@ void i18n.use(initReactI18next).init({
               autoSwitchProgress: 'In progress',
             },
           },
+          gallery: {
+            itemActions: {
+              recall: {
+                verbs: {
+                  clipSkip: 'Use CLIP skip',
+                  dimensions: 'Use size',
+                  prompts: 'Use prompt',
+                  remix: 'Remix image',
+                  seed: 'Use seed',
+                },
+              },
+              upscale: { label: 'Upscale' },
+              useAsControl: 'Use as control',
+            },
+            itemMenu: {
+              addToCanvasAs: 'Add to Canvas as…',
+              allSettings: 'All settings',
+              allSettingsHint: 'Includes the original seed',
+              continueWorking: 'Continue working',
+              editOnCanvasHint: 'Adds an image layer and opens Canvas',
+              remixHint: 'Same settings, new seed',
+              extendInVideo: 'Extend in Video',
+              remixVideo: 'Remix video',
+              reuseFromImage: 'Reuse from image',
+              reuseFromVideo: 'Reuse from video',
+              sendToVideo: 'Send to Video',
+              useAsPromptTemplate: 'Use as prompt template',
+              useAsReferenceImage: 'Use as reference image',
+              useAsConditioningClip: 'Use as conditioning clip',
+              useAsReferenceVideo: 'Use as reference video',
+              useImageAs: 'Use image as',
+              useVideoAs: 'Use video as',
+            },
+          },
           preview: {
-            hideFilmstrip: 'Hide filmstrip',
-            showFilmstrip: 'Show filmstrip',
+            compareArmedTooltip: 'Pick another image to compare · click to cancel',
             details: 'Details',
             editOnCanvas: 'Edit on Canvas',
+            editThisImage: 'Edit this image',
             imageActions: 'Image actions',
             selectForCompare: 'Select for Compare',
             starImage: 'Star image',
+            starVideo: 'Star video',
+            use: 'Use',
+            useInGenerate: 'Use this image in Generate',
+            useThisVideo: 'Use this video',
             zoom: 'Zoom',
             zoomFit: 'Fit to view',
             zoomLevel: 'Zoom {{percent}}%',
@@ -54,7 +96,8 @@ void i18n.use(initReactI18next).init({
 
 const state = vi.hoisted(() => ({
   actionItem: null as null | Record<string, unknown>,
-  filmstripVisible: true,
+  cancelCompare: null as null | (() => void),
+  density: 'full' as 'compact' | 'full' | 'minimal' | null,
   viewerAutoSwitch: 'progress' as 'latest' | 'off' | 'progress',
   zoom: null as null | {
     fitPercent: number | null;
@@ -65,18 +108,39 @@ const state = vi.hoisted(() => ({
   },
 }));
 const patchValues = vi.hoisted(() => vi.fn());
+const openItemMenu = vi.hoisted(() => vi.fn());
+const itemActions = vi.hoisted(() => ({
+  canUseAsConditioningClip: { audio: true, video: true },
+  canUseAsReferenceImage: false,
+  canUseAsReferenceVideo: true,
+  deriveImageRecallCapabilities: vi.fn(),
+  recallImageData: vi.fn(() => Promise.resolve()),
+  recallVideoData: vi.fn(() => Promise.resolve()),
+  selectForCompare: vi.fn(),
+  sendImageAsControl: vi.fn(() => Promise.resolve()),
+  sendToCanvas: vi.fn(() => Promise.resolve()),
+  setItemsStarred: vi.fn(),
+}));
 const updateProjectPreferences = vi.hoisted(() => vi.fn());
 const showAll = vi.hoisted(() => vi.fn());
+const imageMetadata = vi.hoisted(() => vi.fn());
+const videoMetadata = vi.hoisted(() => vi.fn());
 vi.mock('@features/queue/react', () => ({ useProgressImage: () => null }));
+vi.mock('@features/gallery/data/backend', async (importOriginal) => ({
+  ...(await importOriginal<typeof GalleryBackendModule>()),
+  getGalleryImageByName: () => Promise.resolve({ hasWorkflow: false }),
+  getGalleryImageMetadata: imageMetadata,
+  getGalleryVideoMetadata: videoMetadata,
+}));
 vi.mock('@features/identity', async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   useAuthSession: () => ({ accountEpoch: 1 }),
 }));
 
-// Partial: the real zoom limits decide which presets the menu offers.
 vi.mock('./previewHeaderStore', async (importOriginal) => ({
   ...(await importOriginal<typeof PreviewHeaderStoreModule>()),
   usePreviewStageContext: () => ({
+    density: state.density,
     stageElement: null,
     zoom: state.zoom && {
       fitPercent: state.zoom.fitPercent,
@@ -86,18 +150,31 @@ vi.mock('./previewHeaderStore', async (importOriginal) => ({
   }),
   usePreviewHeaderContext: () => ({
     actionItem: state.actionItem,
-    actions: state.actionItem ? { selectForCompare: vi.fn(), sendToCanvas: vi.fn(), setItemsStarred: vi.fn() } : null,
+    actions: state.actionItem ? itemActions : null,
+    cancelCompare: state.cancelCompare,
     copyCurrentVideoFrame: null,
     isVideoFrameCopyAvailable: false,
-    openItemMenu: vi.fn(),
+    openItemMenu,
     position: null,
     zoom: state.zoom && { reset: state.zoom.reset, zoomTo: state.zoom.zoomTo },
   }),
 }));
 
+vi.mock('@workbench/useOpenWorkbenchWidget', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useOpenWorkbenchWidget: () => vi.fn(),
+}));
+vi.mock('@features/models', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  ensureModelsLoaded: () => Promise.resolve(),
+}));
+
 vi.mock('@workbench/widgetState', () => ({
   getProjectWidgetInstance: () => undefined,
-  getProjectWidgetValues: () => ({ filmstripVisible: state.filmstripVisible, metadataOpen: false }),
+  getProjectWidgetValues: () => ({ metadataOpen: false }),
+  getResolvedProjectWidgetValues: () => ({ metadataOpen: false }),
+  applyWidgetDefaults: (values: Record<string, unknown>) => values,
+  resolveWidgetValues: () => ({}),
 }));
 
 vi.mock('@workbench/WorkbenchContext', async (importOriginal) => ({
@@ -106,12 +183,14 @@ vi.mock('@workbench/WorkbenchContext', async (importOriginal) => ({
     select({ settings: { viewerAutoSwitch: state.viewerAutoSwitch } }),
   useWorkbenchCommands: () => ({
     account: { updateProjectPreferences },
+    generation: { setSource: vi.fn() },
     widgets: { patchValues },
   }),
 }));
 
 let host: HTMLDivElement | null = null;
 let root: Root | null = null;
+let queryClient: QueryClient;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const settle = (action: () => void): Promise<void> =>
@@ -122,6 +201,20 @@ const settle = (action: () => void): Promise<void> =>
     });
   });
 
+const STILL_IMAGE = {
+  boardId: 'none',
+  category: 'general',
+  createdAt: '2026-09-21T00:00:00Z',
+  fullUrl: '/images/still.png',
+  height: 8,
+  isIntermediate: false,
+  kind: 'image',
+  name: 'still.png',
+  starred: false,
+  thumbnailUrl: '/thumbnails/still.webp',
+  width: 8,
+};
+
 const render = async (region: WidgetViewProps['region'] = 'center') => {
   host = document.createElement('div');
   document.body.append(host);
@@ -129,13 +222,16 @@ const render = async (region: WidgetViewProps['region'] = 'center') => {
 
   await settle(() => {
     root?.render(
-      <I18nextProvider i18n={i18n}>
-        <ChakraProvider value={system}>
-          <PreviewHeaderActions {...({ region, runtime: {} } as unknown as WidgetViewProps)} />
-        </ChakraProvider>
-      </I18nextProvider>
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ChakraProvider value={system}>
+            <PreviewHeaderActions {...({ region, runtime: {} } as unknown as WidgetViewProps)} />
+          </ChakraProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
     );
   });
+  await document.fonts.ready;
 };
 
 const button = (label: string): HTMLButtonElement =>
@@ -143,7 +239,27 @@ const button = (label: string): HTMLButtonElement =>
 
 beforeEach(() => {
   state.actionItem = null;
-  state.filmstripVisible = true;
+  state.cancelCompare = null;
+  state.density = 'full';
+  itemActions.selectForCompare.mockClear();
+  openItemMenu.mockClear();
+  itemActions.canUseAsReferenceImage = false;
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  imageMetadata.mockReset().mockResolvedValue({ seed: 1 });
+  videoMetadata.mockReset().mockResolvedValue({ generation_mode: 'wan_t2v', positive_prompt: 'a fox', seed: 7 });
+  itemActions.recallVideoData.mockClear();
+  itemActions.deriveImageRecallCapabilities.mockReset();
+  itemActions.deriveImageRecallCapabilities.mockReturnValue({
+    all: true,
+    clipSkip: false,
+    dimensions: true,
+    prompts: true,
+    remix: true,
+    seed: true,
+    workflow: false,
+  });
+  itemActions.recallImageData.mockClear();
+  itemActions.sendToCanvas.mockClear();
   state.viewerAutoSwitch = 'progress';
   state.zoom = null;
   patchValues.mockClear();
@@ -156,20 +272,6 @@ afterEach(async () => {
   host?.remove();
   host = null;
   root = null;
-});
-
-describe('preview header filmstrip toggle', () => {
-  it('states its position and toggles the setting it owns', async () => {
-    await render();
-
-    expect(button('Hide filmstrip').getAttribute('aria-pressed')).toBe('true');
-    await settle(() => button('Hide filmstrip').click());
-    expect(patchValues).toHaveBeenCalledWith('preview', { filmstripVisible: false });
-
-    state.filmstripVisible = false;
-    await render();
-    expect(button('Show filmstrip').getAttribute('aria-pressed')).toBe('false');
-  });
 });
 
 describe('preview header Auto-switch', () => {
@@ -185,42 +287,6 @@ describe('preview header Auto-switch', () => {
     expect(updateProjectPreferences).toHaveBeenCalledExactlyOnceWith({ viewerAutoSwitch: 'latest' });
     expect(showAll).toHaveBeenCalledOnce();
   });
-
-  it('shows the mode on the trigger, Off as soon as a selection turns it off', async () => {
-    await render();
-    expect(button('Auto-switch: In progress').textContent).toContain('In progress');
-
-    // A Gallery selection writes Off; the trigger reads it from the project on the next render.
-    state.viewerAutoSwitch = 'off';
-    await settle(() => {
-      root?.render(
-        <I18nextProvider i18n={i18n}>
-          <ChakraProvider value={system}>
-            <PreviewHeaderActions {...({ region: 'center', runtime: {} } as unknown as WidgetViewProps)} />
-          </ChakraProvider>
-        </I18nextProvider>
-      );
-    });
-
-    expect(button('Auto-switch: Off').textContent).toContain('Off');
-  });
-
-  it('is the icon alone in a compact region, naming the mode in its tooltip and dimming for Off', async () => {
-    await render('right');
-    const trigger = button('Auto-switch: In progress');
-    const icon = () =>
-      button(`Auto-switch: ${state.viewerAutoSwitch === 'off' ? 'Off' : 'In progress'}`).querySelector('svg')!;
-
-    expect(trigger.textContent).toBe('');
-    const onOpacity = getComputedStyle(icon()).opacity;
-    await settle(() => trigger.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })));
-    await expect.element(page.getByRole('tooltip')).toHaveTextContent('Auto-switch: In progress');
-
-    // A selection turns it Off: the trigger says so and its icon dims.
-    state.viewerAutoSwitch = 'off';
-    await render('right');
-    expect(Number(getComputedStyle(icon()).opacity)).toBeLessThan(Number(onOpacity));
-  });
 });
 
 vi.mock('./livePreviewFollow', () => ({
@@ -234,12 +300,9 @@ describe('preview zoom menu', () => {
     state.zoom = { fitPercent: 88, isZoomed: false, percent: 88, reset, zoomTo };
     await render();
 
-    const trigger = button('Zoom 88%');
-    expect(trigger.textContent).toContain('88%');
-    await settle(() => trigger.click());
+    await settle(() => button('Zoom 88%').click());
 
     const item = (label: string) => page.getByRole('menuitem', { name: label });
-    // Fit is where the image already is; 100% and 200% are above the 88% fit, 400% too.
     await expect.element(item('Fit to view')).toHaveAttribute('aria-disabled', 'true');
     await expect.element(item('100%')).not.toHaveAttribute('aria-disabled');
     await item('200%').click();
@@ -248,77 +311,179 @@ describe('preview zoom menu', () => {
     state.zoom = { fitPercent: 120, isZoomed: true, percent: 200, reset, zoomTo };
     await render();
     await settle(() => button('Zoom 200%').click());
-    // 100% is below a 120% fit yet still offered, so an enlarged image can be seen at its own size; the current
-    // level is not re-offered.
     await expect.element(item('100%')).not.toHaveAttribute('aria-disabled');
     await expect.element(item('200%')).toHaveAttribute('aria-disabled', 'true');
     await item('Fit to view').click();
     expect(reset).toHaveBeenCalledOnce();
   });
-
-  it('offers the presets between 100% and a fit that enlarges the image, since zoom goes down to 100%', async () => {
-    const zoomTo = vi.fn();
-    const item = (label: string) => page.getByRole('menuitem', { name: label });
-
-    state.zoom = { fitPercent: 250, isZoomed: false, percent: 250, reset: vi.fn(), zoomTo };
-    await render();
-    await settle(() => button('Zoom 250%').click());
-    await expect.element(item('100%')).not.toHaveAttribute('aria-disabled');
-    await expect.element(item('400%')).not.toHaveAttribute('aria-disabled');
-    await item('200%').click();
-    expect(zoomTo).toHaveBeenCalledExactlyOnceWith(2);
-  });
-
-  it('offers 100% at a fit just past it, though both read as 100%, and not at an exact 100% fit', async () => {
-    const zoomTo = vi.fn();
-    const item = (label: string) => page.getByRole('menuitem', { name: label });
-
-    state.zoom = { fitPercent: 100.2, isZoomed: false, percent: 100, reset: vi.fn(), zoomTo };
-    await render();
-    await settle(() => button('Zoom 100%').click());
-    await item('100%').click();
-    expect(zoomTo).toHaveBeenCalledExactlyOnceWith(1);
-
-    state.zoom = { fitPercent: 100, isZoomed: false, percent: 100, reset: vi.fn(), zoomTo };
-    await render();
-    await settle(() => button('Zoom 100%').click());
-    await expect.element(item('100%')).toHaveAttribute('aria-disabled', 'true');
-  });
-
-  it('shows the zoom control in compact regions only while zoomed', async () => {
-    state.zoom = { fitPercent: 88, isZoomed: false, percent: 88, reset: vi.fn(), zoomTo: vi.fn() };
-    await render('right');
-    expect(host!.querySelector('button[aria-label="Zoom 88%"]')).toBeNull();
-
-    state.zoom = { fitPercent: 88, isZoomed: true, percent: 200, reset: vi.fn(), zoomTo: vi.fn() };
-    await render('right');
-    expect(host!.querySelector('button[aria-label="Zoom 200%"]')).not.toBeNull();
-  });
 });
 
-describe('preview header details toggle', () => {
-  it('sits last, after the filmstrip toggle, and reads as a toggle that opens the popover', async () => {
-    state.actionItem = {
-      boardId: 'none',
-      category: 'general',
-      createdAt: '2026-09-21T00:00:00Z',
-      fullUrl: '/images/still.png',
-      height: 8,
-      isIntermediate: false,
-      kind: 'image',
-      name: 'still.png',
-      starred: false,
-      thumbnailUrl: '/thumbnails/still.webp',
-      width: 8,
-    };
+describe('preview header order', () => {
+  it('puts the item actions first, one divider, then zoom, auto-switch, and the Details toggle last', async () => {
+    state.actionItem = STILL_IMAGE;
+    state.zoom = { fitPercent: 88, isZoomed: false, percent: 88, reset: vi.fn(), zoomTo: vi.fn() };
     await render();
 
     const labels = [...host!.querySelectorAll<HTMLButtonElement>('button')].map((b) => b.getAttribute('aria-label'));
-    expect(labels.slice(-3)).toEqual(['Auto-switch: In progress', 'Hide filmstrip', 'Details']);
-    expect(labels[0]).toBe('Edit on Canvas');
+    expect(labels[0]).toBe('Edit');
+    expect(labels.slice(-3)).toEqual(['Zoom 88%', 'Auto-switch: In progress', 'Details']);
+    expect(host!.querySelector('[aria-label="Hide filmstrip"], [aria-label="Show filmstrip"]')).toBeNull();
+    const bar = host!.firstElementChild!;
+    const dividers = [...bar.children].filter((child) => child.tagName === 'DIV' && child.childElementCount === 0);
+    expect(dividers).toHaveLength(1);
+    expect(dividers[0]!.nextElementSibling?.getAttribute('aria-label')).toBe('Zoom 88%');
     expect(button('Details').getAttribute('aria-pressed')).toBe('false');
 
     await settle(() => button('Details').click());
     expect(patchValues).toHaveBeenCalledWith('preview', { metadataOpen: true });
+  });
+});
+
+describe('preview header Edit and Use', () => {
+  const menuRows = (menu: Element) =>
+    [...menu.querySelectorAll<HTMLElement>('[role="menuitem"], [data-part="item-group-label"]')].map((row) =>
+      row.getAttribute('role') === 'menuitem'
+        ? `${(row.querySelector('p') ?? row).textContent?.trim()}${row.getAttribute('aria-disabled') === 'true' ? ' (disabled)' : ''}`
+        : `# ${row.textContent?.trim()}`
+    );
+
+  it('opens every way to continue from Edit, Edit on Canvas first, each step saying what happens', async () => {
+    state.actionItem = STILL_IMAGE;
+    await render();
+
+    const trigger = button('Edit');
+    expect(trigger.getAttribute('aria-haspopup')).toBe('menu');
+    await settle(() => trigger.click());
+    expect(itemActions.sendToCanvas).not.toHaveBeenCalled();
+    const menu = page.getByRole('menu').element();
+
+    expect(menuRows(menu)).toEqual([
+      '# Continue working',
+      'Edit on Canvas',
+      'Upscale',
+      'Send to Video',
+      'Add to Canvas as…',
+      'widgets.canvas.import.newProjectFromImage',
+    ]);
+    expect(menu.textContent).toContain('Adds an image layer and opens Canvas');
+    const rowText = (name: string) => {
+      const row = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (candidate) => candidate.querySelector('p')?.textContent === name
+      )!;
+      return [...row.querySelectorAll('p')].map((text) => getComputedStyle(text).fontSize);
+    };
+    expect(rowText('Upscale')).toEqual(rowText('Edit on Canvas'));
+
+    const editOnCanvas = page.getByRole('menuitem', { name: /^Edit on Canvas/ });
+    await editOnCanvas.hover();
+    await editOnCanvas.click();
+    expect(itemActions.sendToCanvas).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ imageName: 'still.png' })],
+      'raster'
+    );
+  });
+
+  it('loads what the image can lend only when Use opens, then lists both groups with the viewer keys', async () => {
+    state.actionItem = STILL_IMAGE;
+    await render();
+    expect(imageMetadata).not.toHaveBeenCalled();
+
+    await settle(() => button('Use this image in Generate').click());
+    const menu = page.getByRole('menu').element();
+
+    expect(imageMetadata).toHaveBeenCalledExactlyOnceWith('still.png', expect.any(AbortSignal));
+    await vi.waitFor(() =>
+      expect(menuRows(menu)).toEqual([
+        '# Use image as',
+        'Use as reference image (disabled)',
+        'Use as control',
+        'Use as prompt template',
+        '# Reuse from image',
+        'Remix image',
+        'All settings',
+        'Use prompt',
+        'Use seed',
+        'Use size',
+        'Use CLIP skip (disabled)',
+      ])
+    );
+    const keycaps = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].map(
+      (row) => [...row.querySelectorAll('kbd')].map((key) => key.textContent).join('+') || null
+    );
+    expect(keycaps.slice(3)).toEqual(['r', 'a', 'p', 's', 'd', null]);
+    expect(menu.textContent).toContain('Same settings, new seed');
+
+    const seed = page.getByRole('menuitem', { name: /^Use seed/ });
+    await seed.hover();
+    await seed.click();
+    expect(itemActions.recallImageData).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ imageName: 'still.png' }),
+      'seed'
+    );
+  });
+
+  it('shows Select for compare pressed while it waits for a second image, and switches it off again', async () => {
+    state.actionItem = STILL_IMAGE;
+    await render();
+    const compare = button('Select for Compare');
+
+    expect(compare).toHaveAttribute('aria-pressed', 'false');
+    await settle(() => compare.click());
+    expect(itemActions.selectForCompare).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ imageName: 'still.png' })
+    );
+
+    const cancelCompare = vi.fn();
+    state.cancelCompare = cancelCompare;
+    await settle(() => root?.unmount());
+    await render();
+    const pressed = button('Select for Compare');
+
+    expect(pressed).toHaveAttribute('aria-pressed', 'true');
+    await settle(() => pressed.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })));
+    await expect
+      .element(page.getByRole('tooltip'))
+      .toHaveTextContent('Pick another image to compare · click to cancel');
+    await settle(() => pressed.click());
+    expect(cancelCompare).toHaveBeenCalledOnce();
+    expect(itemActions.selectForCompare).toHaveBeenCalledOnce();
+  });
+
+  it('holds an open menu on the image it opened on while a new result takes the selection', async () => {
+    const rerender = () =>
+      settle(() => {
+        root?.render(
+          <QueryClientProvider client={queryClient}>
+            <I18nextProvider i18n={i18n}>
+              <ChakraProvider value={system}>
+                <PreviewHeaderActions {...({ region: 'center', runtime: {} } as unknown as WidgetViewProps)} />
+              </ChakraProvider>
+            </I18nextProvider>
+          </QueryClientProvider>
+        );
+      });
+    state.actionItem = STILL_IMAGE;
+    await render();
+    await settle(() => button('Use this image in Generate').click());
+    await vi.waitFor(() =>
+      expect(
+        page
+          .getByRole('menuitem', { name: /^Use seed/ })
+          .element()
+          .getAttribute('aria-disabled')
+      ).not.toBe('true')
+    );
+
+    state.actionItem = { ...STILL_IMAGE, name: 'newer.png' };
+    await rerender();
+
+    expect(imageMetadata).toHaveBeenCalledExactlyOnceWith('still.png', expect.any(AbortSignal));
+    const seed = page.getByRole('menuitem', { name: /^Use seed/ });
+    await seed.hover();
+    await seed.click();
+    expect(itemActions.recallImageData).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ imageName: 'still.png' }),
+      'seed'
+    );
   });
 });

@@ -1,19 +1,41 @@
 import type { SelectValueChangeDetails } from '@chakra-ui/react';
-import type { ArchitectureCapabilitiesSnapshot } from '@features/generation/runtime';
+import type { ArchitectureCapabilitiesSnapshot } from '@features/models/architecturesStore';
 import type {
   CanvasMaskContract,
   CanvasMaskFillContract,
   CanvasRegionalGuidanceLayerContract,
+  CanvasRegionalLayoutContract,
 } from '@workbench/canvas-engine/api';
 import type { CanvasStructuralEngine } from '@workbench/widgets/layers/layerOps';
-import type { ChangeEvent, FocusEvent } from 'react';
+import type { ChangeEvent } from 'react';
 
-import { createListCollection, HStack, IconButton, Stack, Switch, Text } from '@chakra-ui/react';
-import { PromptTextarea } from '@features/generation/components';
-import { getRegionalGuidanceSupport, supportsPromptAttentionSyntax } from '@features/generation/graph';
-import { getArchitectureCapabilitiesSnapshot, subscribeArchitectureCapabilities } from '@features/generation/runtime';
+import {
+  createListCollection,
+  HStack,
+  IconButton,
+  Stack,
+  Switch,
+  Text,
+  Textarea,
+  VisuallyHidden,
+} from '@chakra-ui/react';
+import { AddNegativePromptButton, PromptTextarea, RemoveNegativePromptButton } from '@features/generation/components';
+import {
+  areRegionalNegativesActive,
+  getEffectiveLayoutKind,
+  getLayoutRegionIssue,
+  getRegionalGuidanceSupport,
+  supportsPromptAttentionSyntax,
+} from '@features/generation/graph';
+import {
+  getArchitectureCapabilitiesSnapshot,
+  subscribeArchitectureCapabilities,
+} from '@features/models/architecturesStore';
+import { useRegisterDraftFlusher } from '@platform/react/draftRegistry';
 import { useExternalStoreSelector } from '@platform/state/selectors';
 import { Button, ColorPicker, Field, Select, Tooltip } from '@platform/ui';
+import { SegmentedControl } from '@platform/ui/SegmentedControl';
+import { CANVAS_REGIONAL_LAYOUT_KINDS } from '@workbench/canvas-engine/api';
 import { useWorkbenchPreferenceSelector } from '@workbench/settings/store';
 import { useNotify } from '@workbench/useNotify';
 import { armMaskTintTarget } from '@workbench/widgets/canvas/color-system/maskTintTarget';
@@ -21,14 +43,16 @@ import { type ColorSamplerEngine, useColorSampler } from '@workbench/widgets/can
 import {
   baselineConfig,
   type CanvasPreparedEngine,
+  type PreparedCommitOutcome,
   reportMaskEdit,
   useStructuralPreview,
 } from '@workbench/widgets/canvas/useStructuralCommit';
+import { MASK_FILL_STYLES } from '@workbench/widgets/layers/layerOps';
 import { PaletteIcon } from 'lucide-react';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useSelectedModelBase } from './useSelectedModelBase';
+import { useSelectedCfgScale, useSelectedModelBase } from './useSelectedModelBase';
 
 /** The regional-guidance fields patchable via `updateCanvasLayerConfig`. */
 interface RegionalConfigPatch {
@@ -36,17 +60,8 @@ interface RegionalConfigPatch {
   positivePrompt?: string | null;
   negativePrompt?: string | null;
   autoNegative?: boolean;
+  layout?: CanvasRegionalLayoutContract | null;
 }
-
-/** The six mask fill styles, matching `CanvasMaskFillContract['style']` / legacy `zFillStyle`. */
-const MASK_FILL_STYLES: readonly CanvasMaskFillContract['style'][] = [
-  'solid',
-  'grid',
-  'crosshatch',
-  'diagonal',
-  'horizontal',
-  'vertical',
-];
 
 const SELECT_POSITIONING = { placement: 'bottom-end', sameWidth: true } as const;
 
@@ -57,25 +72,28 @@ interface RegionalGuidanceSettingsProps {
   layer: CanvasRegionalGuidanceLayerContract;
 }
 
-/**
- * Edit regional prompts/toggles/fill through undoable config patches and invert through engine pixels. Reference
- * images have dedicated tree-child editors.
- */
+/** Prompts, toggles and fill use config patches; invert uses engine pixels. */
 export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSettingsProps) => {
   const { t } = useTranslation();
   const { commit: commitPrepared, preview: previewStructural } = useStructuralPreview(engine);
   const sampleColor = useColorSampler(engine);
   const base = useSelectedModelBase();
+  const cfgScale = useSelectedCfgScale();
   const showSyntaxHighlighting = useWorkbenchPreferenceSelector(
     (preferences) => preferences.showPromptSyntaxHighlighting
   );
-  const [positivePrompt, setPositivePrompt] = useState(layer.positivePrompt ?? '');
-  const [negativePrompt, setNegativePrompt] = useState(layer.negativePrompt ?? '');
+  // Null while not editing, so undo and edits from elsewhere show through and only typed text is ever committed.
+  const [positiveDraft, setPositiveDraft] = useState<string | null>(null);
+  const [negativeDraft, setNegativeDraft] = useState<string | null>(null);
+  const positivePrompt = positiveDraft ?? layer.positivePrompt ?? '';
+  // A region has a negative prompt once one is added, even while it is empty; null means none, and generation reads an
+  // empty one as none too.
+  const hasNegativePrompt = layer.negativePrompt !== null;
+  const negativePrompt = negativeDraft ?? layer.negativePrompt ?? '';
 
   const attentionSyntax = supportsPromptAttentionSyntax(base) ? 'edit' : 'none';
   const fill = layer.mask.fill;
-  // Resolve support inside the capability selector to update memoized answers. Distinguish unavailable policy from
-  // unsupported models.
+  // Resolve support inside the capability selector to update memoized answers.
   const { hasCapabilities, support } = useExternalStoreSelector(
     subscribeArchitectureCapabilities,
     getArchitectureCapabilitiesSnapshot,
@@ -87,52 +105,115 @@ export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSett
       [base]
     )
   );
-  // Hide negatives only when backend policy rejects them, retaining values for other models; offer controls while
-  // no model/policy is known.
+  // Hide negatives only when backend policy rejects them, retaining values for other models; offer controls while no
+  // model/policy is known.
   const showNegativeControls = !hasCapabilities || support?.negativePrompt !== false;
   const unsupportedModel = hasCapabilities && base !== null && support === null;
+  // Controls stay editable so values carry over; the hint says why they do nothing at this CFG Scale.
+  const negativesIgnoredAtCfg =
+    support !== null && cfgScale !== null && support.negativePrompt && !areRegionalNegativesActive(support, cfgScale);
+  const negativeFieldId = useId();
+  const negativeHelpId = negativesIgnoredAtCfg ? `${negativeFieldId}-help` : undefined;
 
   // A previewed fill records from where its preview started; any other change from the live layer.
   const commitConfig = useCallback(
-    (label: string, next: RegionalConfigPatch) => {
+    (label: string, next: RegionalConfigPatch): PreparedCommitOutcome => {
       const config = { layerType: 'regional_guidance', ...next } as const;
-      commitPrepared(label, (model, baseline) =>
+      return commitPrepared(label, (model, baseline) =>
         model.prepare({ before: baselineConfig(baseline, config), config, id: layer.id, type: 'patch-config' })
       );
     },
     [commitPrepared, layer.id]
   );
 
-  const handlePositiveBlur = useCallback(
-    (event: FocusEvent<HTMLTextAreaElement>) => {
-      const value = event.target.value;
-      const next = value.length > 0 ? value : null;
-      if (next !== layer.positivePrompt) {
-        commitConfig(t('widgets.layers.regionalGuidance.positivePrompt'), { positivePrompt: next });
-      }
-    },
-    [commitConfig, layer.positivePrompt, t]
-  );
+  // Commits typed prompt drafts that differ from the layer, on blur and when Invoke (Ctrl+Enter included) flushes.
+  const commitPrompts = useCallback(() => {
+    if (positiveDraft === null && negativeDraft === null) {
+      return;
+    }
+    const positive = positiveDraft === null ? layer.positivePrompt : positiveDraft || null;
+    // Clearing the text keeps the negative prompt; only its remove control takes it out.
+    const negative = negativeDraft === null || layer.negativePrompt === null ? layer.negativePrompt : negativeDraft;
+    const patch: RegionalConfigPatch = {
+      ...(positive === layer.positivePrompt ? {} : { positivePrompt: positive }),
+      ...(negative === layer.negativePrompt ? {} : { negativePrompt: negative }),
+    };
+    const outcome =
+      'positivePrompt' in patch
+        ? commitConfig(t('widgets.layers.regionalGuidance.positivePrompt'), patch)
+        : 'negativePrompt' in patch
+          ? commitConfig(t('widgets.layers.regionalGuidance.negativePrompt'), patch)
+          : null;
+    // A refused edit (already reported) keeps the typed text in the field instead of discarding it.
+    if (outcome === null || outcome.status === 'committed' || outcome.status === 'unchanged') {
+      setPositiveDraft(null);
+      setNegativeDraft(null);
+    }
+  }, [commitConfig, layer.negativePrompt, layer.positivePrompt, negativeDraft, positiveDraft, t]);
+  useRegisterDraftFlusher(commitPrompts);
 
   const handlePositiveChange = useCallback(
-    (event: ChangeEvent<HTMLTextAreaElement>) => setPositivePrompt(event.currentTarget.value),
+    (event: ChangeEvent<HTMLTextAreaElement>) => setPositiveDraft(event.currentTarget.value),
     []
-  );
-
-  const handleNegativeBlur = useCallback(
-    (event: FocusEvent<HTMLTextAreaElement>) => {
-      const value = event.target.value;
-      const next = value.length > 0 ? value : null;
-      if (next !== layer.negativePrompt) {
-        commitConfig(t('widgets.layers.regionalGuidance.negativePrompt'), { negativePrompt: next });
-      }
-    },
-    [commitConfig, layer.negativePrompt, t]
   );
 
   const handleNegativeChange = useCallback(
-    (event: ChangeEvent<HTMLTextAreaElement>) => setNegativePrompt(event.currentTarget.value),
+    (event: ChangeEvent<HTMLTextAreaElement>) => setNegativeDraft(event.currentTarget.value),
     []
+  );
+
+  // Adding or removing the prompt swaps the field and its add button; focus follows to whichever one mounts.
+  const pendingNegativeFocus = useRef<'add' | 'field' | null>(null);
+  const requestNegativeFocus = useCallback((target: 'add' | 'field') => {
+    pendingNegativeFocus.current = target;
+    requestAnimationFrame(() => {
+      if (pendingNegativeFocus.current === target) {
+        pendingNegativeFocus.current = null;
+      }
+    });
+  }, []);
+  const focusWhenPending = useCallback(
+    (target: 'add' | 'field') => (element: HTMLElement | null) => {
+      if (element && pendingNegativeFocus.current === target) {
+        pendingNegativeFocus.current = null;
+        element.focus();
+      }
+    },
+    []
+  );
+  const negativeFieldRef = useMemo(() => focusWhenPending('field'), [focusWhenPending]);
+  const addNegativeRef = useMemo(() => focusWhenPending('add'), [focusWhenPending]);
+
+  const handleAddNegative = useCallback(() => {
+    requestNegativeFocus('field');
+    const outcome = commitConfig(t('widgets.layers.regionalGuidance.addNegativePrompt'), { negativePrompt: '' });
+    if (outcome.status === 'committed') {
+      // Text left unsaved in a prompt that was undone away belongs to that prompt, not this new empty one.
+      setNegativeDraft(null);
+    } else {
+      pendingNegativeFocus.current = null;
+    }
+  }, [commitConfig, requestNegativeFocus, t]);
+
+  const handleRemoveNegative = useCallback(() => {
+    requestNegativeFocus('add');
+    const outcome = commitConfig(t('widgets.layers.regionalGuidance.removeNegativePrompt'), { negativePrompt: null });
+    if (outcome.status === 'committed') {
+      setNegativeDraft(null);
+    } else {
+      pendingNegativeFocus.current = null;
+    }
+  }, [commitConfig, requestNegativeFocus, t]);
+
+  const negativeLabelEnd = useMemo(
+    () => (
+      <RemoveNegativePromptButton
+        disabled={!engine}
+        label={t('widgets.layers.regionalGuidance.removeNegativePrompt')}
+        onClick={handleRemoveNegative}
+      />
+    ),
+    [engine, handleRemoveNegative, t]
   );
 
   const handleAutoNegative = useCallback(
@@ -141,6 +222,98 @@ export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSett
     },
     [commitConfig, t]
   );
+
+  // Layout bases read the region's role and, for text, its exact text; the stored role survives model switches, and a
+  // base without it places the region as an object. A base with only one role offers no choice.
+  const isLayout = support?.mode === 'layout';
+  const layoutKinds = isLayout ? support.layoutKinds : [];
+  const showLayoutKinds = layoutKinds.length > 1;
+  const layoutKind = layer.layout?.kind ?? 'object';
+  const effectiveLayoutKind = getEffectiveLayoutKind(layoutKinds, layer.layout);
+  const storedVisibleText = layer.layout?.text;
+  // Null while not editing, so undo and edits from elsewhere show through.
+  const [visibleTextDraft, setVisibleTextDraft] = useState<string | null>(null);
+  const visibleText = visibleTextDraft ?? storedVisibleText ?? '';
+  const layoutKindFieldId = useId();
+  const promptFieldId = useId();
+  const promptIssueId = useId();
+  const visibleTextIssueId = useId();
+
+  const commitLayout = useCallback(
+    (label: string, next: CanvasRegionalLayoutContract) =>
+      // A plain object role is stored as absence, like a layer that never had one.
+      commitConfig(label, { layout: next.kind === 'object' && next.text === undefined ? null : next }),
+    [commitConfig]
+  );
+
+  const layoutKindOptions = useMemo(
+    () =>
+      CANVAS_REGIONAL_LAYOUT_KINDS.map((kind) => ({
+        label: t(`widgets.layers.regionalGuidance.layoutKinds.${kind}`),
+        value: kind,
+      })),
+    [t]
+  );
+
+  const handleLayoutKindChange = useCallback(
+    (value: string) => {
+      const kind = CANVAS_REGIONAL_LAYOUT_KINDS.find((candidate) => candidate === value);
+      if (kind && kind !== layoutKind) {
+        commitLayout(t('widgets.layers.regionalGuidance.layoutKind'), {
+          kind,
+          ...(storedVisibleText === undefined ? {} : { text: storedVisibleText }),
+        });
+      }
+    },
+    [commitLayout, layoutKind, storedVisibleText, t]
+  );
+
+  const commitVisibleText = useCallback(() => {
+    if (visibleTextDraft === null) {
+      return;
+    }
+    const text = visibleTextDraft.length > 0 ? visibleTextDraft : undefined;
+    if (text === storedVisibleText) {
+      setVisibleTextDraft(null);
+      return;
+    }
+    const outcome = commitLayout(t('widgets.layers.regionalGuidance.visibleText'), {
+      kind: layoutKind,
+      ...(text === undefined ? {} : { text }),
+    });
+    // A refused edit (already reported) keeps the typed text in the field instead of discarding it.
+    if (outcome.status === 'committed' || outcome.status === 'unchanged') {
+      setVisibleTextDraft(null);
+    }
+  }, [commitLayout, layoutKind, storedVisibleText, t, visibleTextDraft]);
+  // Invoke flushes drafts first, so text typed but not yet blurred still reaches the graph.
+  useRegisterDraftFlusher(commitVisibleText);
+
+  const handleVisibleTextChange = useCallback(
+    (event: ChangeEvent<HTMLTextAreaElement>) => setVisibleTextDraft(event.currentTarget.value),
+    []
+  );
+
+  // Generation skips a region the layout cannot place.
+  const layoutIssue = isLayout
+    ? getLayoutRegionIssue({ layout: { kind: layoutKind, text: visibleText }, positivePrompt }, layoutKinds)
+    : null;
+  // The prompt field explains the box on every layout base; the region type's help explains only the roles.
+  const promptHelp = isLayout
+    ? t('widgets.layers.regionalGuidance.layoutBoxHelp', { model: support.label })
+    : undefined;
+  const promptDescription =
+    [promptHelp ? `${promptFieldId}-help` : null, layoutIssue === 'missing_prompt' ? promptIssueId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
+  const layoutIssueMessage = layoutIssue
+    ? t(
+        layoutIssue === 'missing_prompt'
+          ? 'widgets.layers.regionalGuidance.layoutMissingPrompt'
+          : 'widgets.layers.regionalGuidance.layoutMissingText',
+        { model: support?.label }
+      )
+    : null;
 
   const styleCollection = useMemo(
     () =>
@@ -198,8 +371,24 @@ export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSett
           {t('widgets.layers.regionalGuidance.unsupportedModel')}
         </Text>
       ) : null}
-      <Field label={t('widgets.layers.regionalGuidance.positivePrompt')}>
+      {isLayout && showLayoutKinds ? (
+        <Field
+          helpText={t('widgets.layers.regionalGuidance.layoutKindHelp')}
+          id={layoutKindFieldId}
+          label={t('widgets.layers.regionalGuidance.layoutKind')}
+        >
+          <SegmentedControl
+            aria-describedby={`${layoutKindFieldId}-help`}
+            aria-labelledby={`${layoutKindFieldId}-label`}
+            options={layoutKindOptions}
+            value={layoutKind}
+            onChange={handleLayoutKindChange}
+          />
+        </Field>
+      ) : null}
+      <Field helpText={promptHelp} id={promptFieldId} label={t('widgets.layers.regionalGuidance.positivePrompt')}>
         <PromptTextarea
+          aria-describedby={promptDescription}
           aria-label={t('widgets.layers.regionalGuidance.positivePrompt')}
           attentionSyntax={attentionSyntax}
           defaultHeightPx={REGIONAL_PROMPT_HEIGHT_PX}
@@ -209,13 +398,44 @@ export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSett
           showSyntaxHighlighting={showSyntaxHighlighting}
           size="lg"
           value={positivePrompt}
-          onBlur={handlePositiveBlur}
+          onBlur={commitPrompts}
           onChange={handlePositiveChange}
         />
       </Field>
-      {showNegativeControls && (
-        <Field label={t('widgets.layers.regionalGuidance.negativePrompt')}>
+      {layoutIssue === 'missing_prompt' ? (
+        <Text color="fg.warning" fontSize="xs" id={promptIssueId}>
+          {layoutIssueMessage}
+        </Text>
+      ) : null}
+      {isLayout && effectiveLayoutKind === 'text' ? (
+        <Field label={t('widgets.layers.regionalGuidance.visibleText')}>
+          <Textarea
+            aria-describedby={layoutIssue === 'missing_text' ? visibleTextIssueId : undefined}
+            autoComplete="off"
+            autoresize
+            placeholder={t('widgets.layers.regionalGuidance.visibleTextPlaceholder')}
+            rows={1}
+            value={visibleText}
+            onBlur={commitVisibleText}
+            onChange={handleVisibleTextChange}
+          />
+        </Field>
+      ) : null}
+      {layoutIssue === 'missing_text' ? (
+        <Text color="fg.warning" fontSize="xs" id={visibleTextIssueId}>
+          {layoutIssueMessage}
+        </Text>
+      ) : null}
+      {isLayout ? <VisuallyHidden role="status">{layoutIssueMessage}</VisuallyHidden> : null}
+      {showNegativeControls && hasNegativePrompt ? (
+        <Field
+          helpText={negativesIgnoredAtCfg ? t('widgets.layers.regionalGuidance.negativesNeedCfg') : undefined}
+          id={negativeFieldId}
+          label={t('widgets.layers.regionalGuidance.negativePrompt')}
+          labelEnd={negativeLabelEnd}
+        >
           <PromptTextarea
+            aria-describedby={negativeHelpId}
             aria-label={t('widgets.layers.regionalGuidance.negativePrompt')}
             attentionSyntax={attentionSyntax}
             defaultHeightPx={REGIONAL_PROMPT_HEIGHT_PX}
@@ -224,15 +444,34 @@ export const RegionalGuidanceSettings = ({ engine, layer }: RegionalGuidanceSett
             resizeHandleAriaLabel={t('widgets.layers.regionalGuidance.negativePrompt')}
             showSyntaxHighlighting={showSyntaxHighlighting}
             size="lg"
+            textareaRef={negativeFieldRef}
             value={negativePrompt}
-            onBlur={handleNegativeBlur}
+            onBlur={commitPrompts}
             onChange={handleNegativeChange}
           />
         </Field>
-      )}
+      ) : null}
+      {showNegativeControls && !hasNegativePrompt ? (
+        <Stack gap="1.5">
+          <AddNegativePromptButton
+            ref={addNegativeRef}
+            aria-describedby={negativeHelpId}
+            aria-label={t('widgets.layers.regionalGuidance.addNegativePrompt')}
+            disabled={!engine}
+            label={t('widgets.layers.regionalGuidance.negativePromptAdd')}
+            onClick={handleAddNegative}
+          />
+          {/* The field's help line while there is no field, so Auto-Negative keeps its description. */}
+          {negativesIgnoredAtCfg ? (
+            <Text color="fg.muted" fontSize="xs" id={negativeHelpId}>
+              {t('widgets.layers.regionalGuidance.negativesNeedCfg')}
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
       {showNegativeControls && (
         <Switch.Root checked={layer.autoNegative} onCheckedChange={handleAutoNegative}>
-          <Switch.HiddenInput />
+          <Switch.HiddenInput aria-describedby={negativeHelpId} />
           <Switch.Control>
             <Switch.Thumb />
           </Switch.Control>

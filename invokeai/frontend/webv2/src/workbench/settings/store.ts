@@ -1,11 +1,11 @@
 import type { LogLevel, LogNamespace } from '@platform/logging/contracts';
 import type {
-  ProjectSettings,
   ProjectSortId,
   ProjectsViewId,
+  ScopedDefaults,
+  StoredAspectRatioPreset,
   StoredGeneratePreset,
   StoredRebalancePreset,
-  ViewerAutoSwitchMode,
   WorkbenchPreferences,
   WorkflowLibrarySortId,
 } from '@workbench/settings/contracts';
@@ -26,6 +26,8 @@ import { isPromptFontSize } from '@theme/scale';
 import { DEFAULT_THEME_ID, resolveWorkbenchThemeId } from '@theme/themes';
 import { deleteClientStateValue, getClientStateValue, setClientStateValue } from '@workbench/projects/api';
 import { fetchSessionBlob } from '@workbench/projects/session';
+import { DEFAULT_SELECT_OBJECT_AUTO_UPDATE } from '@workbench/settings/contracts';
+import { getLayeredKeys } from '@workbench/settings/projectSettings';
 
 export { WORKBENCH_LANGUAGES } from '@platform/i18n/languages';
 
@@ -37,19 +39,14 @@ export const DEVELOPER_LOG_LEVELS: readonly LogLevel[] = LOG_LEVELS;
 
 export const DEVELOPER_LOG_NAMESPACES: readonly LogNamespace[] = LOG_NAMESPACES;
 
-export const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
-  antialiasProgressImages: false,
-  useCpuNoise: true,
-  useNsfwChecker: false,
-  useWatermark: false,
-  // New projects; a stored project without the field reads as `off` (see normalizeProjectSettings).
-  viewerAutoSwitch: 'progress',
-};
-
 export const DEFAULT_PREFERENCES: WorkbenchPreferences = {
-  alphaNoticeAcknowledged: false,
+  betaNoticeAcknowledged: false,
+  antialiasProgressImages: false,
+  aspectRatioPresets: [],
   autoSwitchInvocationRoute: true,
+  canvasToolMemory: {},
   confirmImageDeletion: true,
+  controlModelMemory: {},
   customHotkeys: {},
   developerConsoleOutputEnabled: false,
   developerLogEnabled: true,
@@ -59,7 +56,9 @@ export const DEFAULT_PREFERENCES: WorkbenchPreferences = {
   enableInformationalPopovers: true,
   enableModelDescriptions: true,
   exportIncludesWorkspace: true,
+  galleryDestinationNoticeShown: false,
   generatePresets: [],
+  generatePresetsIncludePrompts: true,
   generateSectionsOpen: {},
   highContrast: false,
   installInPlace: true,
@@ -73,14 +72,20 @@ export const DEFAULT_PREFERENCES: WorkbenchPreferences = {
   promptFontSize: 'default',
   queueJobsScope: 'all',
   reduceMotion: false,
+  scopedDefaults: {},
+  selectObjectAutoUpdate: DEFAULT_SELECT_OBJECT_AUTO_UPDATE,
   showPromptSyntaxHighlighting: true,
   showFocusRegionHighlight: true,
+  startupDestination: 'launchpad',
   themeId: DEFAULT_THEME_ID,
   whatsNewSeenVersion: null,
   workflowEdgeStyle: 'curved',
   workflowEdgesBehindNodes: false,
   workflowGroupNodesByCategory: true,
+  workflowLibraryCardSize: 'small',
+  workflowLibraryLayout: 'grid',
   workflowLibrarySort: 'updated',
+  workflowLibrarySortDirection: 'desc',
   workflowLibraryThumbnailFit: 'cover',
   workflowShowMinimap: true,
   workflowSnapToGrid: false,
@@ -88,7 +93,6 @@ export const DEFAULT_PREFERENCES: WorkbenchPreferences = {
 };
 
 interface WorkbenchSettingsSnapshot {
-  /** Account-scope storage key these preferences were hydrated for; null until a load succeeds. */
   hydratedStorageKey: string | null;
   preferences: WorkbenchPreferences;
   scope: 'global' | 'user';
@@ -156,7 +160,11 @@ const isProjectSortId = (value: unknown): value is ProjectSortId =>
   value === 'edited' || value === 'created' || value === 'name';
 
 const isWorkflowLibrarySortId = (value: unknown): value is WorkflowLibrarySortId =>
-  value === 'updated' || value === 'opened' || value === 'created' || value === 'name';
+  value === 'updated' || value === 'opened' || value === 'created' || value === 'name' || value === 'lastRun';
+
+/** Accounts that chose a key before directions existed keep its natural order. */
+const normalizeWorkflowLibrarySortDirection = (direction: unknown, sort: WorkflowLibrarySortId) =>
+  direction === 'asc' || direction === 'desc' ? direction : sort === 'name' ? 'asc' : 'desc';
 
 const normalizePinnedProjectIds = (values: unknown): string[] =>
   Array.isArray(values) ? [...new Set(values.filter((value): value is string => typeof value === 'string'))] : [];
@@ -190,10 +198,6 @@ const normalizeGenerateSectionsOpen = (values: unknown): Record<string, boolean>
   );
 };
 
-/**
- * Validate record shape here; generation validates weight grammar when reading, preserving Launchpad's bundle
- * boundary.
- */
 const normalizeRebalancePresets = (values: unknown): StoredRebalancePreset[] => {
   if (!Array.isArray(values)) {
     return [];
@@ -229,7 +233,6 @@ const normalizeRebalancePresets = (values: unknown): StoredRebalancePreset[] => 
   return presets;
 };
 
-/** Shape-only, like {@link normalizeRebalancePresets}: the generation feature re-normalizes `values` on apply. */
 const normalizeGeneratePresets = (values: unknown): StoredGeneratePreset[] => {
   if (!Array.isArray(values)) {
     return [];
@@ -265,49 +268,155 @@ const normalizeGeneratePresets = (values: unknown): StoredGeneratePreset[] => {
   return presets;
 };
 
-export const isViewerAutoSwitchMode = (value: unknown): value is ViewerAutoSwitchMode =>
-  value === 'off' || value === 'latest' || value === 'progress';
+/** Spelled out to keep the canvas engine out of Launchpad's bundle; a store test keeps it in step with `CONTROL_TYPES`. */
+const CONTROL_MODEL_MEMORY_KEY = /^[^:]+:(?:pose|depth|edges|softedge|lineart|sketch|color|tile)$/;
+const CONTROL_MODEL_MEMORY_MAX_ENTRIES = 256;
+const CONTROL_MODEL_KEY_MAX_LENGTH = 255;
 
-export const normalizeProjectSettings = (settings?: Partial<ProjectSettings>): ProjectSettings => ({
-  antialiasProgressImages:
-    typeof settings?.antialiasProgressImages === 'boolean'
-      ? settings.antialiasProgressImages
-      : DEFAULT_PROJECT_SETTINGS.antialiasProgressImages,
-  useCpuNoise: typeof settings?.useCpuNoise === 'boolean' ? settings.useCpuNoise : DEFAULT_PROJECT_SETTINGS.useCpuNoise,
-  useNsfwChecker:
-    typeof settings?.useNsfwChecker === 'boolean' ? settings.useNsfwChecker : DEFAULT_PROJECT_SETTINGS.useNsfwChecker,
-  useWatermark:
-    typeof settings?.useWatermark === 'boolean' ? settings.useWatermark : DEFAULT_PROJECT_SETTINGS.useWatermark,
-  // Absent means a project saved before the mode existed, whatever its old progress toggle said: it starts `off`.
-  viewerAutoSwitch: isViewerAutoSwitchMode(settings?.viewerAutoSwitch) ? settings.viewerAutoSwitch : 'off',
-});
+const isPlainRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isStoredAspectRatioPreset = (entry: unknown): entry is StoredAspectRatioPreset => {
+  if (!isPlainRecord(entry)) {
+    return false;
+  }
+
+  const { height, id, label, width } = entry;
+
+  return (
+    typeof id === 'string' &&
+    id !== '' &&
+    typeof label === 'string' &&
+    label.trim() !== '' &&
+    typeof width === 'number' &&
+    Number.isFinite(width) &&
+    typeof height === 'number' &&
+    Number.isFinite(height)
+  );
+};
+
+/** Shape-only, so a newer build's wider ratio rules survive this one's writes; a valid list keeps its identity. */
+const normalizeAspectRatioPresetRecords = (values: unknown): StoredAspectRatioPreset[] => {
+  if (!Array.isArray(values)) {
+    return DEFAULT_PREFERENCES.aspectRatioPresets;
+  }
+
+  const seen = new Set<string>();
+  const kept = values.filter((entry): entry is StoredAspectRatioPreset => {
+    if (!isStoredAspectRatioPreset(entry) || seen.has(entry.id)) {
+      return false;
+    }
+
+    seen.add(entry.id);
+    return true;
+  });
+
+  return kept.length === values.length ? (values as StoredAspectRatioPreset[]) : kept;
+};
+
+const CANVAS_TOOL_MEMORY_KEYS = ['brush', 'eraser', 'shape', 'text'] as const;
+
+/** Known tools only, so the synced blob cannot grow; a valid record keeps its identity. */
+const normalizeCanvasToolMemoryRecord = (value: unknown): Readonly<Record<string, unknown>> => {
+  if (!isPlainRecord(value)) {
+    return DEFAULT_PREFERENCES.canvasToolMemory;
+  }
+  const keys = Object.keys(value);
+  if (keys.every((key) => (CANVAS_TOOL_MEMORY_KEYS as readonly string[]).includes(key) && isPlainRecord(value[key]))) {
+    return value;
+  }
+  return Object.fromEntries(
+    CANVAS_TOOL_MEMORY_KEYS.flatMap((key) => (isPlainRecord(value[key]) ? [[key, value[key]]] : []))
+  );
+};
+
+/** Drops keys no owner layers; a clean record keeps its identity so resolved widget values stay stable. */
+const normalizeScopedDefaults = (value: unknown): ScopedDefaults => {
+  if (!isPlainRecord(value)) {
+    return DEFAULT_PREFERENCES.scopedDefaults;
+  }
+  let changed = false;
+  const kept: Record<string, Readonly<Record<string, unknown>>> = {};
+  for (const [ownerId, record] of Object.entries(value)) {
+    const layered = getLayeredKeys(ownerId);
+    if (!layered || !isPlainRecord(record)) {
+      changed = true;
+      continue;
+    }
+    const entries = Object.entries(record);
+    const layeredEntries = entries.filter(([key]) => Object.hasOwn(layered, key));
+    if (layeredEntries.length !== entries.length) {
+      changed = true;
+    }
+    if (layeredEntries.length > 0) {
+      kept[ownerId] = layeredEntries.length === entries.length ? record : Object.fromEntries(layeredEntries);
+    } else if (entries.length > 0) {
+      changed = true;
+    }
+  }
+  return changed ? kept : (value as ScopedDefaults);
+};
+
+/** Keeps the newest entries so the synced blob stays bounded; a valid record keeps its identity. */
+const normalizeControlModelMemory = (values: unknown): Record<string, string> => {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
+    return {};
+  }
+
+  const entries = Object.entries(values);
+  const kept = entries
+    .filter(
+      (entry): entry is [string, string] =>
+        CONTROL_MODEL_MEMORY_KEY.test(entry[0]) &&
+        typeof entry[1] === 'string' &&
+        entry[1].length > 0 &&
+        entry[1].length <= CONTROL_MODEL_KEY_MAX_LENGTH
+    )
+    .slice(-CONTROL_MODEL_MEMORY_MAX_ENTRIES);
+
+  return kept.length === entries.length ? (values as Record<string, string>) : Object.fromEntries(kept);
+};
 
 type WorkbenchPreferencesInput = Omit<
   Partial<WorkbenchPreferences>,
   | 'launchpadProjectsSort'
   | 'launchpadProjectsView'
   | 'queueJobsScope'
+  | 'startupDestination'
   | 'workflowEdgeStyle'
+  | 'workflowLibraryCardSize'
+  | 'workflowLibraryLayout'
   | 'workflowLibrarySort'
+  | 'workflowLibrarySortDirection'
   | 'workflowLibraryThumbnailFit'
 > & {
   launchpadProjectsSort?: unknown;
   launchpadProjectsView?: unknown;
   queueJobsScope?: unknown;
+  startupDestination?: unknown;
   workflowEdgeStyle?: unknown;
+  workflowLibraryCardSize?: unknown;
+  workflowLibraryLayout?: unknown;
   workflowLibrarySort?: unknown;
+  workflowLibrarySortDirection?: unknown;
   workflowLibraryThumbnailFit?: unknown;
+  /** Pre-beta name of `betaNoticeAcknowledged`; accounts that dismissed the alpha notice skip the beta one. */
+  alphaNoticeAcknowledged?: unknown;
 };
 
 export const normalizeWorkbenchPreferences = (preferences?: WorkbenchPreferencesInput): WorkbenchPreferences => ({
+  antialiasProgressImages: preferences?.antialiasProgressImages === true,
+  aspectRatioPresets: normalizeAspectRatioPresetRecords(preferences?.aspectRatioPresets),
   autoSwitchInvocationRoute:
     typeof preferences?.autoSwitchInvocationRoute === 'boolean'
       ? preferences.autoSwitchInvocationRoute
       : DEFAULT_PREFERENCES.autoSwitchInvocationRoute,
+  canvasToolMemory: normalizeCanvasToolMemoryRecord(preferences?.canvasToolMemory),
   confirmImageDeletion:
     typeof preferences?.confirmImageDeletion === 'boolean'
       ? preferences.confirmImageDeletion
       : DEFAULT_PREFERENCES.confirmImageDeletion,
+  controlModelMemory: normalizeControlModelMemory(preferences?.controlModelMemory),
   customHotkeys: normalizeCustomHotkeys(preferences?.customHotkeys),
   developerLogEnabled:
     typeof preferences?.developerLogEnabled === 'boolean'
@@ -338,6 +447,7 @@ export const normalizeWorkbenchPreferences = (preferences?: WorkbenchPreferences
       ? preferences.exportIncludesWorkspace
       : DEFAULT_PREFERENCES.exportIncludesWorkspace,
   generatePresets: normalizeGeneratePresets(preferences?.generatePresets),
+  generatePresetsIncludePrompts: preferences?.generatePresetsIncludePrompts !== false,
   generateSectionsOpen: normalizeGenerateSectionsOpen(preferences?.generateSectionsOpen),
   installInPlace:
     typeof preferences?.installInPlace === 'boolean' ? preferences.installInPlace : DEFAULT_PREFERENCES.installInPlace,
@@ -369,12 +479,18 @@ export const normalizeWorkbenchPreferences = (preferences?: WorkbenchPreferences
         : DEFAULT_PREFERENCES.queueJobsScope,
   highContrast:
     typeof preferences?.highContrast === 'boolean' ? preferences.highContrast : DEFAULT_PREFERENCES.highContrast,
-  alphaNoticeAcknowledged:
-    typeof preferences?.alphaNoticeAcknowledged === 'boolean'
-      ? preferences.alphaNoticeAcknowledged
-      : DEFAULT_PREFERENCES.alphaNoticeAcknowledged,
+  betaNoticeAcknowledged:
+    typeof preferences?.betaNoticeAcknowledged === 'boolean'
+      ? preferences.betaNoticeAcknowledged
+      : preferences?.alphaNoticeAcknowledged === true || DEFAULT_PREFERENCES.betaNoticeAcknowledged,
+  galleryDestinationNoticeShown: preferences?.galleryDestinationNoticeShown === true,
   reduceMotion:
     typeof preferences?.reduceMotion === 'boolean' ? preferences.reduceMotion : DEFAULT_PREFERENCES.reduceMotion,
+  scopedDefaults: normalizeScopedDefaults(preferences?.scopedDefaults),
+  selectObjectAutoUpdate:
+    typeof preferences?.selectObjectAutoUpdate === 'boolean'
+      ? preferences.selectObjectAutoUpdate
+      : DEFAULT_PREFERENCES.selectObjectAutoUpdate,
   showFocusRegionHighlight:
     typeof preferences?.showFocusRegionHighlight === 'boolean'
       ? preferences.showFocusRegionHighlight
@@ -383,6 +499,10 @@ export const normalizeWorkbenchPreferences = (preferences?: WorkbenchPreferences
     typeof preferences?.showPromptSyntaxHighlighting === 'boolean'
       ? preferences.showPromptSyntaxHighlighting
       : DEFAULT_PREFERENCES.showPromptSyntaxHighlighting,
+  startupDestination:
+    preferences?.startupDestination === 'launchpad' || preferences?.startupDestination === 'recentProject'
+      ? preferences.startupDestination
+      : DEFAULT_PREFERENCES.startupDestination,
   themeId: resolveWorkbenchThemeId(preferences?.themeId) ?? DEFAULT_PREFERENCES.themeId,
   whatsNewSeenVersion:
     typeof preferences?.whatsNewSeenVersion === 'string'
@@ -402,9 +522,19 @@ export const normalizeWorkbenchPreferences = (preferences?: WorkbenchPreferences
     typeof preferences?.workflowGroupNodesByCategory === 'boolean'
       ? preferences.workflowGroupNodesByCategory
       : DEFAULT_PREFERENCES.workflowGroupNodesByCategory,
+  workflowLibraryCardSize:
+    preferences?.workflowLibraryCardSize === 'large' ? 'large' : DEFAULT_PREFERENCES.workflowLibraryCardSize,
+  workflowLibraryLayout:
+    preferences?.workflowLibraryLayout === 'list' ? 'list' : DEFAULT_PREFERENCES.workflowLibraryLayout,
   workflowLibrarySort: isWorkflowLibrarySortId(preferences?.workflowLibrarySort)
     ? preferences.workflowLibrarySort
     : DEFAULT_PREFERENCES.workflowLibrarySort,
+  workflowLibrarySortDirection: normalizeWorkflowLibrarySortDirection(
+    preferences?.workflowLibrarySortDirection,
+    isWorkflowLibrarySortId(preferences?.workflowLibrarySort)
+      ? preferences.workflowLibrarySort
+      : DEFAULT_PREFERENCES.workflowLibrarySort
+  ),
   workflowLibraryThumbnailFit:
     preferences?.workflowLibraryThumbnailFit === 'contain'
       ? 'contain'
@@ -435,11 +565,7 @@ const parsePreferences = (raw: string | null): WorkbenchPreferences | null => {
   }
 };
 
-/**
- * The localStorage payload: preferences plus a dirty marker for edits that
- * never reached the backend. A pending local copy outranks the server at the
- * next load, so going offline cannot silently revert a change.
- */
+/** A pending local copy outranks the server at the next load, so going offline cannot silently revert a change. */
 interface StoredSettings {
   preferences: WorkbenchPreferences;
   pendingPush?: boolean;
@@ -585,11 +711,7 @@ const resolveSettings = async (
 
 const settingsLoad = createSingleFlight<WorkbenchPreferences>();
 
-/**
- * Resolve settings once per account scope (a sign-in/out switches scope and
- * reloads); later calls return the snapshot. Offline, the local copy serves
- * and the next load retries the backend.
- */
+/** Once per account scope; offline, the local copy serves and the next load retries the backend. */
 export const loadWorkbenchSettings = (): Promise<WorkbenchPreferences> => {
   const owner = captureAccountScope();
   const storageSuffix = owner.accountId === null ? getUserStorageScope() : owner.storageSuffix;
@@ -633,6 +755,9 @@ export const loadWorkbenchSettings = (): Promise<WorkbenchPreferences> => {
   });
 };
 
+export const getWorkbenchSettingsSnapshot = store.getSnapshot;
+export const subscribeWorkbenchSettings = store.subscribe;
+
 export const useWorkbenchSettings = (): WorkbenchSettingsSnapshot => store.useSnapshot();
 
 export const useWorkbenchPreferences = (): WorkbenchPreferences =>
@@ -652,7 +777,8 @@ export const useWorkbenchPreferenceSelector = <Selected>(
 
 export const getWorkbenchPreferences = (): WorkbenchPreferences => store.getSnapshot().preferences;
 
-/** Non-React runtimes use this to keep infrastructure configuration current. */
+export const areWorkbenchPreferencesReady = (): boolean => store.getSnapshot().status === 'ready';
+
 export const subscribeWorkbenchPreferences = (listener: (preferences: WorkbenchPreferences) => void): (() => void) => {
   listener(store.getSnapshot().preferences);
 
@@ -697,6 +823,38 @@ export const patchWorkbenchPreferences = async (preferences: Partial<WorkbenchPr
         status: 'error',
       });
     }
+  });
+};
+
+export const patchControlModelMemory = (key: string, modelKey: string | null): Promise<void> => {
+  const controlModelMemory = { ...store.getSnapshot().preferences.controlModelMemory };
+  delete controlModelMemory[key];
+  if (modelKey !== null) {
+    controlModelMemory[key] = modelKey;
+  }
+  return patchWorkbenchPreferences({ controlModelMemory });
+};
+
+export const patchScopedDefault = (ownerId: string, values: Readonly<Record<string, unknown>>): Promise<void> => {
+  const { scopedDefaults } = store.getSnapshot().preferences;
+  return patchWorkbenchPreferences({
+    scopedDefaults: { ...scopedDefaults, [ownerId]: { ...scopedDefaults[ownerId], ...values } },
+  });
+};
+
+export const clearScopedDefault = (ownerId: string, keys: readonly string[]): Promise<void> => {
+  const { scopedDefaults } = store.getSnapshot().preferences;
+  const current = scopedDefaults[ownerId];
+  if (!current || !keys.some((key) => Object.hasOwn(current, key))) {
+    return Promise.resolve();
+  }
+  const owner = { ...current };
+  for (const key of keys) {
+    delete owner[key];
+  }
+  const { [ownerId]: _cleared, ...others } = scopedDefaults;
+  return patchWorkbenchPreferences({
+    scopedDefaults: Object.keys(owner).length > 0 ? { ...others, [ownerId]: owner } : others,
   });
 };
 

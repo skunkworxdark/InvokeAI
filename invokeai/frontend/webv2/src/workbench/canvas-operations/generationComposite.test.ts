@@ -150,13 +150,15 @@ interface HostHarness {
 
 interface HostOptions {
   alpha?: number;
+  /** Replaces the uniform-alpha coverage readback. */
+  readImageData?: (width: number, height: number) => ImageData;
   layerRects?: Readonly<Record<string, Rect>>;
   uploadImage?: (blob: Blob) => Promise<CanvasImageUploadResult>;
 }
 
 /**
- * Use raster stubs and unique per-call hashes so distinct entries upload while plan-key dedupe still reuses
- * unchanged plans.
+ * Use raster stubs and unique per-call hashes so distinct entries upload while plan-key dedupe still reuses unchanged
+ * plans.
  */
 const makeHost = (document: CanvasDocumentContractV3, options: HostOptions = {}): HostHarness => {
   const stub = createTestStubRasterBackend();
@@ -211,14 +213,14 @@ const makeHost = (document: CanvasDocumentContractV3, options: HostOptions = {})
         createSurface: (w: number, h: number): RasterSurface => stub.createSurface(w, h),
         encodeSurface: (surface: RasterSurface): Promise<Blob> => stub.encodeSurface(surface),
       },
-      // Unique per call: byHash never collapses distinct entries (the stub
-      // encodes size-only blobs), so upload counts stay per-entry; cross-call
-      // reuse goes through the plan-key cache.
+      // Unique per call: byHash never collapses distinct entries (the stub encodes size-only blobs), so upload counts
+      // stay per-entry; cross-call reuse goes through the plan-key cache.
       hashBlob: () => {
         hashCounter += 1;
         return Promise.resolve(`hash-${hashCounter}`);
       },
-      readImageData: (_surface, rect) => uniformImageData(rect.width, rect.height, alpha),
+      readImageData: (_surface, rect) =>
+        options.readImageData?.(rect.width, rect.height) ?? uniformImageData(rect.width, rect.height, alpha),
       uploadImage: uploadImage as (blob: Blob) => Promise<CanvasImageUploadResult>,
     }),
   };
@@ -324,7 +326,9 @@ describe('composeForGeneration', () => {
     expect(result.composites.maskImageName).toBeNull();
     expect(result.composites.noiseMaskImageName).toBeNull();
     expect(result.composites.controlImages).toEqual([{ imageName: 'composite-1.png', layerId: 'control-a' }]);
-    expect(result.composites.regionalMaskImages).toEqual([{ imageName: 'composite-2.png', layerId: 'region-a' }]);
+    expect(result.composites.regionalMaskImages).toEqual([
+      { bounds: { height: 64, width: 64, x: 0, y: 0 }, imageName: 'composite-2.png', layerId: 'region-a' },
+    ]);
     expect(harness.uploadImage).toHaveBeenCalledTimes(2);
   });
 
@@ -356,8 +360,8 @@ describe('composeForGeneration', () => {
     const text = customTextLayer('text');
     const document = {
       ...makeDoc([text]),
-      // The estimate is 60px wide, so this bbox only edge-touches it. The
-      // captured surface below is 100px wide, representing a wider loaded face.
+      // The estimate is 60px wide, so this bbox only edge-touches it. The captured surface below is 100px wide,
+      // representing a wider loaded face.
       bbox: { height: 32, width: 4, x: 60, y: 0 },
     };
     const harness = makeHost(document, { layerRects: { text: { height: 32, width: 100, x: 0, y: 0 } } });
@@ -495,8 +499,8 @@ describe('composeForGeneration', () => {
   });
 
   it('rethrows a control-predicate throw after releasing the snapshot, committing nothing', async () => {
-    // A raster layer first, so the base composite has already uploaded (and
-    // populated the operation-scoped cache) before the predicate aborts.
+    // A raster layer first, so the base composite has already uploaded (and populated the operation-scoped cache)
+    // before the predicate aborts.
     const harness = makeHost(makeDoc([rasterLayer('base'), controlLayer('control-a')]));
 
     await expect(
@@ -523,7 +527,36 @@ describe('composeForGeneration', () => {
     if (result.status !== 'ok') {
       return;
     }
-    expect(result.composites.regionalMaskImages).toEqual([{ imageName: 'composite-1.png', layerId: 'region-b' }]);
+    expect(result.composites.regionalMaskImages).toEqual([
+      { bounds: { height: 64, width: 64, x: 0, y: 0 }, imageName: 'composite-1.png', layerId: 'region-b' },
+    ]);
+    expect(harness.uploadImage).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports each regional mask's alpha bounds in bbox space and keeps them on a committed cache hit", async () => {
+    // The mask covers x 8–23, y 4–35 of the 64×64 bbox surface.
+    const maskScan = (width: number, height: number): ImageData => {
+      const image = uniformImageData(width, height, 0);
+      for (let y = 4; y < 36; y += 1) {
+        for (let x = 8; x < 24; x += 1) {
+          image.data[(y * width + x) * 4 + 3] = 255;
+        }
+      }
+      return image;
+    };
+    const harness = makeHost(makeDoc([regionalLayer('region-a')]), { readImageData: maskScan });
+    const expected = [
+      { bounds: { height: 32, width: 16, x: 8, y: 4 }, imageName: 'composite-1.png', layerId: 'region-a' },
+    ];
+
+    const first = await compose(harness.host);
+    expect(first.status === 'ok' ? first.composites.regionalMaskImages : null).toEqual(expected);
+    if (first.status === 'ok') {
+      first.dedupeCommit.commit();
+    }
+    const second = await compose(harness.host);
+
+    expect(second.status === 'ok' ? second.composites.regionalMaskImages : null).toEqual(expected);
     expect(harness.uploadImage).toHaveBeenCalledTimes(1);
   });
 

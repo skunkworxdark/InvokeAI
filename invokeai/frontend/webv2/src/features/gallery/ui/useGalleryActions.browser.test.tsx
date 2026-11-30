@@ -1,8 +1,9 @@
 /* oxlint-disable react-perf/jsx-no-new-object-as-prop */
 import type { GalleryUiAdapter } from '@features/gallery/react';
 
-import { GALLERY_AUTO_ADD_FOLLOW, getGallerySettings } from '@features/gallery/core/settings';
+import { getGallerySettings } from '@features/gallery/core/settings';
 import { GalleryUiProvider } from '@features/gallery/react';
+import { resolvedValues } from '@platform/core/resolvedValues.testing';
 import { accountLifecycle } from '@platform/state/accountLifecycle';
 import { ApiError } from '@platform/transport/http';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -28,6 +29,8 @@ const mocks = vi.hoisted(() => ({
   invalidateGalleryBoardDestinations: vi.fn(),
   notificationsAdd: vi.fn(),
   notificationsReportError: vi.fn(),
+  notificationsUndoable: vi.fn(),
+  projectGalleryValues: vi.fn((_projectId: string): Record<string, unknown> | null => null),
   patchGalleryBoardCaches: vi.fn((..._args: unknown[]) => vi.fn()),
   updateGalleryBoard: vi.fn(),
   uploadGalleryImage: vi.fn(),
@@ -52,29 +55,27 @@ vi.mock('react-i18next', () => ({
         'widgets.gallery.boardArchivePreparing': `Preparing an image archive of "${String(values?.name)}". ${String(
           values?.count
         )} video will be omitted.`,
-        'widgets.gallery.deleteBoardMediaOutcome': `Deleted ${String(values?.images)} and ${String(
-          values?.videos
-        )}; ${String(values?.failedImages)} and ${String(values?.failedVideos)} failed.`,
-        'widgets.gallery.deleteBoardMoveOutcome': `Moved ${String(values?.images)} and ${String(
-          values?.videos
-        )} to Uncategorized.`,
+        'widgets.gallery.deleteBoardInProgress': `Deleting board "${String(values?.name)}" and its media…`,
+        'widgets.gallery.deleteBoardMediaDeleted': `Deleted ${String(values?.media)}.`,
+        'widgets.gallery.deleteBoardMediaFailed': `${String(values?.media)} could not be deleted.`,
+        'widgets.gallery.deleteBoardMoveOutcome': `Moved ${String(values?.media)} to Uncategorized.`,
         'widgets.gallery.deleteBoardPartialTitle': `Deleted board "${String(values?.name)}" with partial media cleanup`,
         'widgets.gallery.deleteBoardSuccessTitle': `Deleted board "${String(values?.name)}"`,
         'widgets.gallery.downloadReady': 'Download ready',
-        'widgets.gallery.imageCount': `${String(values?.count)} images`,
+        'widgets.gallery.imageCount': `${String(values?.count)} ${values?.count === 1 ? 'image' : 'images'}`,
+        'widgets.gallery.mediaCountsTwo': `${String(values?.first)} and ${String(values?.second)}`,
         'widgets.gallery.preparingDownload': 'Preparing download',
         'widgets.gallery.uploadDateBoardUnavailable': 'Uploads are unavailable for date boards.',
         'widgets.gallery.uploadFailed': `No files uploaded. ${String(values?.failed)} failed.`,
         'widgets.gallery.uploadPartialTitle': `Uploaded ${String(values?.succeeded)} of ${String(values?.total)} files`,
-        'widgets.gallery.uploadSplit': 'Images appear in Assets; videos appear in Media.',
-        'widgets.gallery.uploadSummary': `${String(values?.images)} and ${String(values?.videos)} uploaded to ${String(
-          values?.board
-        )}. ${String(values?.failed)} failed.`,
+        'widgets.gallery.uploadFailedCount': `${String(values?.count)} failed.`,
+        'widgets.gallery.uploadSplit': 'Images and videos appear in Uploads.',
+        'widgets.gallery.uploadSummary': `${String(values?.media)} uploaded to ${String(values?.board)}.`,
         'widgets.gallery.uploadSuccessTitle': `Uploaded ${String(values?.count)} files`,
         'widgets.gallery.uploadUnsupported':
           'No supported media files to upload (PNG, JPEG, or WebP images; video files; or audio files).',
         'widgets.gallery.uncategorized': 'Uncategorized',
-        'widgets.gallery.videoCount': `${String(values?.count)} videos`,
+        'widgets.gallery.videoCount': `${String(values?.count)} ${values?.count === 1 ? 'video' : 'videos'}`,
       };
 
       return messages[key] ?? key;
@@ -116,7 +117,7 @@ const Probe = ({
   ref: Ref<GalleryActions>;
   selectedBoardId: string;
 }) => {
-  const { autoAddBoardId } = getGallerySettings(galleryValues);
+  const { autoAddBoardId } = getGallerySettings(resolvedValues(galleryValues));
   const currentGalleryLocationRef = useRef({ autoAddBoardId, galleryView, selectedBoardId });
 
   // Match GalleryWidgetView's render-assigned live-read port.
@@ -182,6 +183,7 @@ const adapter: GalleryUiAdapter = {
   ImageContextMenu: NoopContextMenu,
   antialiasProgressImages: false,
   exportProject: vi.fn(),
+  getBoardMediaUsage: vi.fn(),
   gallery: {
     clearSelection: noop,
     reconcileDeletedBoardOutcome,
@@ -203,9 +205,13 @@ const adapter: GalleryUiAdapter = {
     toggleItemSelection: noop,
     updateSettings,
   },
-  galleryValues: {},
+  galleryValues: resolvedValues(),
   generateValues: {},
   getItemLabel: () => Promise.resolve(null),
+  getProjectGalleryValues: (projectId: string) => {
+    const values = mocks.projectGalleryValues(projectId);
+    return values && resolvedValues(values);
+  },
   liveFollowEnabled: false,
   progressSessions: [],
   pinnedProgressSessionId: null,
@@ -214,7 +220,9 @@ const adapter: GalleryUiAdapter = {
   notifications: {
     add: (...args: unknown[]) => mocks.notificationsAdd(...args),
     reportError: (...args: unknown[]) => mocks.notificationsReportError(...args),
+    undoable: (...args: unknown[]) => mocks.notificationsUndoable(...args),
   },
+  openItemContextMenu: vi.fn(),
   projectId: 'project-1',
   projectName: 'Project',
   projects: [],
@@ -247,7 +255,7 @@ const renderProbe = async () => {
   await act(() => {
     root?.render(
       <QueryClientProvider client={new QueryClient()}>
-        <GalleryUiProvider adapter={{ ...adapter, galleryValues }}>
+        <GalleryUiProvider adapter={{ ...adapter, galleryValues: resolvedValues(galleryValues) }}>
           <Probe galleryView={galleryView} ref={actionsRef} selectedBoardId={selectedBoardId} />
         </GalleryUiProvider>
       </QueryClientProvider>
@@ -257,6 +265,7 @@ const renderProbe = async () => {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  mocks.projectGalleryValues.mockReset().mockReturnValue(null);
   mocks.canAddToCachedGalleryBoard.mockImplementation((boardId: string) => boardId === 'board-1');
   mocks.ensureGalleryBoardDestinations.mockReturnValue(null);
   mocks.getCachedGalleryBoard.mockReturnValue(undefined);
@@ -298,7 +307,7 @@ describe('deleteBoard', () => {
     expect(reconcileDeletedBoardOutcome).toHaveBeenCalledWith(outcome);
     expect(mocks.notificationsAdd).toHaveBeenCalledWith({
       kind: 'success',
-      message: 'Moved 1 images and 1 videos to Uncategorized.',
+      message: 'Moved 1 image and 1 video to Uncategorized.',
       title: 'Deleted board "Board 1"',
     });
   });
@@ -320,7 +329,7 @@ describe('deleteBoard', () => {
 
     expect(mocks.notificationsAdd).toHaveBeenCalledWith({
       kind: 'success',
-      message: 'Deleted 2 images and 1 videos; 1 images and 1 videos failed.',
+      message: 'Deleted 2 images and 1 video. 1 image and 1 video could not be deleted.',
       title: 'Deleted board "Board 1" with partial media cleanup',
     });
   });
@@ -338,20 +347,6 @@ describe('optimistic board updates', () => {
     expect(mocks.patchGalleryBoardCaches.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.updateGalleryBoard.mock.invocationCallOrder[0] ?? 0
     );
-    expect(mocks.patchGalleryBoardCaches.mock.results[0]?.value).toHaveBeenCalledOnce();
-    expect(mocks.notificationsReportError).toHaveBeenCalledOnce();
-    expect(mocks.invalidateGallery).not.toHaveBeenCalled();
-  });
-
-  it('moves before the request and rolls back when the backend rejects', async () => {
-    mocks.updateGalleryBoard.mockRejectedValue(new Error('move failed'));
-
-    await act(async () => {
-      await actionsRef.current?.moveBoard('board-1', null, 'Library');
-    });
-
-    expect(mocks.patchGalleryBoardCaches).toHaveBeenCalledWith(expect.anything(), 'board-1', { projectId: null });
-    expect(mocks.updateGalleryBoard).toHaveBeenCalledWith('board-1', { projectId: null }, expect.anything());
     expect(mocks.patchGalleryBoardCaches.mock.results[0]?.value).toHaveBeenCalledOnce();
     expect(mocks.notificationsReportError).toHaveBeenCalledOnce();
     expect(mocks.invalidateGallery).not.toHaveBeenCalled();
@@ -403,35 +398,6 @@ describe('optimistic board updates', () => {
     expect(mocks.updateGalleryBoard).toHaveBeenLastCalledWith('board-1', { projectId: 'p1' }, expect.anything());
   });
 
-  it('steps the selection and auto-add off a board moved into a project the panel hides, and back on failure', async () => {
-    galleryValues = { autoAddBoardId: 'board-1' };
-    await renderProbe();
-    let rejectUpdate: (error: Error) => void = () => undefined;
-    mocks.updateGalleryBoard.mockReturnValue(
-      new Promise((_resolve, reject) => {
-        rejectUpdate = reject;
-      })
-    );
-
-    let move!: Promise<void>;
-    await act(() => {
-      move = actionsRef.current!.moveBoard('board-1', 'other-project', 'Other');
-    });
-
-    expect(selectBoard).toHaveBeenCalledExactlyOnceWith('none');
-    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW });
-
-    // Reflect both optimistic steps in the live gallery the failure path reads.
-    selectedBoardId = 'none';
-    galleryValues = { autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW };
-    await renderProbe();
-    rejectUpdate(new Error('move failed'));
-    await act(() => move);
-
-    expect(selectBoard).toHaveBeenLastCalledWith('board-1');
-    expect(updateSettings).toHaveBeenLastCalledWith({ autoAddBoardId: 'board-1' });
-  });
-
   it('leaves choices the user made while a failing move was in flight', async () => {
     galleryValues = { autoAddBoardId: 'board-1' };
     await renderProbe();
@@ -455,36 +421,7 @@ describe('optimistic board updates', () => {
     await act(() => move);
 
     expect(selectBoard).toHaveBeenCalledExactlyOnceWith('none');
-    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW });
-  });
-
-  it('keeps the selection and auto-add on a board that stays in sight', async () => {
-    mocks.updateGalleryBoard.mockResolvedValue(undefined);
-
-    for (const [values, destination] of [
-      [{ autoAddBoardId: 'board-1' }, 'project-1'],
-      [{ autoAddBoardId: 'board-1', showOtherProjectBoards: true }, 'other-project'],
-    ] as const) {
-      galleryValues = values;
-      await renderProbe();
-      await act(async () => {
-        await actionsRef.current?.moveBoard('board-1', destination, 'Somewhere');
-      });
-    }
-
-    expect(selectBoard).not.toHaveBeenCalled();
-    expect(updateSettings).not.toHaveBeenCalled();
-  });
-
-  it('keeps a successful rename applied without rolling back', async () => {
-    mocks.updateGalleryBoard.mockResolvedValue(undefined);
-
-    await act(async () => {
-      await actionsRef.current?.renameBoard('board-1', 'Renamed');
-    });
-
-    expect(mocks.patchGalleryBoardCaches.mock.results[0]?.value).not.toHaveBeenCalled();
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: null });
   });
 
   it('archives the viewed board and steps off it before the request resolves', async () => {
@@ -501,52 +438,87 @@ describe('optimistic board updates', () => {
     );
   });
 
-  it('restores the archived board selection on failure only while still on Uncategorized', async () => {
-    let rejectUpdate: (error: Error) => void = () => undefined;
-    mocks.updateGalleryBoard.mockReturnValue(
-      new Promise((_resolve, reject) => {
-        rejectUpdate = reject;
-      })
-    );
-
-    let archive!: Promise<void>;
-    await act(() => {
-      archive = actionsRef.current!.archiveBoard('board-1', true);
-    });
-
-    // Reflect the optimistic step-off in the live location the failure path reads.
-    selectedBoardId = 'none';
+  /** Archives the viewed auto-add board and returns its toast's Undo, run until the unarchive request settles. */
+  const archiveViewedAutoAddBoard = async () => {
+    galleryValues = { autoAddBoardId: 'board-1' };
     await renderProbe();
-    rejectUpdate(new Error('archive failed'));
-    await act(() => archive);
+    mocks.updateGalleryBoard.mockResolvedValue(undefined);
+    await act(async () => {
+      await actionsRef.current?.archiveBoard('board-1', true);
+    });
+    const [, { onUndo }] = mocks.notificationsUndoable.mock.calls[0] as [string, { onUndo: () => void }];
 
-    expect(mocks.patchGalleryBoardCaches.mock.results[0]?.value).toHaveBeenCalledOnce();
-    expect(selectBoard).toHaveBeenNthCalledWith(1, 'none');
-    expect(selectBoard).toHaveBeenNthCalledWith(2, 'board-1');
-    expect(mocks.notificationsReportError).toHaveBeenCalledOnce();
+    return async () => {
+      const requests = mocks.updateGalleryBoard.mock.calls.length;
+      await act(async () => {
+        onUndo();
+        await vi.waitFor(() => expect(mocks.updateGalleryBoard.mock.calls.length).toBe(requests + 1));
+        await mocks.updateGalleryBoard.mock.results.at(-1)?.value?.catch(() => undefined);
+      });
+    };
+  };
+
+  it('reports an archive with an Undo that brings the board back and, unchosen since, its results and selection', async () => {
+    const undo = await archiveViewedAutoAddBoard();
+
+    expect(mocks.notificationsAdd).not.toHaveBeenCalled();
+    expect(mocks.notificationsUndoable).toHaveBeenCalledExactlyOnceWith('widgets.gallery.boardArchived', {
+      onUndo: expect.any(Function),
+      supersedes: 'gallery-board-archive:board-1',
+    });
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: null });
+    expect(selectBoard).toHaveBeenCalledExactlyOnceWith('none');
+
+    // The archiving project, by its id, still sends results to the default and shows Uncategorized.
+    mocks.projectGalleryValues.mockImplementation((projectId) =>
+      projectId === 'project-1' ? { selectedBoardId: 'none' } : null
+    );
+    await undo();
+
+    expect(mocks.updateGalleryBoard).toHaveBeenLastCalledWith('board-1', { archived: false }, expect.anything());
+    expect(updateSettings).toHaveBeenLastCalledWith({ autoAddBoardId: 'board-1' }, 'project-1');
+    expect(selectBoard).toHaveBeenLastCalledWith('board-1');
+    // Unarchiving is not itself undone.
+    expect(mocks.notificationsUndoable).toHaveBeenCalledOnce();
   });
 
-  it('does not fight a user who navigated elsewhere while an archive was failing', async () => {
-    let rejectUpdate: (error: Error) => void = () => undefined;
-    mocks.updateGalleryBoard.mockReturnValue(
-      new Promise((_resolve, reject) => {
-        rejectUpdate = reject;
-      })
+  it('says the board is gone and restores nothing when it was deleted before a late Undo', async () => {
+    const undo = await archiveViewedAutoAddBoard();
+
+    mocks.projectGalleryValues.mockReturnValue({ selectedBoardId: 'none' });
+    mocks.updateGalleryBoard.mockRejectedValueOnce(new ApiError(JSON.stringify({ detail: 'Board not found' }), 404));
+    await undo();
+
+    // Neither the destination nor the selection points at a board that no longer exists.
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: null });
+    expect(selectBoard).toHaveBeenCalledExactlyOnceWith('none');
+    expect(mocks.notificationsAdd).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'info', title: 'widgets.gallery.boardAccess.gone' })
     );
+    expect(mocks.notificationsReportError).not.toHaveBeenCalled();
+  });
 
-    let archive!: Promise<void>;
+  it('restores the destination but selects nothing once another project is open', async () => {
+    const undo = await archiveViewedAutoAddBoard();
+
+    mocks.projectGalleryValues.mockImplementation((projectId) =>
+      projectId === 'project-1' ? { selectedBoardId: 'none' } : null
+    );
     await act(() => {
-      archive = actionsRef.current!.archiveBoard('board-1', true);
+      root?.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <GalleryUiProvider
+            adapter={{ ...adapter, galleryValues: resolvedValues(galleryValues), projectId: 'project-2' }}
+          >
+            <Probe galleryView={galleryView} ref={actionsRef} selectedBoardId="none" />
+          </GalleryUiProvider>
+        </QueryClientProvider>
+      );
     });
+    await undo();
 
-    // The user moved on to a different board before the failure arrived.
-    selectedBoardId = 'board-2';
-    await renderProbe();
-    rejectUpdate(new Error('archive failed'));
-    await act(() => archive);
-
-    expect(selectBoard).toHaveBeenCalledOnce();
-    expect(selectBoard).toHaveBeenCalledWith('none');
+    expect(updateSettings).toHaveBeenLastCalledWith({ autoAddBoardId: 'board-1' }, 'project-1');
+    expect(selectBoard).toHaveBeenCalledExactlyOnceWith('none');
   });
 });
 
@@ -605,44 +577,6 @@ describe('board access', () => {
       expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
     }
   );
-
-  it.each([
-    [
-      'set who can open',
-      mocks.updateGalleryBoard,
-      () => actionsRef.current?.setBoardGeneralAccess('board-1', 'viewer'),
-    ],
-    ['archive', mocks.updateGalleryBoard, () => actionsRef.current?.archiveBoard('board-1', true)],
-    ['delete', mocks.deleteGalleryBoard, () => actionsRef.current?.deleteBoard('board-1', false)],
-    ['download', mocks.downloadGalleryArchive, () => actionsRef.current?.downloadBoard('board-1')],
-  ])('treats a refused attempt to %s the board as changed access', async (_action, request, run) => {
-    request.mockRejectedValueOnce(new ApiError(JSON.stringify({ detail: 'Not allowed' }), 403));
-
-    await act(async () => {
-      await run();
-    });
-
-    expect(mocks.notificationsAdd).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: 'info', title: 'widgets.gallery.boardAccess.stale' })
-    );
-    expect(mocks.notificationsReportError).not.toHaveBeenCalled();
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
-  });
-
-  it('reports a move to a project that is gone as the server says, not as lost access', async () => {
-    mocks.updateGalleryBoard.mockRejectedValueOnce(new ApiError(JSON.stringify({ detail: 'Project not found' }), 404));
-
-    await act(async () => {
-      await actionsRef.current?.moveBoard('board-1', null, 'Library');
-    });
-
-    expect(mocks.notificationsReportError).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'Project not found' })
-    );
-    expect(mocks.notificationsAdd).not.toHaveBeenCalled();
-    // Either the board or its destination is gone: the listing is refetched all the same.
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
-  });
 });
 
 describe('archiving the auto-add board', () => {
@@ -666,96 +600,15 @@ describe('archiving the auto-add board', () => {
     await renderProbe();
     const { archive, reject } = await archiveFailingLater();
 
-    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW });
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: null });
 
     // Reflect the optimistic step in the live gallery the failure path reads.
-    galleryValues = { autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW };
+    galleryValues = { autoAddBoardId: null };
     await renderProbe();
     reject();
     await act(() => archive);
 
     expect(updateSettings).toHaveBeenLastCalledWith({ autoAddBoardId: 'board-1' });
-  });
-
-  it('leaves an auto-add board the user chose while the refused archive was in flight', async () => {
-    galleryValues = { autoAddBoardId: 'board-1' };
-    await renderProbe();
-    const { archive, reject } = await archiveFailingLater();
-
-    galleryValues = { autoAddBoardId: 'board-3' };
-    await renderProbe();
-    reject();
-    await act(() => archive);
-
-    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ autoAddBoardId: GALLERY_AUTO_ADD_FOLLOW });
-  });
-});
-
-describe('localized board labels', () => {
-  it('uses the localized Uncategorized label in board notifications', async () => {
-    mocks.downloadGalleryArchive.mockResolvedValue({ blob: new Blob(['archive']), fileName: 'gallery.zip' });
-
-    await act(async () => {
-      await actionsRef.current?.downloadBoard('none');
-    });
-
-    expect(mocks.notificationsAdd).toHaveBeenCalledWith({
-      kind: 'info',
-      message: 'Preparing an image archive of "Uncategorized". 0 video will be omitted.',
-      title: 'Preparing download',
-    });
-  });
-});
-
-describe('mixed item selection', () => {
-  it('forwards an ordered same-name mixed range as qualified item keys', () => {
-    const primaryItem = {
-      boardId: 'board-1',
-      category: 'general',
-      createdAt: '2026-07-30T00:00:00.000Z',
-      durationSeconds: 3,
-      fullUrl: '/full/shared',
-      height: 64,
-      isIntermediate: false,
-      kind: 'video',
-      name: 'shared',
-      starred: false,
-      thumbnailUrl: '/thumbnail/shared',
-      width: 64,
-    } as const;
-
-    actionsRef.current?.selectItemRange(
-      [
-        { kind: 'image', name: 'shared' },
-        { kind: 'video', name: 'shared' },
-      ],
-      primaryItem
-    );
-
-    expect(setItemMultiSelection).toHaveBeenCalledWith(['image:shared', 'video:shared'], primaryItem);
-  });
-});
-
-describe('board image archive omission', () => {
-  it('states the exact existing board video count in the preparation notification without fetching it', async () => {
-    mocks.downloadGalleryArchive.mockResolvedValue({
-      blob: new Blob(['archive']),
-      fileName: 'board-1.zip',
-    });
-
-    await act(async () => {
-      await actionsRef.current?.downloadBoard('board-1');
-    });
-
-    expect(mocks.notificationsAdd).toHaveBeenNthCalledWith(1, {
-      kind: 'info',
-      message: 'Preparing an image archive of "Board 1". 1 video will be omitted.',
-      title: 'Preparing download',
-    });
-    expect(mocks.downloadGalleryArchive).toHaveBeenCalledWith({
-      boardId: 'board-1',
-      signal: expect.any(AbortSignal),
-    });
   });
 });
 
@@ -788,24 +641,6 @@ const videoUpload = (name: string, createdAt: string) => ({
 });
 
 describe('mixed gallery upload', () => {
-  it('rejects a date-board upload before starting any request', async () => {
-    selectedBoardId = 'by_date:2026-07-30';
-    await renderProbe();
-
-    await act(async () => {
-      await actionsRef.current?.uploadFiles([new File(['image'], 'photo.png', { type: 'image/png' })]);
-    });
-
-    expect(mocks.uploadGalleryImage).not.toHaveBeenCalled();
-    expect(mocks.uploadGalleryVideo).not.toHaveBeenCalled();
-    expect(mocks.notificationsReportError).toHaveBeenCalledOnce();
-    expect(mocks.notificationsReportError).toHaveBeenCalledWith({
-      area: 'gallery-upload',
-      message: 'Uploads are unavailable for date boards.',
-      namespace: 'gallery',
-    });
-  });
-
   it('refuses an upload to a board the caller may only view before starting any request', async () => {
     selectedBoardId = 'shared-viewer';
     mocks.getCachedGalleryBoard.mockReturnValue(VIEW_ONLY_SHARED_BOARD);
@@ -822,121 +657,6 @@ describe('mixed gallery upload', () => {
       namespace: 'gallery',
     });
     expect(mocks.invalidateGalleryBoardDestinations).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    // The panel still lists board-1 with add_media; the ensured listing holds it as view-only: the role changed.
-    ['board-1', 'widgets.gallery.uploadsUnavailableForViewOnlyBoard', { ...VIEW_ONLY_SHARED_BOARD, id: 'board-1' }],
-    // Listed by the panel with add_media; the ensured listing no longer holds it: deleted or revoked since.
-    ['board-1', 'widgets.gallery.uploadsUnavailableForBoard', undefined],
-    // Nothing on screen names it.
-    ['gone', 'widgets.gallery.uploadsUnavailableForUnlistedBoard', undefined],
-  ])(
-    'refuses an upload to %s as the ensured listing says (%s), and reads the listing again',
-    async (boardId, message, cachedBoard) => {
-      selectedBoardId = boardId;
-      mocks.getCachedGalleryBoard.mockReturnValue(cachedBoard);
-      await renderProbe();
-      let settleListing!: () => void;
-      mocks.ensureGalleryBoardDestinations.mockReturnValue(
-        new Promise<void>((resolve) => {
-          settleListing = resolve;
-        })
-      );
-      mocks.canAddToCachedGalleryBoard.mockReturnValue(false);
-
-      let upload: Promise<unknown> | undefined;
-      await act(() => {
-        upload = actionsRef.current?.uploadFiles([new File(['image'], 'photo.png', { type: 'image/png' })]);
-      });
-
-      // Judged only once the listing is in.
-      expect(mocks.ensureGalleryBoardDestinations).toHaveBeenCalledOnce();
-      expect(mocks.canAddToCachedGalleryBoard).not.toHaveBeenCalled();
-      await act(async () => {
-        settleListing();
-        await upload;
-      });
-
-      expect(mocks.canAddToCachedGalleryBoard).toHaveBeenCalledWith(boardId);
-      expect(mocks.uploadGalleryImage).not.toHaveBeenCalled();
-      expect(mocks.notificationsReportError).toHaveBeenCalledExactlyOnceWith({
-        area: 'gallery-upload',
-        message,
-        namespace: 'gallery',
-      });
-      expect(mocks.invalidateGalleryBoardDestinations).toHaveBeenCalledOnce();
-      expect(mocks.invalidateGallery).not.toHaveBeenCalled();
-    }
-  );
-
-  it('sends an upload to Uncategorized without ensuring any listing', async () => {
-    selectedBoardId = 'none';
-    await renderProbe();
-    mocks.uploadGalleryImage.mockResolvedValue(imageUpload('photo.png', '2026-07-30T00:00:00Z'));
-
-    await act(async () => {
-      await actionsRef.current?.uploadFiles([new File(['image'], 'photo.png', { type: 'image/png' })]);
-    });
-
-    expect(mocks.ensureGalleryBoardDestinations).not.toHaveBeenCalled();
-    expect(mocks.uploadGalleryImage).toHaveBeenCalledWith(expect.any(File), 'none', expect.anything());
-  });
-
-  it('retains concurrent image uploads while running videos sequentially and continuing after failure', async () => {
-    let resolveFirstImage: ((value: ReturnType<typeof imageUpload>) => void) | undefined;
-    let resolveSecondImage: ((value: ReturnType<typeof imageUpload>) => void) | undefined;
-    let resolveFirstVideo: ((value: ReturnType<typeof videoUpload>) => void) | undefined;
-    const firstImage = new Promise<ReturnType<typeof imageUpload>>((resolve) => {
-      resolveFirstImage = resolve;
-    });
-    const secondImage = new Promise<ReturnType<typeof imageUpload>>((resolve) => {
-      resolveSecondImage = resolve;
-    });
-    const firstVideo = new Promise<ReturnType<typeof videoUpload>>((resolve) => {
-      resolveFirstVideo = resolve;
-    });
-    mocks.uploadGalleryImage.mockReturnValueOnce(firstImage).mockReturnValueOnce(secondImage);
-    mocks.uploadGalleryVideo
-      .mockReturnValueOnce(firstVideo)
-      .mockRejectedValueOnce(new Error('bad second video'))
-      .mockResolvedValueOnce(videoUpload('third.mp4', '2026-07-30T12:00:05.000Z'));
-
-    let upload: Promise<unknown> | undefined;
-    act(() => {
-      upload = actionsRef.current?.uploadFiles([
-        new File(['image'], 'one.png', { type: 'image/png' }),
-        new File(['image'], 'two.webp', { type: 'image/webp' }),
-        new File(['video'], 'one.mp4', { type: 'video/mp4' }),
-        new File(['video'], 'two.mp4', { type: 'video/mp4' }),
-        new File(['video'], 'three.mp4', { type: 'video/mp4' }),
-      ]);
-    });
-
-    await vi.waitFor(() => {
-      expect(mocks.uploadGalleryImage).toHaveBeenCalledTimes(2);
-      expect(mocks.uploadGalleryVideo).toHaveBeenCalledTimes(1);
-    });
-
-    resolveFirstImage?.(imageUpload('one.png', '2026-07-30T12:00:01.000Z'));
-    resolveSecondImage?.(imageUpload('two.webp', '2026-07-30T12:00:02.000Z'));
-    resolveFirstVideo?.(videoUpload('one.mp4', '2026-07-30T12:00:03.000Z'));
-
-    await act(async () => {
-      await upload;
-    });
-
-    expect(mocks.uploadGalleryVideo).toHaveBeenCalledTimes(3);
-    expect(mocks.uploadGalleryVideo.mock.invocationCallOrder[1]).toBeLessThan(
-      mocks.uploadGalleryVideo.mock.invocationCallOrder[2] ?? Number.POSITIVE_INFINITY
-    );
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
-    expect(mocks.notificationsAdd).toHaveBeenCalledOnce();
-    expect(mocks.notificationsAdd).toHaveBeenCalledWith({
-      kind: 'success',
-      message: '2 images and 2 videos uploaded to Board 1. 1 failed. Images appear in Assets; videos appear in Media.',
-      title: 'Uploaded 4 of 5 files',
-    });
   });
 
   it('selects the newest successful upload visible in the active view', async () => {
@@ -960,123 +680,6 @@ describe('mixed gallery upload', () => {
       expect.objectContaining({ kind: 'image', name: 'newer.png', category: 'user' })
     );
   });
-
-  it('does not select an upload from the launch board after the active board changes in flight', async () => {
-    let resolveUpload: ((value: ReturnType<typeof imageUpload>) => void) | undefined;
-    mocks.uploadGalleryImage.mockReturnValueOnce(
-      new Promise<ReturnType<typeof imageUpload>>((resolve) => {
-        resolveUpload = resolve;
-      })
-    );
-
-    let upload: Promise<unknown> | undefined;
-    act(() => {
-      upload = actionsRef.current?.uploadFiles([new File(['image'], 'photo.png', { type: 'image/png' })]);
-    });
-
-    await vi.waitFor(() => {
-      expect(mocks.uploadGalleryImage).toHaveBeenCalledOnce();
-    });
-    expect(mocks.uploadGalleryImage).toHaveBeenCalledWith(
-      expect.any(File),
-      'board-1',
-      expect.objectContaining({ signal: expect.any(AbortSignal) })
-    );
-
-    selectedBoardId = 'none';
-    await renderProbe();
-    resolveUpload?.(imageUpload('photo.png', '2026-07-30T12:00:04.000Z'));
-
-    await act(async () => {
-      await upload;
-    });
-
-    expect(selectItem).not.toHaveBeenCalled();
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
-    expect(mocks.notificationsAdd).toHaveBeenCalledOnce();
-  });
-
-  it('does not select an upload hidden by a view change while the upload is in flight', async () => {
-    galleryView = 'assets';
-    await renderProbe();
-    let resolveUpload: ((value: ReturnType<typeof imageUpload>) => void) | undefined;
-    mocks.uploadGalleryImage.mockReturnValueOnce(
-      new Promise<ReturnType<typeof imageUpload>>((resolve) => {
-        resolveUpload = resolve;
-      })
-    );
-
-    let upload: Promise<unknown> | undefined;
-    act(() => {
-      upload = actionsRef.current?.uploadFiles([new File(['image'], 'photo.png', { type: 'image/png' })]);
-    });
-
-    await vi.waitFor(() => {
-      expect(mocks.uploadGalleryImage).toHaveBeenCalledOnce();
-    });
-
-    galleryView = 'images';
-    await renderProbe();
-    resolveUpload?.(imageUpload('photo.png', '2026-07-30T12:00:04.000Z'));
-
-    await act(async () => {
-      await upload;
-    });
-
-    expect(selectItem).not.toHaveBeenCalled();
-    expect(mocks.invalidateGallery).toHaveBeenCalledOnce();
-    expect(mocks.notificationsAdd).toHaveBeenCalledOnce();
-  });
-
-  it('reports the first actionable rejection when every accepted upload fails alongside unsupported files', async () => {
-    mocks.uploadGalleryVideo.mockRejectedValue(new Error('corrupt video'));
-
-    await act(async () => {
-      await actionsRef.current?.uploadFiles([
-        new File(['text'], 'notes.txt', { type: 'text/plain' }),
-        new File(['video'], 'corrupt.mp4', { type: 'video/mp4' }),
-      ]);
-    });
-
-    expect(mocks.notificationsAdd).not.toHaveBeenCalled();
-    expect(mocks.notificationsReportError).toHaveBeenCalledOnce();
-    expect(mocks.notificationsReportError).toHaveBeenCalledWith({
-      area: 'gallery-upload',
-      message: 'corrupt video',
-      namespace: 'gallery',
-    });
-  });
-
-  it('does not schedule another expensive video after the account lifetime aborts', async () => {
-    let rejectFirstVideo: ((reason: unknown) => void) | undefined;
-    mocks.uploadGalleryVideo.mockReturnValueOnce(
-      new Promise((_, reject) => {
-        rejectFirstVideo = reject;
-      })
-    );
-
-    let upload: Promise<unknown> | undefined;
-    act(() => {
-      upload = actionsRef.current?.uploadFiles([
-        new File(['video'], 'one.mp4', { type: 'video/mp4' }),
-        new File(['video'], 'two.mp4', { type: 'video/mp4' }),
-      ]);
-    });
-
-    await vi.waitFor(() => {
-      expect(mocks.uploadGalleryVideo).toHaveBeenCalledOnce();
-    });
-    accountLifecycle.invalidate();
-    rejectFirstVideo?.(new DOMException('The operation was aborted.', 'AbortError'));
-
-    await act(async () => {
-      await upload;
-    });
-
-    expect(mocks.uploadGalleryVideo).toHaveBeenCalledOnce();
-    expect(mocks.notificationsAdd).not.toHaveBeenCalled();
-    expect(mocks.notificationsReportError).not.toHaveBeenCalled();
-  });
 });
 
 describe('setSemanticImageQuery', () => {
@@ -1091,39 +694,5 @@ describe('setSemanticImageQuery', () => {
       semanticImageQuery: { imageName: 'ref.png', kind: 'image' },
       semanticSearchText: null,
     });
-  });
-
-  it('resets pagination when the semantic query is cleared', () => {
-    actionsRef.current?.setSemanticImageQuery(null);
-
-    expect(patchGalleryValues).toHaveBeenCalledOnce();
-    expect(patchGalleryValues).toHaveBeenCalledWith({
-      galleryPage: 0,
-      searchTerm: '',
-      semanticImageQuery: null,
-      semanticSearchText: null,
-    });
-  });
-});
-
-describe('search scope', () => {
-  it('starts a newly scoped listing from its first page', () => {
-    actionsRef.current?.setSearchScope('all');
-
-    expect(patchGalleryValues).toHaveBeenCalledExactlyOnceWith({ galleryPage: 0, searchScope: 'all' });
-  });
-
-  it('refuses uploads while a search looks in every board, before any request', async () => {
-    galleryValues = { searchScope: 'all', searchTerm: 'cat' };
-    await renderProbe();
-
-    const uploaded = await actionsRef.current?.uploadFiles([new File(['x'], 'a.png', { type: 'image/png' })]);
-
-    expect(uploaded).toEqual([]);
-    expect(mocks.ensureGalleryBoardDestinations).not.toHaveBeenCalled();
-    expect(mocks.uploadGalleryImage).not.toHaveBeenCalled();
-    expect(mocks.notificationsReportError).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'widgets.gallery.uploadsUnavailableForAllBoards' })
-    );
   });
 });

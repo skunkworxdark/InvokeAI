@@ -1,5 +1,7 @@
+import type { CanvasStagingSlot } from '@workbench/canvasStagingView';
 import type { Project } from '@workbench/projectContracts';
 
+import { pickAutoSwitch } from '@features/queue/contracts';
 import {
   type CanvasDocumentContractV3,
   type CanvasLayerBasePatch,
@@ -11,6 +13,8 @@ import {
   type CanvasNodeMove,
   type CanvasProjectMutation,
   type CanvasRasterLayerContractV2,
+  type CanvasSnapshotContract,
+  type CanvasSnapshotKind,
   type CanvasStackForests,
   type CanvasStateContractV3,
   type LayerStackKind,
@@ -45,6 +49,7 @@ import { repairSelectedLayerId, selectionAfterAcceptedResult } from '@workbench/
 import { prependProjectEvent } from '@workbench/projectEvents';
 
 import {
+  createEmptyCanvasDocument,
   newestCanvasSchemaVersion,
   normalizeCanvasDocumentContract,
   writableCanvasSchemaVersion,
@@ -53,9 +58,57 @@ import {
   getCanvasStagingCandidateFingerprint,
   getCanvasStagingSlotCount,
   getCanvasStagingSlots,
+  hasPendingCanvasResults,
 } from './canvasStagingView';
 
 export type { CanvasLayerBasePatch, CanvasLayerConfigPatch, CanvasProjectMutation } from '@workbench/canvas-engine/api';
+
+/** Auto-switch after the user picks this slot: the one pick rule, shared with Preview. */
+export const pickStagedSlotAutoSwitch = (slot: CanvasStagingSlot) =>
+  pickAutoSwitch(slot.kind === 'placeholder' ? { id: slot.id, kind: 'live' } : { kind: 'result' });
+
+/** A deliberate pick (never Tab focus); picking the slot already selected still counts. */
+const pickStagedSlot = (project: Project, imageIndex: number): Project => {
+  const slots = getCanvasStagingSlots(project.canvas, project.queue.items);
+  const selectedImageIndex = clampStagedImageIndex(imageIndex, slots.length);
+  const slot = slots[selectedImageIndex];
+  const { stagingArea } = project.canvas;
+  const autoSwitchMode = slot ? pickStagedSlotAutoSwitch(slot).mode : stagingArea.autoSwitchMode;
+
+  return selectedImageIndex === stagingArea.selectedImageIndex && autoSwitchMode === stagingArea.autoSwitchMode
+    ? project
+    : {
+        ...project,
+        canvas: { ...project.canvas, stagingArea: { ...stagingArea, autoSwitchMode, selectedImageIndex } },
+      };
+};
+
+/** Per kind, so a run of discards never pushes out a cleared canvas. */
+export const MAX_CANVAS_SNAPSHOTS = 5;
+
+const snapshotKind = (snapshot: CanvasSnapshotContract): CanvasSnapshotKind => snapshot.kind ?? 'clear-canvas';
+
+const withRestorePoint = (
+  snapshots: readonly CanvasSnapshotContract[],
+  added: CanvasSnapshotContract
+): CanvasSnapshotContract[] => {
+  const all = [...snapshots, added];
+  const kept = new Map<CanvasSnapshotKind, number>();
+  const keep = new Set<CanvasSnapshotContract>();
+  for (let index = all.length - 1; index >= 0; index -= 1) {
+    const kind = snapshotKind(all[index]!);
+    const count = kept.get(kind) ?? 0;
+    if (count < MAX_CANVAS_SNAPSHOTS) {
+      kept.set(kind, count + 1);
+      keep.add(all[index]!);
+    }
+  }
+  return all.filter((snapshot) => keep.has(snapshot));
+};
+
+/** Discard all points are pinned to their document and leave with it; Clear canvas points carry their own. */
+const pointsSurvivingReplacement = (snapshots: readonly CanvasSnapshotContract[]): CanvasSnapshotContract[] =>
+  snapshots.filter((snapshot) => snapshotKind(snapshot) !== 'discard-results');
 
 const CANVAS_PROJECT_MUTATION_TYPES: ReadonlySet<string> = new Set<CanvasProjectMutation['type']>([
   'commitStagedImage',
@@ -67,6 +120,7 @@ const CANVAS_PROJECT_MUTATION_TYPES: ReadonlySet<string> = new Set<CanvasProject
   'cycleStagedImage',
   'deleteCanvasSnapshot',
   'discardAllStagedImages',
+  'restoreStagedImages',
   'discardSelectedStagedImage',
   'mergeCanvasLayersDown',
   'removeCanvasLayers',
@@ -74,6 +128,7 @@ const CANVAS_PROJECT_MUTATION_TYPES: ReadonlySet<string> = new Set<CanvasProject
   'replaceCanvasFontReferences',
   'replaceCanvasDocument',
   'replaceCanvasLayer',
+  'replaceCanvasLayers',
   'resizeCanvasDocument',
   'restoreCanvasSnapshot',
   'saveCanvasSnapshot',
@@ -180,7 +235,6 @@ const setCanvasLayersEnabled = (
 const isHideableNode = (index: CanvasDocumentIndex, node: CanvasNodeContract): boolean =>
   isGroupNode(node) ? isOverlayStack(index.byId.get(node.id)!.stack) : isHideableLayer(node);
 
-/** Bulk display-visibility update; raster-stack nodes have no display axis and are skipped. */
 const setCanvasLayersHidden = (
   document: CanvasDocumentContractV3,
   updates: readonly { id: string; isHidden: boolean }[]
@@ -230,10 +284,6 @@ const setCanvasLayerPositions = (
   );
 };
 
-/**
- * Swaps the leaf `layer.id` names for `layer`. A leaf of another type cannot stay in its forest, so
- * it leaves its group and lands in its new stack at `anchor`, or at the top like a fresh layer.
- */
 const replaceLeaf = (
   projectId: string,
   document: CanvasDocumentContractV3,
@@ -254,11 +304,30 @@ const replaceLeaf = (
   const stacks = removeNodes(document.stacks, new Set([layer.id]));
   return withStacks(
     document,
-    anchor ? insertNodesAtAnchor(stacks, anchor, [layer]) : { ...stacks, [target]: [layer, ...stacks[target]] }
+    anchor ? insertNodesAtAnchor(stacks, anchor, [layer]) : { ...stacks, [target]: [layer, ...(stacks[target] ?? [])] }
   );
 };
 
-/** The stack every leaf of `nodes` belongs to, or `null` when they disagree; an empty group fits any stack. */
+/** Same-id, same-type leaf replacements as one value edit; any invalid entry refuses them all, so replay is atomic. */
+const replaceLeavesInPlace = (
+  document: CanvasDocumentContractV3,
+  replacements: readonly { layerId: string; layer: CanvasLayerContract }[]
+): CanvasDocumentContractV3 => {
+  const ids = new Set(replacements.map(({ layerId }) => layerId));
+  const valid =
+    replacements.length > 0 &&
+    ids.size === replacements.length &&
+    replacements.every(
+      ({ layer, layerId }) => layer.id === layerId && getDocumentLayer(document, layerId)?.type === layer.type
+    );
+  return valid
+    ? mapNodes(
+        document,
+        replacements.map(({ layer, layerId }) => [layerId, () => layer])
+      )
+    : document;
+};
+
 const nodesStack = (nodes: readonly CanvasNodeContract[], fallback: CanvasNodeInsertionAnchor['stack']) => {
   const stacks = new Set(nodes.flatMap((node) => collectSubtreeLeaves(node).map(layerStackOf)));
   return stacks.size === 0 ? fallback : stacks.size === 1 ? [...stacks][0]! : null;
@@ -272,7 +341,6 @@ const isInsertionValid = (projectId: string, insertion: CanvasNodeInsertion): bo
       .flatMap((root) => collectSubtree(root))
       .every((node) => !isGroupNode(node) || node.isHidden === undefined));
 
-/** The subtrees a move detaches, or `null` when its ids are not distinct, present nodes of the anchor's stack. */
 const movedBlock = (index: CanvasDocumentIndex, move: CanvasNodeMove): CanvasNodeEntry[] | null => {
   const outer = outermostNodes(index, move.ids);
   return outer.length === new Set(move.ids).size && outer.every((entry) => entry.stack === move.anchor.stack)
@@ -300,10 +368,7 @@ const applyMovesInSequence = (stacks: CanvasStackForests, moves: readonly Canvas
 const siblingKey = (stack: CanvasNodeInsertionAnchor['stack'], parentId: string | null): string =>
   `${stack}\0${parentId ?? ''}`;
 
-/**
- * Batch rebuilds must match sequential moves. Use the sequential path when anchors name moving nodes or blocks
- * nest, because intermediate forests affect resolution.
- */
+/** Anchors naming moving nodes or nested blocks take the sequential path: intermediate forests affect resolution. */
 const applyMoves = (stacks: CanvasStackForests, moves: readonly CanvasNodeMove[], projectId: string) => {
   if (moves.length === 0) {
     return stacks;
@@ -385,7 +450,7 @@ const applyMoves = (stacks: CanvasStackForests, moves: readonly CanvasNodeMove[]
   };
   const next = { ...removed };
   for (const stack of Object.keys(next) as CanvasNodeInsertionAnchor['stack'][]) {
-    const roots = materialize(lists.get(siblingKey(stack, null)) ?? removed[stack], stack);
+    const roots = materialize(lists.get(siblingKey(stack, null)) ?? removed[stack] ?? [], stack);
     if (roots !== removed[stack]) {
       next[stack] = [...roots];
     }
@@ -526,7 +591,6 @@ const patchNode = (
   return { ...node, ...rest, transform: transform ? { ...node.transform, ...transform } : node.transform };
 };
 
-/** Group configs apply only to raster-stack groups, even from unvalidated dispatchers (previews, replays). */
 const isConfigTargetValid = (
   document: CanvasDocumentContractV3,
   id: string,
@@ -542,6 +606,20 @@ const isConfigTargetValid = (
 const patchLayerConfig = (layer: CanvasNodeContract, config: CanvasLayerConfigPatch): CanvasNodeContract => {
   if (layer.type !== config.layerType) {
     return layer;
+  }
+  if (layer.type === 'vector' && config.layerType === 'vector') {
+    return {
+      ...layer,
+      ...(Object.hasOwn(config, 'paths') ? { paths: config.paths ?? layer.paths } : {}),
+      ...(Object.hasOwn(config, 'guideColor') ? { guideColor: config.guideColor } : {}),
+      ...(Object.hasOwn(config, 'fillEnabled') ? { fillEnabled: config.fillEnabled } : {}),
+      ...(Object.hasOwn(config, 'strokeEnabled') ? { strokeEnabled: config.strokeEnabled } : {}),
+      ...(Object.hasOwn(config, 'fillColor') ? { fillColor: config.fillColor } : {}),
+      ...(config.strokeColor !== undefined ? { strokeColor: config.strokeColor } : {}),
+      ...(config.strokeWidth !== undefined ? { strokeWidth: config.strokeWidth } : {}),
+      ...(Object.hasOwn(config, 'traceTaperEnds') ? { traceTaperEnds: config.traceTaperEnds } : {}),
+      ...(Object.hasOwn(config, 'traceTaper') ? { traceTaper: config.traceTaper } : {}),
+    };
   }
   if (layer.type === 'group' && config.layerType === 'group') {
     return {
@@ -573,7 +651,7 @@ const patchLayerConfig = (layer: CanvasNodeContract, config: CanvasLayerConfigPa
     };
   }
   if (layer.type === 'regional_guidance' && config.layerType === 'regional_guidance') {
-    return {
+    const next = {
       ...layer,
       ...(config.mask ? { mask: { ...layer.mask, ...config.mask } } : {}),
       ...(Object.hasOwn(config, 'positivePrompt') ? { positivePrompt: config.positivePrompt } : {}),
@@ -581,6 +659,15 @@ const patchLayerConfig = (layer: CanvasNodeContract, config: CanvasLayerConfigPa
       ...(Object.hasOwn(config, 'autoNegative') ? { autoNegative: config.autoNegative } : {}),
       ...(Object.hasOwn(config, 'referenceImages') ? { referenceImages: config.referenceImages } : {}),
     };
+    // A cleared role is absent, as on a layer that never had one; the inverse of adding one records `undefined`.
+    if (Object.hasOwn(config, 'layout')) {
+      if (config.layout) {
+        next.layout = config.layout;
+      } else {
+        delete next.layout;
+      }
+    }
+    return next;
   }
   if (layer.type === 'inpaint_mask' && config.layerType === 'inpaint_mask') {
     const next = {
@@ -662,6 +749,27 @@ const clearStagingArea = (stagingArea: CanvasStateContractV3['stagingArea']) => 
   sourceQueueItemId: undefined,
 });
 
+const captureCanvasSnapshot = (
+  canvas: CanvasStateContractV3,
+  point: { id: string; name: string; createdAt: string; kind?: CanvasSnapshotKind; includeStaging?: boolean }
+): CanvasSnapshotContract | null => {
+  const document =
+    point.kind === 'discard-results'
+      ? createEmptyCanvasDocument(canvas.document.width, canvas.document.height)
+      : normalizeCanvasDocumentContract(structuredClone(canvas.document));
+  const { pendingImages } = canvas.stagingArea;
+  return document
+    ? {
+        createdAt: point.createdAt,
+        document,
+        id: point.id,
+        name: point.name,
+        ...(point.kind ? { kind: point.kind } : {}),
+        ...(point.includeStaging && pendingImages.length > 0 ? { stagedImages: structuredClone(pendingImages) } : {}),
+      }
+    : null;
+};
+
 const clampStagedImageIndex = (imageIndex: number, slotCount: number): number =>
   Math.min(Math.max(0, slotCount - 1), Math.max(0, imageIndex));
 
@@ -737,34 +845,12 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
         events: project.events.slice(1),
       };
     }
-    case 'setStagedImageIndex': {
-      const selectedImageIndex = clampStagedImageIndex(
-        mutation.imageIndex,
-        getCanvasStagingSlotCount(project.canvas, project.queue.items)
-      );
-      return selectedImageIndex === project.canvas.stagingArea.selectedImageIndex
-        ? project
-        : {
-            ...project,
-            canvas: {
-              ...project.canvas,
-              stagingArea: { ...project.canvas.stagingArea, selectedImageIndex },
-            },
-          };
-    }
+    case 'setStagedImageIndex':
+      return pickStagedSlot(project, mutation.imageIndex);
     case 'cycleStagedImage': {
       const count = getCanvasStagingSlotCount(project.canvas, project.queue.items);
       const current = project.canvas.stagingArea.selectedImageIndex;
-      const selectedImageIndex = count < 2 ? 0 : (current + mutation.direction + count) % count;
-      return selectedImageIndex === current
-        ? project
-        : {
-            ...project,
-            canvas: {
-              ...project.canvas,
-              stagingArea: { ...project.canvas.stagingArea, selectedImageIndex },
-            },
-          };
+      return pickStagedSlot(project, count < 2 ? 0 : (current + mutation.direction + count) % count);
     }
     case 'discardSelectedStagedImage': {
       const selected = selectedCandidate(project);
@@ -805,6 +891,48 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
           stagingArea: {
             ...canvas.stagingArea,
             isVisible: getCanvasStagingSlotCount(canvas, project.queue.items) > 0,
+          },
+        },
+      };
+    }
+    case 'restoreStagedImages': {
+      const { stagingArea } = project.canvas;
+      if (project.canvas.documentRevision !== mutation.documentRevision || mutation.images.length === 0) {
+        return project;
+      }
+      const restoring = new Set(mutation.images.map(getCanvasStagingCandidateFingerprint));
+      const staged = new Set(stagingArea.pendingImages.map(getCanvasStagingCandidateFingerprint));
+      const known = new Set(mutation.previous.map(getCanvasStagingCandidateFingerprint));
+      const pendingImages = [
+        ...mutation.previous.filter((image) => {
+          const fingerprint = getCanvasStagingCandidateFingerprint(image);
+          return staged.has(fingerprint) || restoring.has(fingerprint);
+        }),
+        ...stagingArea.pendingImages.filter((image) => !known.has(getCanvasStagingCandidateFingerprint(image))),
+      ];
+      if (pendingImages.length === stagingArea.pendingImages.length) {
+        return project;
+      }
+      const canvas = {
+        ...project.canvas,
+        stagingArea: {
+          ...stagingArea,
+          isVisible: true,
+          pendingImageIds: pendingImages.map((image) => image.imageName),
+          pendingImages,
+          sourceQueueItemId: stagingArea.sourceQueueItemId ?? mutation.images[0]!.sourceQueueItemId,
+        },
+      };
+      const firstRestored = getCanvasStagingSlots(canvas, project.queue.items).findIndex(
+        (slot) => slot.kind === 'candidate' && restoring.has(getCanvasStagingCandidateFingerprint(slot.candidate))
+      );
+      return {
+        ...project,
+        canvas: {
+          ...canvas,
+          stagingArea: {
+            ...canvas.stagingArea,
+            selectedImageIndex: firstRestored >= 0 ? firstRestored : canvas.stagingArea.selectedImageIndex,
           },
         },
       };
@@ -857,6 +985,8 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
       return mutation.layer.id === mutation.layerId
         ? updateCanvasDocument(project, (document) => replaceLeaf(project.id, document, mutation.layer))
         : project;
+    case 'replaceCanvasLayers':
+      return updateCanvasDocument(project, (document) => replaceLeavesInPlace(document, mutation.replacements));
     case 'setCanvasLayersEnabled':
       return updateCanvasDocument(project, (document) => setCanvasLayersEnabled(document, mutation.updates));
     case 'setCanvasLayerPositions':
@@ -882,7 +1012,6 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
         if (!applicable) {
           return document;
         }
-        // One value edit for the batch; repeated ids apply their patches in order.
         const patches = new Map<string, (node: CanvasNodeContract) => CanvasNodeContract>();
         for (const { config, id } of mutation.updates) {
           const earlier = patches.get(id);
@@ -921,7 +1050,11 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
       const height = Math.max(1, Math.round(mutation.height));
       const offsetX = mutation.offsetX ?? 0;
       const offsetY = mutation.offsetY ?? 0;
-      return updateCanvasDocument(project, (document) => ({
+      // An offset would land pending results off their pinned rects, so it is refused while any are pending.
+      if ((offsetX !== 0 || offsetY !== 0) && hasPendingCanvasResults(project.canvas, project.queue.items)) {
+        return project;
+      }
+      const resized = updateCanvasDocument(project, (document) => ({
         ...document,
         bbox: clampBbox(
           { ...document.bbox, x: document.bbox.x + offsetX, y: document.bbox.y + offsetY },
@@ -955,6 +1088,12 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
               ),
         width,
       }));
+      return resized === project || (offsetX === 0 && offsetY === 0)
+        ? resized
+        : {
+            ...resized,
+            canvas: { ...resized.canvas, snapshots: pointsSurvivingReplacement(resized.canvas.snapshots) },
+          };
     }
     case 'replaceCanvasDocument': {
       const document = normalizeCanvasDocumentContract(structuredClone(mutation.document));
@@ -963,6 +1102,7 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
             ...project.canvas,
             document: withRepairedSelection(document),
             documentRevision: project.canvas.documentRevision + 1,
+            snapshots: pointsSurvivingReplacement(project.canvas.snapshots),
             stagingArea: clearStagingArea(project.canvas.stagingArea),
           })
         : project;
@@ -977,27 +1117,61 @@ export const applyCanvasProjectMutation = (project: Project, mutation: CanvasPro
         : project;
     }
     case 'saveCanvasSnapshot': {
-      const document = normalizeCanvasDocumentContract(structuredClone(project.canvas.document));
-      return document
+      const snapshot = captureCanvasSnapshot(project.canvas, mutation);
+      return snapshot
         ? setCanvasState(project, {
             ...project.canvas,
-            snapshots: [
-              ...project.canvas.snapshots,
-              { createdAt: mutation.createdAt, document, id: mutation.id, name: mutation.name },
-            ],
+            snapshots: withRestorePoint(project.canvas.snapshots, snapshot),
           })
         : project;
     }
     case 'restoreCanvasSnapshot': {
       const snapshot = project.canvas.snapshots.find((entry) => entry.id === mutation.snapshotId);
-      const document = snapshot ? normalizeCanvasDocumentContract(structuredClone(snapshot.document)) : null;
-      return document
-        ? setCanvasState(project, {
-            ...project.canvas,
-            document: withRepairedSelection(document),
-            documentRevision: project.canvas.documentRevision + 1,
+      if (!snapshot) {
+        return project;
+      }
+      const remaining = project.canvas.snapshots.filter((entry) => entry !== snapshot);
+      if (snapshot.kind === 'discard-results') {
+        // The point records no revision, so dropping it on every document replacement is the only fence.
+        const restaged = applyCanvasProjectMutation(project, {
+          documentRevision: project.canvas.documentRevision,
+          images: snapshot.stagedImages ?? [],
+          previous: snapshot.stagedImages ?? [],
+          type: 'restoreStagedImages',
+        });
+        return restaged === project ? project : { ...restaged, canvas: { ...restaged.canvas, snapshots: remaining } };
+      }
+      const document = normalizeCanvasDocumentContract(structuredClone(snapshot.document));
+      if (!document) {
+        return project;
+      }
+      const kept = mutation.keepCurrentAs
+        ? captureCanvasSnapshot(project.canvas, {
+            ...mutation.keepCurrentAs,
+            includeStaging: true,
+            kind: 'clear-canvas',
           })
-        : project;
+        : null;
+      const stagedImages = snapshot.stagedImages ? structuredClone(snapshot.stagedImages) : [];
+      const cleared = clearStagingArea(project.canvas.stagingArea);
+      return setCanvasState(project, {
+        ...project.canvas,
+        document: withRepairedSelection(document),
+        documentRevision: project.canvas.documentRevision + 1,
+        snapshots: pointsSurvivingReplacement(
+          kept ? withRestorePoint(remaining, kept) : mutation.keepCurrentAs ? remaining : project.canvas.snapshots
+        ),
+        stagingArea:
+          stagedImages.length > 0
+            ? {
+                ...cleared,
+                isVisible: true,
+                pendingImageIds: stagedImages.map((image) => image.imageName),
+                pendingImages: stagedImages,
+                sourceQueueItemId: stagedImages[0]!.sourceQueueItemId,
+              }
+            : cleared,
+      });
     }
     case 'deleteCanvasSnapshot': {
       const snapshots = project.canvas.snapshots.filter((entry) => entry.id !== mutation.snapshotId);

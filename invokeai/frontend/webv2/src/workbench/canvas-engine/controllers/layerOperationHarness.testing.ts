@@ -1,5 +1,5 @@
 import type { CanvasDocumentContractV3 } from '@workbench/canvas-engine/contracts';
-import type { CanvasProjectMutation } from '@workbench/canvas-engine/mutationContracts';
+import type { CanvasEditIntent, CanvasProjectMutation } from '@workbench/canvas-engine/mutationContracts';
 import type { PreparedLayerCacheReplacement } from '@workbench/canvas-engine/render/layerCache';
 import type { RasterBackend } from '@workbench/canvas-engine/render/raster';
 
@@ -12,18 +12,12 @@ import { createInitialWorkbenchState } from '@workbench/workbenchState';
 import { createCanvasMutationContext } from './mutationContext';
 
 export interface LayerOperationHarnessOptions {
-  /** History byte budget; an edit whose entry can never fit is refused. */
   readonly historyBytes?: number;
   readonly gestureActive?: boolean;
-  /** Real canvases for pixel checks in browser tests; the stub backend otherwise. */
+  readonly endStructuralPreview?: () => void;
   readonly backend?: RasterBackend;
 }
 
-/**
- * Layer operations over the real reducer, mutation context, history and layer caches. The mirror is the reducer
- * document; `rasterBytes`, `refuse` and `interleave` let a test starve memory, make the reducer reject a mutation, or
- * break an accepted mutation's postconditions.
- */
 export const createLayerOperationHarness = (
   document: CanvasDocumentContractV3,
   options: LayerOperationHarnessOptions = {}
@@ -37,18 +31,22 @@ export const createLayerOperationHarness = (
   });
   const listeners = new Set<() => void>();
   const dispatched: CanvasProjectMutation[] = [];
+  const committedEdits: CanvasEditIntent[] = [];
+  let editingLocked = false;
+  const lockListeners = new Set<() => void>();
   const installed: PreparedLayerCacheReplacement[] = [];
   const state = {
     gestureActive: options.gestureActive ?? false,
     rasterBytes: Number.POSITIVE_INFINITY,
     refuse: (_mutation: CanvasProjectMutation): boolean => false,
-    /** A mutation applied right after an accepted one, as an interleaved edit would, to fail its postconditions. */
     interleave: (_mutation: CanvasProjectMutation): CanvasProjectMutation | null => null,
   };
   let reserved = 0;
   let nextId = 0;
   const ctx = createCanvasMutationContext({
-    commitEdit: () => undefined,
+    commitEdit: (intent) => {
+      committedEdits.push(intent);
+    },
     createLayerId: () => `new-${(nextId += 1)}`,
     dispatch: (action) => {
       dispatched.push(action);
@@ -65,7 +63,14 @@ export const createLayerOperationHarness = (
       return true;
     },
     editOwner: Symbol('harness'),
-    editingLocked: { get: () => false, subscribe: () => () => undefined },
+    endStructuralPreview: options.endStructuralPreview,
+    editingLocked: {
+      get: () => editingLocked,
+      subscribe: (listener) => {
+        lockListeners.add(listener);
+        return () => lockListeners.delete(listener);
+      },
+    },
     getDocument: () => project.canvas.document,
     getReducerDocument: () => project.canvas.document,
     history,
@@ -103,6 +108,7 @@ export const createLayerOperationHarness = (
   });
   return {
     backend,
+    committedEdits,
     ctx,
     dispatched,
     document: () => project.canvas.document,
@@ -110,6 +116,12 @@ export const createLayerOperationHarness = (
     installed,
     layers,
     reservedBytes: () => reserved,
+    setEditingLocked: (locked: boolean) => {
+      editingLocked = locked;
+      for (const listener of lockListeners) {
+        listener();
+      }
+    },
     state,
   };
 };

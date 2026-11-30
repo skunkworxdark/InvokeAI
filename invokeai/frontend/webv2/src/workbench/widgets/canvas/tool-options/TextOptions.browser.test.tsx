@@ -177,7 +177,7 @@ describe('custom font controls', () => {
         <ChakraProvider value={system}>
           <I18nextProvider i18n={i18n}>
             <QueryClientProvider client={queryClient}>
-              <FontGroup engine={engine} isSurfaceInteractionLocked={false} />
+              <FontGroup engine={engine} />
             </QueryClientProvider>
           </I18nextProvider>
         </ChakraProvider>
@@ -185,11 +185,9 @@ describe('custom font controls', () => {
     });
 
     await expect.element(page.getByRole('slider', { exact: true, name: 'Weight' })).toBeVisible();
-    // The face's own axes own style and weight: no second control for either.
     expect(page.getByRole('combobox', { name: 'Style' }).query()).toBeNull();
     expect(page.getByRole('combobox', { name: 'Weight' }).query()).toBeNull();
     expect(page.getByRole('slider', { exact: true, name: 'Width' }).query()).toBeNull();
-    // A degenerate axis has nothing to edit and never appears.
     expect(page.getByRole('slider', { exact: true, name: 'Flat' }).query()).toBeNull();
     await expect.element(page.getByRole('button', { name: 'Show hidden axes' })).toBeVisible();
 
@@ -218,7 +216,7 @@ describe('custom font controls', () => {
         <ChakraProvider value={system}>
           <I18nextProvider i18n={i18n}>
             <QueryClientProvider client={queryClient}>
-              <FontGroup engine={engine} isSurfaceInteractionLocked={false} />
+              <FontGroup engine={engine} />
             </QueryClientProvider>
           </I18nextProvider>
         </ChakraProvider>
@@ -262,7 +260,7 @@ describe('custom font controls', () => {
         <ChakraProvider value={system}>
           <I18nextProvider i18n={i18n}>
             <QueryClientProvider client={queryClient}>
-              <FontGroup engine={engine} isSurfaceInteractionLocked={false} />
+              <FontGroup engine={engine} />
             </QueryClientProvider>
           </I18nextProvider>
         </ChakraProvider>
@@ -305,7 +303,7 @@ describe('custom font controls', () => {
         <ChakraProvider value={system}>
           <I18nextProvider i18n={i18n}>
             <QueryClientProvider client={queryClient}>
-              <FontGroup engine={engine} isSurfaceInteractionLocked={false} />
+              <FontGroup engine={engine} />
             </QueryClientProvider>
           </I18nextProvider>
         </ChakraProvider>
@@ -363,7 +361,7 @@ describe('custom font controls', () => {
         <ChakraProvider value={system}>
           <I18nextProvider i18n={i18n}>
             <QueryClientProvider client={queryClient}>
-              <FontGroup engine={engine} isSurfaceInteractionLocked={false} />
+              <FontGroup engine={engine} />
             </QueryClientProvider>
           </I18nextProvider>
         </ChakraProvider>

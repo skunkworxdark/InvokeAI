@@ -23,7 +23,7 @@ export const getProgressRailModel = ({
   isConnected: boolean;
   sessionItemIds: readonly number[];
 }): ProgressRailModel => {
-  // Hide frozen progress offline; the server-status widget explains the connection state.
+  // Hide frozen progress offline; the queue button and status chip show the work waiting on the connection.
   if (!isConnected || !hasOpenWork) {
     return HIDDEN;
   }
@@ -72,7 +72,6 @@ export const selectProjectProgressItemIds = (
     }
   }
 
-  // `activeItemIds` arrives sorted, so filtering preserves a stable
-  // left-to-right segment order across frames.
+  // `activeItemIds` arrives sorted, so filtering preserves a stable left-to-right segment order across frames.
   return activeItemIds.filter((itemId) => projectItemIds.has(itemId));
 };

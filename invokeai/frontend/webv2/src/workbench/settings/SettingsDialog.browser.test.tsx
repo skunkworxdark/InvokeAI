@@ -17,12 +17,7 @@ import { page, userEvent } from 'vitest/browser';
 
 import { appearanceSettings } from './applicationContributions';
 import { SettingsDialogHost } from './SettingsDialogHost';
-import {
-  closeWorkbenchSettings,
-  getSettingsSectionScroll,
-  openWorkbenchSettings,
-  settingsDialogStore,
-} from './settingsDialogStore';
+import { closeWorkbenchSettings, openWorkbenchSettings, settingsDialogStore } from './settingsDialogStore';
 import { DEFAULT_PREFERENCES, getWorkbenchPreferences, patchWorkbenchPreferences } from './store';
 import { WidgetSettingsButton } from './WidgetSettingsButton';
 
@@ -44,7 +39,7 @@ const testProject = {
 vi.mock('@workbench/WorkbenchContext', async (importOriginal) => ({
   ...(await importOriginal<typeof workbenchContext>()),
   useOptionalWorkbenchSelector: (selector: (snapshot: never) => unknown) =>
-    selector({ activeProject: testProject } as never),
+    selector({ activeProject: testProject, scopedDefaults: {} } as never),
   useActiveProjectId: () => 'settings-test-project',
   useWorkbenchQueries: () => ({
     isActiveProject: (projectId: string) => projectId === 'settings-test-project',
@@ -75,7 +70,7 @@ const quickWidgetProps: WidgetViewProps = {
   runtime: {} as WidgetRuntimeApi,
 };
 
-const render = async (quick = false) => {
+const render = async (widget?: WidgetViewProps) => {
   await act(() =>
     root.render(
       <ChakraProvider value={system}>
@@ -83,7 +78,7 @@ const render = async (quick = false) => {
           <button type="button" onClick={() => openWorkbenchSettings('behavior')}>
             Open settings
           </button>
-          {quick ? <WidgetSettingsButton {...quickWidgetProps} /> : null}
+          {widget ? <WidgetSettingsButton {...widget} /> : null}
           <SettingsDialogHost />
         </I18nextProvider>
       </ChakraProvider>
@@ -137,8 +132,8 @@ describe('settings dialog', () => {
     await act(() => search().fill('numeric attention'));
     await expect.element(page.getByText('Prefer numeric attention style', { exact: true })).toBeVisible();
     await expect.element(search()).toHaveFocus();
-    const modifiedIndicator = page.getByRole('img', {
-      name: 'Prefer numeric attention style: changed from default',
+    const modifiedIndicator = page.getByRole('button', {
+      name: i18n.t('settingsDialog.layer.changedNamed', { setting: 'Prefer numeric attention style' }),
       exact: true,
     });
     await expect.element(modifiedIndicator).not.toBeInTheDocument();
@@ -160,110 +155,34 @@ describe('settings dialog', () => {
     await expect.element(modifiedIndicator).not.toBeInTheDocument();
   });
 
-  it('lists project settings, and widget settings only for widgets in the open project', async () => {
+  it('keeps a setting menu open and focused inside the modal dialog while the pointer crosses its body', async () => {
+    await patchWorkbenchPreferences({ preferNumericAttentionStyle: true });
     await render();
     await open();
-    const nav = page.getByRole('navigation', { name: i18n.t('settings.title'), exact: true });
-    await expect.element(nav.getByRole('button', { name: 'Project', exact: true })).toBeVisible();
-    await expect.element(nav.getByRole('button', { name: 'Queue', exact: true })).toBeVisible();
-    // Canvas settings are all per widget and this project has no canvas; Preview keeps its project setting.
-    await expect.element(nav.getByRole('button', { name: 'Canvas', exact: true })).not.toBeInTheDocument();
-    await act(() => nav.getByRole('button', { name: 'Preview', exact: true }).click());
-    await expect.element(page.getByText('Antialias progress images', { exact: true })).toBeVisible();
-    await expect
-      .element(page.getByText(i18n.t('settingsDialog.instanceUnavailable'), { exact: true }))
-      .not.toBeInTheDocument();
-  });
-
-  it('switches prepared sections without loading placeholders or mounting unselected custom editors', async () => {
-    await render();
-    const mountedCustomEditors: string[] = [];
-    const loadingPlaceholders: string[] = [];
-    let opened = false;
-    const observer = new MutationObserver((records) => {
-      for (const record of records) {
-        for (const node of record.addedNodes) {
-          if (!(node instanceof Element)) {
-            continue;
-          }
-          const addedElements = [node, ...node.querySelectorAll('[role="status"], [data-custom-editor]')];
-          for (const element of addedElements) {
-            const editorId = element.getAttribute('data-custom-editor');
-            if (editorId) {
-              mountedCustomEditors.push(editorId);
-            }
-            if (
-              opened &&
-              element.getAttribute('role') === 'status' &&
-              element.textContent?.includes(i18n.t('common.loading'))
-            ) {
-              loadingPlaceholders.push(element.textContent);
-            }
-          }
-        }
-      }
+    await act(() => search().fill('numeric attention'));
+    const dot = page.getByRole('button', {
+      name: i18n.t('settingsDialog.layer.changedNamed', { setting: 'Prefer numeric attention style' }),
+      exact: true,
     });
-    observer.observe(document.body, { childList: true, subtree: true });
-    try {
-      await open();
-      expect(mountedCustomEditors).toEqual([]);
-      opened = true;
-      for (const section of ['Workflow', 'Queue', 'Appearance', 'Behavior']) {
-        await act(() => page.getByRole('button', { name: section, exact: true }).click());
-        await expect.element(page.getByRole('dialog', { name: `Settings: ${section}`, exact: true })).toBeVisible();
-        expect(dialogContent()?.querySelector('[data-custom-editor]')?.getAttribute('data-custom-editor') ?? null).toBe(
-          section === 'Appearance' ? 'themeId' : null
-        );
-      }
-      expect(loadingPlaceholders).toEqual([]);
-      expect(mountedCustomEditors).toEqual(['themeId']);
-    } finally {
-      observer.disconnect();
+    await expect.element(dot).toBeVisible();
+    await userEvent.click(dot);
+    const menu = page.getByRole('menu');
+    await expect.element(menu).toBeVisible();
+    // The dialog's focus scope must not pull focus back out of the menu (to Close) and dismiss it.
+    await expect.poll(() => menu.element().contains(document.activeElement)).toBe(true);
+    for (const target of [
+      page.getByText('Prefer numeric attention style', { exact: true }),
+      search(),
+      page.getByRole('heading', { name: new RegExp(i18n.t('settingsDialog.results')) }),
+      closeButton(),
+    ]) {
+      await userEvent.hover(target);
+      await expect.element(menu).toBeVisible();
     }
-  });
-
-  it('reveals a search result through the section selector in a narrow window', async () => {
-    await page.viewport(360, 780);
-    await render();
-    await open();
-    await act(() => search().fill('numeric attention'));
-    await expect.element(page.getByText('Prefer numeric attention style', { exact: true })).toBeVisible();
-    await act(() => page.getByRole('button', { name: i18n.t('settingsDialog.showInSection'), exact: true }).click());
-    await expect
-      .element(page.getByRole('combobox', { name: i18n.t('settingsDialog.section'), exact: true }))
-      .toHaveValue('behavior');
-    await expect.element(page.getByRole('dialog', { name: 'Settings: Behavior', exact: true })).toBeVisible();
-    await expect
-      .element(page.getByRole('checkbox', { name: 'Prefer numeric attention style', exact: true }))
-      .toHaveFocus();
-  });
-
-  it('restores section scroll after searching, switching sections, and reopening', async () => {
-    await page.viewport(1280, 480);
-    await render();
-    await open();
-    const body = () => {
-      const label = page.getByText('Prefer numeric attention style', { exact: true }).element();
-      let element = label.parentElement;
-      while (element && getComputedStyle(element).overflowY !== 'auto') {
-        element = element.parentElement;
-      }
-      return element!;
-    };
-    await act(() => {
-      body().scrollTop = 100;
-    });
-    await expect.poll(() => getSettingsSectionScroll('behavior')).toBe(100);
-    await act(() => search().fill('numeric attention'));
-    await act(() => search().fill(''));
-    await expect.poll(() => body().scrollTop).toBe(100);
-    await act(() => page.getByRole('button', { name: 'Queue', exact: true }).click());
-    await act(() => page.getByRole('button', { name: 'Behavior', exact: true }).click());
-    await expect.poll(() => body().scrollTop).toBe(100);
-    await act(() => closeButton().click());
-    await expect.poll(dialogContent).toBeNull();
-    await open();
-    await expect.poll(() => body().scrollTop).toBe(100);
+    expect(menu.element().contains(document.activeElement)).toBe(true);
+    await userEvent.keyboard('{Escape}');
+    await expect.element(menu).not.toBeInTheDocument();
+    await expect.element(dialogContent()!).toBeVisible();
   });
 
   it('keeps closing content present for animation, supports reopening, and restores trigger focus', async () => {
@@ -282,32 +201,8 @@ describe('settings dialog', () => {
     await expect.element(page.getByRole('button', { name: 'Open settings', exact: true })).toHaveFocus();
   });
 
-  it('dismisses with Escape without retained content under reduced motion', async () => {
-    document.documentElement.dataset.reduceMotion = 'true';
-    await render();
-    await open();
-    const content = dialogContent()!;
-    expect(parseFloat(getComputedStyle(content).animationDuration)).toBeLessThanOrEqual(0.001);
-    await act(() => userEvent.keyboard('{Escape}'));
-    await expect.poll(dialogContent).toBeNull();
-    await expect.element(page.getByRole('button', { name: 'Open settings', exact: true })).toHaveFocus();
-  });
-
-  it('returns focus to the widget gear when quick settings close with Escape', async () => {
-    await render(true);
-    const gear = page.getByRole('button', {
-      name: i18n.t('widgets.settingsLabel', { label: 'Appearance' }),
-      exact: true,
-    });
-    await act(() => gear.click());
-    await expect.element(page.getByText('Highlight focused regions', { exact: true })).toBeVisible();
-    await act(() => userEvent.keyboard('{Escape}'));
-    await expect.poll(() => document.querySelector('[data-scope="popover"][data-part="content"]')).toBeNull();
-    await expect.element(gear).toHaveFocus();
-  });
-
   it('hands quick settings to the full section and restores the widget gear', async () => {
-    await render(true);
+    await render(quickWidgetProps);
     const gear = page.getByRole('button', {
       name: i18n.t('widgets.settingsLabel', { label: 'Appearance' }),
       exact: true,

@@ -31,7 +31,13 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@workbench/WorkbenchContext', () => ({
   useActiveProjectId: () => mocks.project.id,
   useActiveProjectSelector: (selector: (project: Project) => unknown) => selector(mocks.project),
-  useWidgetValuesSelector: () => ({}),
+  useWidgetValuesSelector: (widgetId: string, selector: (values: Record<string, unknown>) => unknown) =>
+    selector(
+      widgetId === 'gallery'
+        ? (Object.values(mocks.project.widgetInstances).find((instance) => instance.typeId === 'gallery')?.state
+            .values ?? {})
+        : {}
+    ),
 }));
 vi.mock('@features/gallery/picker', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -60,9 +66,9 @@ vi.mock('@features/gallery/queries', () => ({
 }));
 vi.mock('@features/generation/react', () => ({ createGenerateFormValuesSelector: () => () => ({}) }));
 vi.mock('@workbench/image-actions', () => ({
-  getGalleryCanvasImportMenuItems: () => [
-    { destination: 'raster', label: 'widgets.canvas.import.raster', value: 'raster' },
-    { destination: 'control', label: 'widgets.canvas.import.control', value: 'control' },
+  GALLERY_CANVAS_IMPORT_DESTINATIONS: [
+    { destination: 'raster', icon: () => null, label: 'widgets.canvas.import.raster' },
+    { destination: 'control', icon: () => null, label: 'widgets.canvas.import.control' },
   ],
   useDeletionConfirmation: () => ({ dialog: null, requestDeletionConfirmation: vi.fn() }),
   useImageActions: () => ({
@@ -95,7 +101,6 @@ const uploadedImage: GalleryImageItem = {
   width: 2,
 };
 
-// A 2x2 PNG: real bytes so the preview <img> renders instead of logging a decode error.
 const PNG_BYTES = Uint8Array.from(
   atob('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNAMDAC+tBv1+4dL7AAAAAElFTkSuQmCC'),
   (char) => char.charCodeAt(0)
@@ -123,7 +128,10 @@ describe('PasteMediaRuntime', () => {
   beforeEach(async () => {
     mocks.canUseAsReferenceImage = true;
     mocks.project = createInitialWorkbenchState().projects[0]!;
-    getProjectWidgetInstance(mocks.project, 'gallery')!.state.values.selectedBoardId = 'board-1';
+    Object.assign(getProjectWidgetInstance(mocks.project, 'gallery')!.state.values, {
+      followSelectedBoard: true,
+      selectedBoardId: 'board-1',
+    });
     applyThemeToRoot(DEFAULT_THEME_ID);
     mocks.sendToCanvas.mockReset().mockResolvedValue(undefined);
     mocks.uploadFiles.mockReset().mockResolvedValue([uploadedImage]);
@@ -165,7 +173,7 @@ describe('PasteMediaRuntime', () => {
     expect(event.defaultPrevented).toBe(true);
     const dialog = page.getByRole('dialog', { name: i18n.t('shell.pasteMedia.title', { count: 1 }) });
     await expect.element(dialog).toBeVisible();
-    await expect.element(page.getByRole('button', { name: /Upload to Gallery/ })).toHaveFocus();
+    await expect.element(page.getByRole('button', { name: /Upload to gallery/ })).toHaveFocus();
     await expect.element(page.getByText('Moodboard')).toBeVisible();
     await expect
       .element(page.getByRole('img', { name: i18n.t('shell.pasteMedia.imagePreview', { index: 1 }) }))
@@ -186,7 +194,7 @@ describe('PasteMediaRuntime', () => {
 
   it('uploads to the gallery without a follow-on action, and uses images as reference images', async () => {
     paste(document.body, [imageFile()]);
-    await page.getByRole('button', { name: /Upload to Gallery/ }).click();
+    await page.getByRole('button', { name: /Upload to gallery/ }).click();
     expect(mocks.uploadFiles).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(pasteDialog().elements()).toHaveLength(0));
     expect(mocks.sendToCanvas).not.toHaveBeenCalled();
@@ -204,7 +212,7 @@ describe('PasteMediaRuntime', () => {
     expect(page.getByRole('button', { name: i18n.t('widgets.canvas.import.raster') }).elements()).toHaveLength(0);
     expect(page.getByRole('button', { name: i18n.t('shell.pasteMedia.reference') }).elements()).toHaveLength(0);
     expect(page.getByText(i18n.t('shell.pasteMedia.videosGalleryOnly')).elements()).toHaveLength(0);
-    await expect.element(page.getByRole('button', { name: /Upload to Gallery/ })).toBeVisible();
+    await expect.element(page.getByRole('button', { name: /Upload to gallery/ })).toBeVisible();
   });
 
   it('uploads to the project board while the gallery shows a date bucket', async () => {
@@ -213,8 +221,7 @@ describe('PasteMediaRuntime', () => {
     values.projectBoardId = 'board-1';
     paste(document.body, [imageFile()]);
 
-    await expect.element(page.getByRole('button', { name: /Upload to Gallery/ })).toHaveAccessibleName(/Moodboard/);
-    // Read by the upload action as the paste is chosen, once it has the listing the board is judged from.
+    await expect.element(page.getByRole('button', { name: /Upload to gallery/ })).toHaveAccessibleName(/Moodboard/);
     const { selectedBoardId } = mocks.uploadOptions!;
     expect(selectedBoardId).toBeTypeOf('function');
     expect((selectedBoardId as () => string)()).toBe('board-1');
@@ -273,13 +280,11 @@ describe('PasteMediaRuntime', () => {
     } finally {
       release();
     }
-    // A non-modal dialog announces no modal presence but still owns pastes from inside it.
     const nameInput = page.getByRole('textbox', { name: 'Name' }).element();
     nameInput.focus();
     expect(paste(nameInput, [imageFile()]).defaultPrevented).toBe(false);
     expect(pasteDialog().elements()).toHaveLength(0);
 
-    // A media-only paste into a field is still media.
     expect(paste(textarea, [imageFile()]).defaultPrevented).toBe(true);
     await expect.element(pasteDialog()).toBeVisible();
     await page.getByRole('button', { name: i18n.t('common.cancel') }).click();
@@ -299,7 +304,6 @@ describe('PasteMediaRuntime', () => {
       expect(isModalPresent()).toBe(false);
     });
 
-    // An unmounted dialog never reaches its closed state, so it cannot animate out; a retained one does, then leaves.
     expect(closingFrames(frames)).not.toHaveLength(0);
     await expect.poll(() => document.querySelector('[role="dialog"][data-state]')).toBeNull();
   });

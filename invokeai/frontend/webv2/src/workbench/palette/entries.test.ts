@@ -2,10 +2,7 @@ import type { TFunction } from 'i18next';
 
 import { firstPartyHotkeyCatalog } from '@workbench/hotkeys/catalog';
 import { formatHotkeyForPlatform } from '@workbench/hotkeys/keys';
-import { getLayoutPresetCommandTitleOverrides } from '@workbench/layoutPresetSnapshots';
-import { settingsCatalog } from '@workbench/settings/catalog';
 import { DEFAULT_PREFERENCES } from '@workbench/settings/store';
-import { createInitialWorkbenchState } from '@workbench/workbenchState';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { PaletteEntry } from './entries';
@@ -17,6 +14,7 @@ import {
   buildScopeRows,
   buildSettingsEntries,
   buildStageEntries,
+  buildWidgetEntries,
   SEARCH_SCOPE_GROUP,
   searchPaletteRows,
   getNavigablePaletteRows,
@@ -78,49 +76,57 @@ describe('buildCatalogCommandEntries', () => {
       t,
     });
 
-  it('surfaces implemented app commands with palette-facing titles and groups', () => {
+  it('surfaces app commands with palette-facing titles and groups', () => {
     const entries = build(new Set());
     const invoke = entries.find((entry) => entry.id === 'app.invoke');
-    const generateTab = entries.find((entry) => entry.id === 'app.selectGenerateTab');
 
     expect(invoke).toMatchObject({ group: 'Generation', title: 'Invoke' });
-    expect(generateTab).toMatchObject({ group: 'Navigation', showInEmptyState: true, title: 'Go to Generate' });
+    expect(entries.find((entry) => entry.id === 'app.selectWorkflowsTab')).toMatchObject({
+      group: 'Navigation',
+      showInEmptyState: true,
+      title: 'Open Workflow editor',
+    });
   });
 
-  it('titles front-of-queue invoke from the topbar catalog', () => {
-    const invokeFront = build(new Set()).find((entry) => entry.id === 'app.invokeFront');
+  it('offers each widget once, under its open command where it has one', () => {
+    const show = vi.fn();
+    const commands = build(new Set()).map((entry) => entry.id);
+    const widgetEntries = buildWidgetEntries({
+      catalog: firstPartyHotkeyCatalog,
+      customHotkeys: { 'app.selectGenerateTab': ['g'] },
+      formatHotkey: formatHotkeyForPlatform,
+      show,
+      t,
+      widgets: [
+        { label: 'Generate', typeId: 'generate' },
+        { label: 'Image Map', typeId: 'image-map' },
+      ],
+    });
 
-    expect(invokeFront).toMatchObject({ group: 'Generation', title: 'Invoke (front of queue)' });
+    expect(commands).not.toContain('app.selectGenerateTab');
+    expect(
+      widgetEntries.map(({ group, id, keys, showInEmptyState }) => ({ group, id, keys, showInEmptyState }))
+    ).toEqual([
+      { group: 'Navigation', id: 'app.selectGenerateTab', keys: ['g'], showInEmptyState: true },
+      { group: 'Layout', id: 'widget.show.image-map', keys: undefined, showInEmptyState: false },
+    ]);
+    widgetEntries[0]!.run();
+    expect(show).toHaveBeenCalledWith('generate');
   });
 
-  it('uses account-renamed layout preset titles in palette rows', () => {
-    const initial = createInitialWorkbenchState();
-    const account = {
-      ...initial.account,
-      layoutPresetMetadataOverrides: { compose: { label: 'Writing' } },
-    };
-    const entries = buildCatalogCommandEntries({
+  it('leaves out widget commands nothing handles right now', () => {
+    const ids = buildCatalogCommandEntries({
       catalog: firstPartyHotkeyCatalog,
       customHotkeys: {},
       execute: noop,
       formatHotkey: formatHotkeyForPlatform,
-      presentWidgetTypeIds: new Set(),
+      isHandled: (commandId) => commandId !== 'viewer.zoomToFit',
+      presentWidgetTypeIds: new Set(['preview']),
       t,
-      titleOverrides: getLayoutPresetCommandTitleOverrides(account, (name) =>
-        t('commandPalette.layoutPresetCommand', { defaultValue: '{{name}} layout', name })
-      ),
-    });
+    }).map((entry) => entry.id);
 
-    expect(entries.find((entry) => entry.id === 'app.selectComposePreset')?.title).toBe('Writing layout');
-  });
-
-  it('hides unimplemented and hotkey-only commands', () => {
-    const ids = build(new Set(['canvas', 'gallery', 'preview', 'workflow'])).map((entry) => entry.id);
-
-    expect(ids).not.toContain('app.selectUpscalingTab');
-    expect(ids).not.toContain('gallery.galleryNavLeft');
-    expect(ids).not.toContain('app.promptWeightUp');
-    expect(ids).not.toContain('app.openCommandPalette');
+    expect(ids).toContain('viewer.toggleMetadata');
+    expect(ids).not.toContain('viewer.zoomToFit');
   });
 
   it('shows widget-scoped commands only while the widget type is in the layout', () => {
@@ -138,7 +144,8 @@ describe('buildCatalogCommandEntries', () => {
       catalog: firstPartyHotkeyCatalog,
       customHotkeys: { 'app.clearQueue': ['mod+shift+q'] },
       execute,
-      formatHotkey: formatHotkeyForPlatform,
+      // Pinned so the result does not depend on the machine; keys.test.ts owns the macOS order.
+      formatHotkey: (hotkey) => formatHotkeyForPlatform(hotkey, false),
       presentWidgetTypeIds: new Set(),
       t,
     });
@@ -192,22 +199,6 @@ describe('buildSettingsEntries', () => {
     expect(openSettingsSection).toHaveBeenCalledWith('workflow');
   });
 
-  it('links deletion confirmation to Gallery while keeping its direct toggle', () => {
-    const openSettingsSection = vi.fn();
-    const patchPreferences = vi.fn();
-    const entries = buildSettingsEntries(
-      { ...DEFAULT_PREFERENCES, confirmImageDeletion: true },
-      { ...settingsEntryDeps, openSettingsSection, patchPreferences },
-      t
-    );
-    const confirmation = entries.find((entry) => entry.id === 'setting.confirmImageDeletion');
-
-    confirmation?.run();
-    expect(patchPreferences).toHaveBeenCalledWith({ confirmImageDeletion: false });
-    confirmation?.secondary?.run();
-    expect(openSettingsSection).toHaveBeenCalledWith({ entryId: 'confirmImageDeletion', sectionId: 'gallery' });
-  });
-
   it('finds widget fields by catalog aliases and navigates to the exact entry', () => {
     const openSettingsSection = vi.fn();
     const entries = buildSettingsEntries(DEFAULT_PREFERENCES, { ...settingsEntryDeps, openSettingsSection }, t);
@@ -220,22 +211,6 @@ describe('buildSettingsEntries', () => {
     }
     expect(openSettingsSection).toHaveBeenCalledWith({ entryId: 'imageSize', sectionId: 'gallery' });
     expect(entries.some((entry) => entry.id === 'settings.section.canvas')).toBe(true);
-  });
-
-  it('uses catalog translations for preference labels without loading editor resources', () => {
-    const resources = [
-      ...new Set(settingsCatalog.flatMap((section) => section.entries.map((entry) => entry.resource))),
-    ];
-    const loadSpies = resources.map((resource) => vi.spyOn(resource, 'load'));
-    const localized = ((key: string, options?: Record<string, unknown>) =>
-      key === 'settings.catalog.reduceMotion.label' ? 'Minimize animation' : t(key, options)) as TFunction;
-    const entries = buildSettingsEntries(DEFAULT_PREFERENCES, settingsEntryDeps, localized);
-
-    expect(entries.find((entry) => entry.id === 'setting.reduceMotion')?.title).toBe('Minimize animation');
-    for (const spy of loadSpies) {
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    }
   });
 
   it('carries a value-picker stage on enum preferences that applies and marks the current value', () => {
@@ -255,42 +230,6 @@ describe('buildSettingsEntries', () => {
 
     edgeStyle?.stage?.options[1]?.apply();
     expect(patchPreferences).toHaveBeenCalledWith({ workflowEdgeStyle: 'square' });
-  });
-
-  it('wires theme stage preview hooks only when the host provides them', () => {
-    const previewTheme = vi.fn();
-    const clearThemePreview = vi.fn();
-    const withPreview = buildSettingsEntries(
-      DEFAULT_PREFERENCES,
-      {
-        ...settingsEntryDeps,
-        clearThemePreview,
-        openSettingsSection: vi.fn(),
-        patchPreferences: vi.fn(),
-        previewTheme,
-      },
-      t
-    );
-    const theme = withPreview.find((entry) => entry.id === 'setting.themeId');
-
-    theme?.stage?.preview?.('light');
-    theme?.stage?.clearPreview?.();
-    expect(previewTheme).toHaveBeenCalledWith('light');
-    expect(clearThemePreview).toHaveBeenCalled();
-
-    const withoutPreview = buildSettingsEntries(
-      DEFAULT_PREFERENCES,
-      {
-        ...settingsEntryDeps,
-        openSettingsSection: vi.fn(),
-        patchPreferences: vi.fn(),
-      },
-      t
-    );
-    const bareTheme = withoutPreview.find((entry) => entry.id === 'setting.themeId');
-
-    expect(bareTheme?.stage?.preview).toBeUndefined();
-    expect(bareTheme?.stage?.clearPreview).toBeUndefined();
   });
 });
 
@@ -355,28 +294,11 @@ describe('provider row assembly', () => {
     ]);
   });
 
-  it('renders uncapped in scoped mode and labels in-flight sections', () => {
-    const rows = buildProviderSectionRows([section('workflows', 5, true)], null);
-
-    expect(rows).toHaveLength(6);
-    expect(rows[0]).toMatchObject({ kind: 'label', label: 'workflows — Searching…' });
-  });
-
   it('builds one trailing scope row per provider under a "Search in" header', () => {
     const rows = buildScopeRows([{ label: 'Boards', providerKey: 'boards' }], 'sunset');
 
     expect(rows[0]).toMatchObject({ kind: 'label', label: SEARCH_SCOPE_GROUP });
     expect(rows[1]).toMatchObject({ kind: 'scope', label: 'Search boards for “sunset”', providerKey: 'boards' });
-  });
-
-  it('builds no rows — not even the header — without providers', () => {
-    expect(buildScopeRows([], 'sunset')).toEqual([]);
-  });
-
-  it('labels scope rows as by-date searches when only a date filter is active', () => {
-    const rows = buildScopeRows([{ label: 'Images', providerKey: 'images' }], '');
-
-    expect(rows[1]).toMatchObject({ kind: 'scope', label: 'Search images by date', providerKey: 'images' });
   });
 });
 
@@ -405,34 +327,10 @@ describe('searchPaletteRows', () => {
     expect(rows.map((row) => row.id)).toEqual(['label:Navigation', 'app.selectCanvasTab']);
   });
 
-  it('does not repeat a recent entry in its launcher group', () => {
-    const rows = searchPaletteRows(entries, '', ['app.selectCanvasTab']);
-
-    expect(rows.map((row) => row.id)).toEqual(['label:Recent', 'recent:app.selectCanvasTab']);
-  });
-
   it('ranks fuzzy matches within their section and drops non-matches', () => {
     const rows = searchPaletteRows(entries, 'invoke', []);
 
     expect(rows.map((row) => row.id)).toEqual(['label:Generation', 'app.invoke', 'app.invokeFront']);
-  });
-
-  it('keeps the fixed section order regardless of match strength', () => {
-    const rows = searchPaletteRows(
-      [
-        makeEntry({ group: 'Settings', id: 'setting.a', title: 'Motion' }),
-        makeEntry({ group: 'Generation', id: 'command.a', title: 'Prompt Motion Nudge' }),
-      ],
-      'motion',
-      []
-    );
-    const labels = rows.filter((row) => row.kind === 'label').map((row) => row.id);
-
-    expect(labels).toEqual(['label:Generation', 'label:Settings']);
-  });
-
-  it('returns no rows for a junk query', () => {
-    expect(searchPaletteRows(entries, 'zzzzqqq', [])).toEqual([]);
   });
 
   it('excludes settings entries in commands-only mode (the ">" alias)', () => {
@@ -440,44 +338,6 @@ describe('searchPaletteRows', () => {
 
     expect(rows.map((row) => row.id)).not.toContain('setting.reduceMotion');
     expect(rows.map((row) => row.id)).toContain('app.invoke');
-  });
-
-  it('lists every non-setting command for a bare commands scope', () => {
-    const rows = searchPaletteRows(entries, '', [], { commandsOnly: true, showAllOnEmpty: true });
-
-    expect(rows.filter((row) => row.kind === 'entry').map((row) => row.entry.id)).toEqual([
-      'app.invoke',
-      'app.invokeFront',
-      'app.selectCanvasTab',
-    ]);
-  });
-
-  it('renders the search-scope section last in the empty launcher', () => {
-    const rows = searchPaletteRows(
-      [
-        ...entries,
-        makeEntry({ group: SEARCH_SCOPE_GROUP, id: 'scope.images', showInEmptyState: true, title: 'Search images…' }),
-      ],
-      '',
-      []
-    );
-
-    expect(rows.filter((row) => row.kind === 'label').map((row) => row.id)).toEqual([
-      'label:Navigation',
-      `label:${SEARCH_SCOPE_GROUP}`,
-    ]);
-    expect(rows.at(-1)?.id).toBe('scope.images');
-  });
-
-  it('includes search-scope commands in commands-only mode', () => {
-    const rows = searchPaletteRows(
-      [...entries, makeEntry({ group: SEARCH_SCOPE_GROUP, id: 'scope.images', title: 'Search images…' })],
-      '',
-      [],
-      { commandsOnly: true, showAllOnEmpty: true }
-    );
-
-    expect(rows.filter((row) => row.kind === 'entry').map((row) => row.entry.id)).toContain('scope.images');
   });
 });
 

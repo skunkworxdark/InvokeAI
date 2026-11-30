@@ -1,7 +1,5 @@
 import type { CanvasDocumentContractV3, LayerStackKind } from '@workbench/canvas-engine/api';
 import type { CanvasEngineHandle } from '@workbench/canvas-operations/react';
-import type { CanvasProjectMutation } from '@workbench/canvasProjectMutations';
-import type { Dispatch } from 'react';
 
 import { getDocumentNode } from '@workbench/canvas-engine/api';
 import { useCallback, useMemo } from 'react';
@@ -26,7 +24,6 @@ export type LayerSurfaceRequest =
 
 interface LayerSurfaceHostProps {
   commands: LayerRowCommands;
-  dispatch: Dispatch<CanvasProjectMutation>;
   document: CanvasDocumentContractV3;
   editingLocked: boolean;
   engine: LayerSurfaceEngine | null;
@@ -34,14 +31,9 @@ interface LayerSurfaceHostProps {
   onClose: () => void;
 }
 
-/**
- * The one menu and one properties popover the whole panel shares. A row asks for a surface by id
- * and anchor; nothing heavier than a button lives in the row. A surface whose node has gone
- * closes itself.
- */
+/** One menu and one popover for the panel; rows hold only buttons, and a surface whose node went closes. */
 export const LayerSurfaceHost = ({
   commands,
-  dispatch,
   document,
   editingLocked,
   engine,
@@ -110,7 +102,7 @@ export const LayerSurfaceHost = ({
   }
   return (
     <>
-      <CanvasLayerContextMenu dispatch={dispatch} engine={engine} target={menuTarget} onClose={handleMenuClose} />
+      <CanvasLayerContextMenu engine={engine} target={menuTarget} onClose={handleMenuClose} />
       {surface?.kind === 'menu' && node?.type === 'group' && engine ? (
         <LayerGroupContextMenu
           key={node.id}

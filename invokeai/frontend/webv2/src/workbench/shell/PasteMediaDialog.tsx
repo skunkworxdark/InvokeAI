@@ -1,5 +1,6 @@
 import type { GalleryImage, GalleryItem, GalleryItemKind } from '@features/gallery/contracts';
 import type { GalleryCanvasImportDestination } from '@workbench/canvas-operations/api';
+import type { LucideIcon } from 'lucide-react';
 
 import { Box, Flex, Image, Portal, SimpleGrid, Stack, Text } from '@chakra-ui/react';
 import {
@@ -21,13 +22,12 @@ import { Button, CloseButton } from '@platform/ui';
 import { Dialog } from '@platform/ui/Dialog';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  getGalleryCanvasImportMenuItems,
+  GALLERY_CANVAS_IMPORT_DESTINATIONS,
   useDeletionConfirmation,
   useImageActions,
   type ImageActions,
 } from '@workbench/image-actions';
-import { getProjectWidgetValues } from '@workbench/widgetState';
-import { useActiveProjectId, useActiveProjectSelector, useWidgetValuesSelector } from '@workbench/WorkbenchContext';
+import { useActiveProjectId, useWidgetValuesSelector } from '@workbench/WorkbenchContext';
 import { FilmIcon, ImagePlusIcon, ImagesIcon } from 'lucide-react';
 import { useCallback, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -40,7 +40,6 @@ type PasteMediaChoice =
   | { kind: 'reference' };
 
 const selectGenerateValues = createGenerateFormValuesSelector();
-const CANVAS_ITEMS = getGalleryCanvasImportMenuItems(true);
 const PREVIEW_LIMIT = 6;
 
 /** Upload and follow-on actions report their own failures. */
@@ -76,10 +75,12 @@ const routePastedFiles = async (
 
 const CanvasDestinationButton = ({
   destination,
+  icon: DestinationIcon,
   label,
   onChoose,
 }: {
   destination: GalleryCanvasImportDestination;
+  icon: LucideIcon;
   label: string;
   onChoose: (destination: GalleryCanvasImportDestination) => void;
 }) => {
@@ -87,15 +88,13 @@ const CanvasDestinationButton = ({
 
   return (
     <Button justifyContent="flex-start" size="lg" variant="outline" onClick={handleClick}>
+      <DestinationIcon />
       {label}
     </Button>
   );
 };
 
-/**
- * Upload pasted media to the current board before forwarding it to canvas/reference actions so assets remain
- * findable.
- */
+/** Uploads pasted media to the current board first so assets stay findable. */
 export const PasteMediaDialog = ({
   isOpen,
   onExitComplete,
@@ -107,12 +106,11 @@ export const PasteMediaDialog = ({
 }) => {
   const { t } = useTranslation();
   const projectId = useActiveProjectId();
-  const galleryValues = useActiveProjectSelector((project) => getProjectWidgetValues(project, 'gallery'));
+  const galleryValues = useWidgetValuesSelector('gallery', (values) => values);
   const generateValues = useWidgetValuesSelector('generate', selectGenerateValues);
-  // The gallery's own boards query (same key, shared cache): the board the
-  // person is looking at may be archived or a date bucket, which the default
-  // listing omits. Folded as the host shows boards, so a board is named here as
-  // the Gallery widget names it.
+  // The gallery's own boards query (same key, shared cache): the board the person is looking at may be archived or a
+  // date bucket, which the default listing omits. Folded as the host shows boards, so a board is named here as the
+  // Gallery widget names it.
   const gallerySettings = getGallerySettings(galleryValues);
   const boards = useHostGalleryBoards(
     useQuery(
@@ -124,12 +122,7 @@ export const PasteMediaDialog = ({
       })
     ).data
   );
-  // Uploads land where generation results do: the auto-add board — never a
-  // date bucket, which cannot hold items. Judged from the listing of every
-  // readable board, observed while this short-lived dialog is open so the
-  // label follows it as it arrives; the upload action ensures the same listing
-  // as the paste is chosen (sharing this read) and reads the getter after, so
-  // an archived or revoked board is decided from a listing, not for want of one.
+  // Uploads land where generation results do: the auto-add board — never a date bucket, which cannot hold items.
   useQuery(galleryBoardsOptions({ includeArchived: true }));
   const queryClient = useQueryClient();
   const getDestinationBoardId = useCallback(
@@ -154,8 +147,8 @@ export const PasteMediaDialog = ({
   const addReferenceImage = actions.useAsReferenceImage;
 
   const [previews, setPreviews] = useState<{ kind: GalleryItemKind; url: string }[]>([]);
-  // Object URLs are created and revoked together per mount, so StrictMode's
-  // simulated remount cannot revoke URLs a live <img> still points at.
+  // Object URLs are created and revoked together per mount, so StrictMode's simulated remount cannot revoke URLs a live
+  // <img> still points at.
   useMountEffect(() => {
     const next = request.files.slice(0, PREVIEW_LIMIT).map((file) => ({
       kind: classifyGalleryUpload(file)?.kind ?? 'image',
@@ -284,10 +277,11 @@ export const PasteMediaDialog = ({
                           {t('shell.pasteMedia.canvasHeading')}
                         </Text>
                         <SimpleGrid aria-labelledby={canvasHeadingId} columns={2} gap="2" role="group">
-                          {CANVAS_ITEMS.map((item) => (
+                          {GALLERY_CANVAS_IMPORT_DESTINATIONS.map((item) => (
                             <CanvasDestinationButton
                               key={item.destination}
                               destination={item.destination}
+                              icon={item.icon}
                               label={t(item.label)}
                               onChoose={chooseCanvas}
                             />

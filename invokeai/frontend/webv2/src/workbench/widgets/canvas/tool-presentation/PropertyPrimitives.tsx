@@ -1,24 +1,58 @@
-import type { ReactNode } from 'react';
+import type { ElementType, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 
 import { Badge, chakra, Flex, Grid, Icon, Stack, Switch, Text } from '@chakra-ui/react';
 import { SegmentedControl } from '@platform/ui/SegmentedControl';
+import { Tooltip } from '@platform/ui/Tooltip';
 import { ChevronDownIcon } from 'lucide-react';
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { setPropertyGroupCollapsed, usePropertyGroupCollapsed } from './propertyGroupStore';
 
 const GROUP_HEADER_HOVER = { color: 'fg' } as const;
 
-/**
- * Use fixed label/trailing columns around a flexible control so sliders and numbers never wrap; blank labels
- * preserve continuation alignment.
- */
-export const PropertyControlRow = ({ children, label }: { children: ReactNode; label?: string }) => (
-  <Grid alignItems="center" columnGap="2" gridTemplateColumns="4.5rem minmax(0, 1fr) auto" minH="control.md" w="full">
-    <Text color="fg.muted" minW="0" title={label} truncate>
+/** A row label with a tooltip only while hovered and truncated, so rows at rest mount no portal. */
+export const PropertyRowLabel = ({ label, labelId }: { label: string; labelId?: string }) => {
+  const [isTipShown, setIsTipShown] = useState(false);
+  const showIfCut = useCallback((event: ReactPointerEvent<HTMLParagraphElement>) => {
+    const element = event.currentTarget;
+    setIsTipShown(element.scrollWidth > element.clientWidth);
+  }, []);
+  const hide = useCallback(() => setIsTipShown(false), []);
+  const text = (
+    <Text color="fg.muted" id={labelId} minW="0" truncate onPointerEnter={showIfCut} onPointerLeave={hide}>
       {label}
     </Text>
+  );
+  return isTipShown ? (
+    <Tooltip content={label} open>
+      {text}
+    </Tooltip>
+  ) : (
+    text
+  );
+};
+
+/** Fixed label and trailing columns around a flexible control, so sliders and numbers never wrap. */
+export const PropertyControlRow = ({
+  children,
+  label,
+  labelId,
+  labelWidth = '4.5rem',
+}: {
+  children: ReactNode;
+  label?: string;
+  labelId?: string;
+  labelWidth?: string;
+}) => (
+  <Grid
+    alignItems="center"
+    columnGap="2"
+    gridTemplateColumns={`${labelWidth} minmax(0, 1fr) auto`}
+    minH="control.md"
+    w="full"
+  >
+    {label ? <PropertyRowLabel label={label} labelId={labelId} /> : <Text color="fg.muted" id={labelId} minW="0" />}
     {children}
   </Grid>
 );
@@ -59,22 +93,20 @@ export const PropertySwitchRow = ({
   );
 };
 
-/**
- * A named group of form rows. A collapsible group renders its label as a
- * disclosure button and remembers the user's choice per group id (an override
- * store; the declared default applies until the user touches it).
- */
+/** A named group of rows; collapsible ones remember the user's override per group id. */
 export const PropertyGroup = ({
   children,
   collapsible,
   id,
   label,
+  hideLabel = false,
 }: {
   children: ReactNode;
   /** Absent means always open with a plain header. */
   collapsible?: 'open' | 'collapsed';
   id: string;
   label: string;
+  hideLabel?: boolean;
 }) => {
   const collapsed = usePropertyGroupCollapsed(id, collapsible === 'collapsed');
   const onToggle = useCallback(() => setPropertyGroupCollapsed(id, !collapsed), [collapsed, id]);
@@ -106,7 +138,7 @@ export const PropertyGroup = ({
           </Text>
         </chakra.button>
       ) : (
-        <Text color="fg.muted" fontWeight="600">
+        <Text color="fg.muted" fontWeight="600" hidden={hideLabel}>
           {label}
         </Text>
       )}
@@ -115,18 +147,20 @@ export const PropertyGroup = ({
   );
 };
 
-/** A labelled choice row rendered as a full-width segmented control (≤5 options). */
+/** A labelled choice row rendered as a full-width segmented control: up to 5 text options, or more as icons. */
 export const PropertySegmentedRow = <Value extends string>({
+  describedBy,
   disabled,
   label,
   onValueChange,
   options,
   value,
 }: {
+  describedBy?: string;
   disabled?: boolean;
   label: string;
   onValueChange: (value: Value) => void;
-  options: readonly { value: Value; label: string }[];
+  options: readonly { value: Value; label: ReactNode; icon?: ElementType; disabled?: boolean }[];
   value: Value;
 }) => {
   const handleChange = useCallback(
@@ -140,6 +174,7 @@ export const PropertySegmentedRow = <Value extends string>({
   return (
     <PropertyControlRow label={label}>
       <SegmentedControl
+        aria-describedby={describedBy}
         ariaLabel={label}
         disabled={disabled}
         gridColumn="2 / -1"

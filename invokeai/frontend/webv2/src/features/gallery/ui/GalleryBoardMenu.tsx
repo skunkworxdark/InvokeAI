@@ -1,12 +1,22 @@
+import type {
+  GalleryMediaUsageCheck,
+  GalleryMediaUsageReport,
+  GalleryMediaUsageSettledCheck,
+} from '@features/gallery/core/mediaUsage';
 import type { GalleryBoard, GalleryBoardAction, GalleryGeneralAccess } from '@features/gallery/core/types';
 
-import { HStack, Icon, Input, Menu, Portal, Stack, Text } from '@chakra-ui/react';
+import { chakra, Checkbox, HStack, Icon, Input, Menu, Portal, Stack, Text } from '@chakra-ui/react';
 import { canOnBoard, isOwnGalleryBoard } from '@features/gallery/core/boardAccess';
-import { GALLERY_AUTO_ADD_FOLLOW } from '@features/gallery/core/settings';
+import { getGalleryBoardLabel } from '@features/gallery/core/boardLabels';
+import { formatGalleryMediaCounts } from '@features/gallery/core/mediaCounts';
+import { galleryBoardMediaUsageQueryOptions } from '@features/gallery/data/queries';
+import { captureAccountScope } from '@platform/state/accountLifecycle';
 import { Button } from '@platform/ui/Button';
 import { Dialog } from '@platform/ui/Dialog';
 import { MenuContent } from '@platform/ui/Menu';
 import { MiddleTruncate } from '@platform/ui/MiddleTruncate';
+import { ScrollableMenuContent } from '@platform/ui/ScrollableMenuContent';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArchiveIcon,
   ChevronRightIcon,
@@ -23,6 +33,8 @@ import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { isManagedGalleryBoard, isMovableGalleryBoard } from './galleryBoardGroups';
+import { GalleryMediaUsagePanel } from './GalleryMediaUsagePanel';
+import { getBoardCounts, getGalleryIntendedDestinationId } from './galleryStateView';
 import { useGalleryWidget } from './GalleryWidgetContext';
 
 export interface GalleryBoardMenuTarget {
@@ -31,14 +43,13 @@ export interface GalleryBoardMenuTarget {
   y: number;
 }
 
-/** Keep the board dropdown open beneath its cursor-anchored actions menu; actions need not select the board. */
+/** Actions need not select the board. */
 export const GalleryBoardMenu = ({
   target,
   onBoardRelocated,
   onClose,
 }: {
   target: GalleryBoardMenuTarget | null;
-  /** A move or an archive was started from the menu: the board's row is leaving its place in the list. */
   onBoardRelocated?: (boardId: string) => void;
   onClose: () => void;
 }) => {
@@ -54,12 +65,9 @@ export const GalleryBoardMenu = ({
   targetRef.current = target;
 
   const board = target?.board ?? null;
-  // Other than an inbox, a real board is managed as far as the server allows the caller.
   const isManagedBoard = board !== null && isManagedGalleryBoard(board, gallery.projectBoardId);
   const can = (action: GalleryBoardAction) => board !== null && isManagedBoard && canOnBoard(board, action);
-  // A dialog stays open only while the board is listed and still allows its action: a refetch after a revocation
-  // or a deletion elsewhere closes it, for good, rather than leaving a change that would only be refused or reopening
-  // it with what was typed when access returns.
+  // Close for good once the board is unlisted or its action revoked, rather than keep a change that would be refused.
   const isStillAllowed = (dialogBoard: GalleryBoard, action: GalleryBoardAction) => {
     const listed = gallery.boards.find((candidate) => candidate.id === dialogBoard.id);
     return Boolean(listed && canOnBoard(listed, action));
@@ -130,26 +138,21 @@ export const GalleryBoardMenu = ({
 
   const handleCancelDelete = useCallback(() => setDeleteTarget(null), []);
 
-  const handleDeleteBoardOnly = useCallback(() => {
-    if (deleteTarget) {
-      void actions.deleteBoard(deleteTarget.id, false);
-    }
+  const handleDelete = useCallback(
+    (includeMedia: boolean) => {
+      if (deleteTarget) {
+        void actions.deleteBoard(deleteTarget.id, includeMedia);
+      }
 
-    setDeleteTarget(null);
-  }, [actions, deleteTarget]);
-
-  const handleDeleteBoardAndImages = useCallback(() => {
-    if (deleteTarget) {
-      void actions.deleteBoard(deleteTarget.id, true);
-    }
-
-    setDeleteTarget(null);
-  }, [actions, deleteTarget]);
+      setDeleteTarget(null);
+    },
+    [actions, deleteTarget]
+  );
 
   return (
     <>
       <Menu.Root
-        key={board ? board.id : 'closed'}
+        key={board ? `menu:${board.id}` : 'menu:closed'}
         lazyMount
         open={target !== null}
         positioning={positioning}
@@ -160,8 +163,7 @@ export const GalleryBoardMenu = ({
           <Menu.Positioner>
             {board && (
               <MenuContent
-                // Focus moves to the items, outside the header's group: the menu itself is described by it, so
-                // whose board it is and what the caller may do is announced as the menu opens.
+                // The header describes the menu, so whose board it is is announced as the menu opens.
                 aria-describedby={hasAccessHeader(board) ? accessHeaderId : undefined}
                 minW="12rem"
               >
@@ -172,9 +174,12 @@ export const GalleryBoardMenu = ({
                     <Menu.Separator />
                   </>
                 )}
-                {board.id === gallery.settings.autoAddBoardId ? (
-                  <BoardAutoAddMenuItem boardId={GALLERY_AUTO_ADD_FOLLOW} label={t('widgets.gallery.stopAutoAdd')} />
-                ) : board.kind !== 'date' && !board.archived && canOnBoard(board, 'add_media') ? (
+                {!gallery.settings.followSelectedBoard && board.id === gallery.settings.autoAddBoardId ? (
+                  <BoardAutoAddMenuItem boardId={null} label={t('widgets.gallery.stopAutoAdd')} />
+                ) : (gallery.settings.followSelectedBoard || board.id !== getGalleryIntendedDestinationId(gallery)) &&
+                  board.kind !== 'date' &&
+                  !board.archived &&
+                  canOnBoard(board, 'add_media') ? (
                   <BoardAutoAddMenuItem boardId={board.id} label={t('widgets.gallery.autoAddToBoard')} />
                 ) : null}
                 <BoardDownloadMenuItem board={board} />
@@ -234,50 +239,240 @@ export const GalleryBoardMenu = ({
           </Dialog.Positioner>
         </Portal>
       </Dialog.Root>
-      <Dialog.Root open={deleteTarget !== null} role="alertdialog" onOpenChange={handleDeleteDialogOpenChange}>
-        <Portal>
-          <Dialog.Backdrop />
-          <Dialog.Positioner>
-            <Dialog.Content>
-              <Dialog.Header>
-                <Dialog.Title>
-                  {t('widgets.gallery.deleteBoardQuestion', { name: deleteTarget?.name ?? '' })}
-                </Dialog.Title>
-              </Dialog.Header>
-              <Dialog.Body>
-                <Stack gap="2">
-                  <Text color="fg.subtle" fontSize="md">
-                    {t('widgets.gallery.deleteBoardDescription')}
-                  </Text>
-                  <Text color="fg.subtle" fontSize="xs">
-                    {t('widgets.gallery.boardItemCounts', {
-                      assets: t('widgets.gallery.assetCount', { count: deleteTarget?.assetCount ?? 0 }),
-                      images: t('widgets.gallery.imageCount', { count: deleteTarget?.imageCount ?? 0 }),
-                      videos: t('widgets.gallery.videoCount', { count: deleteTarget?.videoCount ?? 0 }),
-                    })}
-                  </Text>
-                </Stack>
-              </Dialog.Body>
-              <Dialog.Footer>
-                <Button variant="ghost" onClick={handleCancelDelete}>
-                  {t('common.cancel')}
-                </Button>
-                <Button colorPalette="red" variant="outline" onClick={handleDeleteBoardOnly}>
-                  {t('widgets.gallery.deleteBoardOnly')}
-                </Button>
-                <Button colorPalette="red" onClick={handleDeleteBoardAndImages}>
-                  {t('widgets.gallery.deleteBoardAndMedia')}
-                </Button>
-              </Dialog.Footer>
-            </Dialog.Content>
-          </Dialog.Positioner>
-        </Portal>
-      </Dialog.Root>
+      <BoardDeleteDialog
+        board={deleteTarget}
+        getMediaUsage={actions.getBoardMediaUsage}
+        onCancel={handleCancelDelete}
+        onDelete={handleDelete}
+        onOpenChange={handleDeleteDialogOpenChange}
+      />
     </>
   );
 };
 
-/** Project export includes the document; the separate media-only download retains its video-omission warning. */
+export const BOARD_DELETE_TYPED_CONFIRMATION_MIN_ITEMS = 50;
+
+/** Deleting a board keeps its media by default (moved to Uncategorized); deleting the media too is the opt-in. */
+const BoardDeleteDialog = ({
+  board,
+  getMediaUsage,
+  onCancel,
+  onDelete,
+  onOpenChange,
+}: {
+  board: GalleryBoard | null;
+  getMediaUsage: (boardId: string, signal: AbortSignal) => Promise<GalleryMediaUsageReport>;
+  onCancel: () => void;
+  onDelete: (includeMedia: boolean) => void;
+  onOpenChange: (event: { open: boolean }) => void;
+}) => {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  // Not remounted per opening, which would cut the exit animation; the choices still reset each opening.
+  const [shownBoard, setShownBoard] = useState(board);
+  const [openedBoardId, setOpenedBoardId] = useState(board?.id ?? null);
+  // `hasTyped` stays once set this opening (see `needsTypedName`).
+  const [choices, setChoices] = useState({ hasTyped: false, includeMedia: false, typedName: '' });
+  const [opening, setOpening] = useState(0);
+  if (board !== null && board !== shownBoard) {
+    setShownBoard(board);
+  }
+  if ((board?.id ?? null) !== openedBoardId) {
+    setOpenedBoardId(board?.id ?? null);
+    if (board !== null) {
+      setChoices({ hasTyped: false, includeMedia: false, typedName: '' });
+      setOpening((current) => current + 1);
+    }
+  }
+  const { hasTyped, includeMedia, typedName } = choices;
+  const isOpen = board !== null;
+  const checksUsage = includeMedia && shownBoard !== null;
+  const boardId = shownBoard?.id ?? '';
+  const owner = captureAccountScope();
+  // Each opening's check has its own key; however the dialog closes, Query stops a check still running there.
+  const usageOptions = useMemo(
+    () => galleryBoardMediaUsageQueryOptions({ boardId, load: getMediaUsage, opening: isOpen ? opening : null, owner }),
+    [boardId, getMediaUsage, isOpen, opening, owner]
+  );
+  const { queryKey: usageQueryKey } = usageOptions;
+  const usageQuery = useQuery({ ...usageOptions, enabled: isOpen && checksUsage });
+  const { data: usageReport, isFetching: isCheckingUsage, refetch: refetchUsage, status: usageStatus } = usageQuery;
+  // Kept while unticked and as the dialog closes, so the report and counts do not come and go.
+  const [keptAnswer, setKeptAnswer] = useState<{ check: GalleryMediaUsageSettledCheck; opening: number } | null>(null);
+  const answer: GalleryMediaUsageSettledCheck | null =
+    usageStatus === 'success' && usageReport
+      ? { report: usageReport, status: 'ready' }
+      : usageStatus === 'error'
+        ? { status: 'failed' }
+        : null;
+  const keptCheck = keptAnswer?.opening === opening ? keptAnswer.check : null;
+  if (
+    isOpen &&
+    answer &&
+    (answer.status === 'ready'
+      ? keptCheck?.status !== 'ready' || keptCheck.report !== answer.report
+      : keptCheck?.status !== 'failed')
+  ) {
+    setKeptAnswer({ check: answer, opening });
+  }
+  // Unticking stops a running check too; an answer stays for the opening.
+  const cancelUsageCheck = useCallback(
+    () => void queryClient.cancelQueries({ exact: true, queryKey: usageQueryKey }),
+    [queryClient, usageQueryKey]
+  );
+  const usageCheck = useMemo<GalleryMediaUsageCheck | null>(() => {
+    if (!checksUsage) {
+      return null;
+    }
+
+    return isCheckingUsage || !keptCheck ? { previous: keptCheck ?? undefined, status: 'checking' } : keptCheck;
+  }, [checksUsage, isCheckingUsage, keptCheck]);
+  // A closing dialog's Retry stays disabled: running it would ask on the closed key, which nothing stops.
+  const handleRetryUsage = useCallback(() => {
+    if (isOpen) {
+      void refetchUsage();
+    }
+  }, [isOpen, refetchUsage]);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const mediaHintId = useId();
+  const nameInputId = useId();
+  const boardName = shownBoard ? getGalleryBoardLabel(shownBoard, t) : '';
+  const counts = shownBoard ? getBoardCounts(shownBoard) : null;
+  const itemCount = counts?.items ?? 0;
+  const media = formatGalleryMediaCounts(t, {
+    images: counts?.images ?? 0,
+    uploads: counts?.uploads ?? 0,
+    videos: counts?.videos ?? 0,
+  });
+  // On a shared board only the caller's own items go; an administrator override takes everything.
+  const keptReport = keptCheck?.status === 'ready' ? keptCheck.report : undefined;
+  const deletedCount = keptReport?.checkedCount ?? itemCount;
+  const deletesOwnMedia = deletedCount < itemCount && shownBoard?.access?.adminOverride !== true;
+  const deletesNoMedia = deletesOwnMedia && deletedCount === 0;
+  const deletedMedia =
+    deletedCount === itemCount || !keptReport
+      ? media
+      : t(keptReport.onlyImages ? 'widgets.gallery.imageCount' : 'widgets.gallery.deleteInUse.itemCount', {
+          count: deletedCount,
+        });
+  const includeMediaLabel = deletesNoMedia
+    ? t('widgets.gallery.deleteBoardIncludeOwnMediaNone')
+    : t(deletesOwnMedia ? 'widgets.gallery.deleteBoardIncludeOwnMedia' : 'widgets.gallery.deleteBoardIncludeMedia', {
+        count: deletedCount,
+      });
+  const withMediaDescription = deletesNoMedia
+    ? t('widgets.gallery.deleteBoardWithNoOwnMediaDescription')
+    : t(
+        deletesOwnMedia
+          ? 'widgets.gallery.deleteBoardWithOwnMediaDescription'
+          : 'widgets.gallery.deleteBoardWithMediaDescription',
+        { count: deletedCount, media: deletedMedia }
+      );
+  const deleteLabel =
+    !includeMedia || deletesNoMedia
+      ? t('widgets.gallery.deleteBoard')
+      : t(deletesOwnMedia ? 'widgets.gallery.deleteBoardAndOwnMedia' : 'widgets.gallery.deleteBoardAndMedia', {
+          count: deletedCount,
+        });
+  // Once the user has typed, the requirement stays: an answer arriving mid-typing never takes their text.
+  const needsTypedName = includeMedia && (hasTyped || deletedCount >= BOARD_DELETE_TYPED_CONFIRMATION_MIN_ITEMS);
+  const canDelete = !needsTypedName || typedName.trim() === boardName.trim();
+  const handleIncludeMediaChange = useCallback(
+    (details: { checked: boolean | 'indeterminate' }) => {
+      if (details.checked !== true) {
+        cancelUsageCheck();
+      }
+      setChoices((current) => ({ ...current, includeMedia: details.checked === true }));
+    },
+    [cancelUsageCheck]
+  );
+  const handleTypedNameChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
+    const typed = event.currentTarget.value;
+
+    setChoices((current) => ({ ...current, hasTyped: current.hasTyped || typed !== '', typedName: typed }));
+  }, []);
+  const getInitialFocus = useCallback(() => cancelRef.current, []);
+  const deletesMedia = includeMedia && !deletesNoMedia;
+  const handleConfirm = useCallback(() => onDelete(deletesMedia), [deletesMedia, onDelete]);
+
+  return (
+    // Cancel takes focus, not the checkbox that would delete the media.
+    <Dialog.Root initialFocusEl={getInitialFocus} open={board !== null} role="alertdialog" onOpenChange={onOpenChange}>
+      <Portal>
+        <Dialog.Backdrop />
+        <Dialog.Positioner>
+          <Dialog.Content>
+            <Dialog.Header>
+              <Dialog.Title>{t('widgets.gallery.deleteBoardQuestion', { name: boardName })}</Dialog.Title>
+            </Dialog.Header>
+            <Dialog.Body>
+              <Stack gap="3">
+                <Dialog.Description color="fg" fontSize="md" lineHeight="inherit">
+                  {itemCount === 0
+                    ? t('widgets.gallery.deleteBoardEmptyDescription')
+                    : includeMedia
+                      ? withMediaDescription
+                      : t('widgets.gallery.deleteBoardDescription', { count: itemCount, media })}
+                </Dialog.Description>
+                {itemCount > 0 ? (
+                  <Stack gap="1">
+                    <Checkbox.Root
+                      checked={includeMedia}
+                      colorPalette="red"
+                      size="sm"
+                      onCheckedChange={handleIncludeMediaChange}
+                    >
+                      <Checkbox.HiddenInput aria-describedby={mediaHintId} />
+                      <Checkbox.Control>
+                        <Checkbox.Indicator />
+                      </Checkbox.Control>
+                      <Checkbox.Label fontSize="md">{includeMediaLabel}</Checkbox.Label>
+                    </Checkbox.Root>
+                    <Text color="fg.muted" fontSize="sm" id={mediaHintId} ps="5">
+                      {t('widgets.gallery.deleteBoardIncludeMediaHint')}
+                    </Text>
+                  </Stack>
+                ) : null}
+                {itemCount > 0 && usageCheck ? (
+                  <GalleryMediaUsagePanel
+                    announcement={deletesNoMedia ? withMediaDescription : undefined}
+                    check={usageCheck}
+                    isRetryDisabled={!isOpen}
+                    onRetry={handleRetryUsage}
+                  />
+                ) : null}
+                {needsTypedName ? (
+                  <Stack gap="1">
+                    <chakra.label fontSize="md" htmlFor={nameInputId}>
+                      {t('widgets.gallery.deleteBoardTypeName', { name: boardName })}
+                    </chakra.label>
+                    <Input
+                      autoComplete="off"
+                      id={nameInputId}
+                      spellCheck={false}
+                      value={typedName}
+                      onChange={handleTypedNameChange}
+                    />
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Dialog.Body>
+            <Dialog.Footer>
+              <Button ref={cancelRef} variant="ghost" onClick={onCancel}>
+                {t('common.cancel')}
+              </Button>
+              <Button colorPalette="red" disabled={!canDelete} onClick={handleConfirm}>
+                {deleteLabel}
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Portal>
+    </Dialog.Root>
+  );
+};
+
+/** The separate media-only download keeps its video-omission warning. */
 const BoardExportProjectMenuItem = ({ board }: { board: GalleryBoard }) => {
   const { t } = useTranslation();
   const { actions } = useGalleryWidget();
@@ -300,10 +495,7 @@ const BoardExportProjectMenuItem = ({ board }: { board: GalleryBoard }) => {
 
 const SUBMENU_POSITIONING = { gutter: 2, placement: 'right-start' } as const;
 
-/**
- * Where a board can go: the Library, the open project, then the account's other projects by name — every tier
- * but the one it is in. Nested so the board menu keeps its one-level shape for the common actions.
- */
+/** Nested so the board menu keeps its one-level shape for the common actions. */
 const BoardMoveSubMenu = ({
   board,
   onBoardMoved,
@@ -321,20 +513,17 @@ const BoardMoveSubMenu = ({
     },
     [actions, onBoardMoved]
   );
-  const destinations = useMemo(() => {
+  const projects = useMemo(() => {
     const others = [...projectNames]
       .filter(([id]) => id !== projectId && id !== board.projectId)
       .map(([id, name]) => ({ id, label: name }))
       .sort((left, right) => left.label.localeCompare(right.label));
 
-    return [
-      ...(board.projectId !== null ? [{ id: null, label: t('widgets.gallery.boardGroups.library') }] : []),
-      ...(board.projectId !== projectId ? [{ id: projectId, label: projectName }] : []),
-      ...others,
-    ];
-  }, [board.projectId, projectId, projectName, projectNames, t]);
+    return [...(board.projectId !== projectId ? [{ id: projectId, label: projectName }] : []), ...others];
+  }, [board.projectId, projectId, projectName, projectNames]);
+  const canMoveToLibrary = board.projectId !== null;
 
-  if (destinations.length === 0) {
+  if (!canMoveToLibrary && projects.length === 0) {
     return null;
   }
 
@@ -351,17 +540,31 @@ const BoardMoveSubMenu = ({
       </Menu.TriggerItem>
       <Portal>
         <Menu.Positioner>
-          <MenuContent maxH="18rem" minW="12rem" overflowY="auto">
-            {destinations.map((destination) => (
+          <ScrollableMenuContent minW="12rem">
+            {canMoveToLibrary ? (
               <BoardMoveMenuItem
-                key={destination.id ?? 'library'}
                 boardId={board.id}
-                destinationId={destination.id}
-                label={destination.label}
+                destinationId={null}
+                label={t('widgets.gallery.boardGroups.library')}
                 onMove={handleMove}
               />
-            ))}
-          </MenuContent>
+            ) : null}
+            {canMoveToLibrary && projects.length > 0 ? <Menu.Separator /> : null}
+            {projects.length > 0 ? (
+              <Menu.ItemGroup>
+                <Menu.ItemGroupLabel>{t('widgets.gallery.boardGroups.projects')}</Menu.ItemGroupLabel>
+                {projects.map((destination) => (
+                  <BoardMoveMenuItem
+                    key={destination.id}
+                    boardId={board.id}
+                    destinationId={destination.id}
+                    label={destination.label}
+                    onMove={handleMove}
+                  />
+                ))}
+              </Menu.ItemGroup>
+            ) : null}
+          </ScrollableMenuContent>
         </Menu.Positioner>
       </Portal>
     </Menu.Root>
@@ -391,10 +594,13 @@ const BoardMoveMenuItem = ({
   );
 };
 
-/** Sets the auto-add board; `follow` hands results back to the selected board. */
-const BoardAutoAddMenuItem = ({ boardId, label }: { boardId: string; label: string }) => {
+/** Stops following the selected board; null returns results to the default. */
+const BoardAutoAddMenuItem = ({ boardId, label }: { boardId: string | null; label: string }) => {
   const { actions } = useGalleryWidget();
-  const handleClick = useCallback(() => actions.updateSettings({ autoAddBoardId: boardId }), [actions, boardId]);
+  const handleClick = useCallback(
+    () => actions.updateSettings({ autoAddBoardId: boardId, followSelectedBoard: false }),
+    [actions, boardId]
+  );
 
   return <BoardMenuItem icon={SquareArrowDownIcon} label={label} value="auto-add-board" onClick={handleClick} />;
 };
@@ -407,7 +613,11 @@ const BoardDownloadMenuItem = ({ board }: { board: GalleryBoard }) => {
   return (
     <BoardMenuItem
       icon={DownloadIcon}
-      label={t('widgets.gallery.downloadBoardWithOmission', { count: board.videoCount })}
+      label={
+        board.videoCount > 0
+          ? t('widgets.gallery.downloadBoardWithOmission', { count: board.videoCount })
+          : t('widgets.gallery.downloadBoard')
+      }
       value="download-board"
       onClick={handleClick}
     />
@@ -509,10 +719,7 @@ const BoardMenuItem = ({
   </Menu.Item>
 );
 
-/**
- * Whose board someone else's board is and what the caller may do with it, above its actions: the menu offers only
- * what is allowed, so this says why the rest is missing and whom to ask. Nothing on the caller's own boards.
- */
+/** On someone else's board, says why missing actions are missing and whom to ask. */
 const hasAccessHeader = (board: GalleryBoard) => board.access !== undefined && board.access.role !== 'owner';
 
 const BoardAccessHeader = ({ board, id }: { board: GalleryBoard; id: string }) => {
@@ -541,7 +748,6 @@ const BoardAccessHeader = ({ board, id }: { board: GalleryBoard; id: string }) =
 
 const GENERAL_ACCESS_OPTIONS: readonly GalleryGeneralAccess[] = ['restricted', 'viewer', 'contributor'];
 
-/** Who else may open the board, for its owner and admins: applied at once, and reported. */
 const BoardGeneralAccessSubMenu = ({ board }: { board: GalleryBoard }) => {
   const { t } = useTranslation();
   const { actions } = useGalleryWidget();
@@ -600,7 +806,7 @@ const BoardGeneralAccessSubMenu = ({ board }: { board: GalleryBoard }) => {
   );
 };
 
-/** One choice, named by its label alone and described by its consequence, so each is announced distinctly. */
+/** Named by its label and described by its consequence, so each is announced distinctly. */
 const GeneralAccessOption = ({
   description,
   label,

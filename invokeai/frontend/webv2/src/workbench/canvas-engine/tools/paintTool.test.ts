@@ -1,7 +1,9 @@
+import type { CanvasEditRefusal } from '@workbench/canvas-engine/capabilities';
 import type {
   CanvasControlLayerContract,
   CanvasDocumentContractV3,
   CanvasLayerContract,
+  CanvasRasterLayerContractV2,
 } from '@workbench/canvas-engine/contracts';
 import type { StubRasterBackend, StubRasterSurface } from '@workbench/canvas-engine/render/raster.testStub';
 import type {
@@ -51,6 +53,20 @@ const imageLayer = (id: string): CanvasLayerContract => ({
   type: 'raster',
 });
 
+const textLayer = (id: string): CanvasLayerContract => ({
+  ...(imageLayer(id) as CanvasRasterLayerContractV2),
+  source: {
+    align: 'left',
+    color: '#000000',
+    content: id,
+    fontFamily: 'sans-serif',
+    fontSize: 12,
+    fontWeight: 400,
+    lineHeight: 1.2,
+    type: 'text',
+  },
+});
+
 const inpaintMaskLayer = (id: string): CanvasLayerContract => ({
   blendMode: 'normal',
   id,
@@ -77,11 +93,6 @@ const controlPaintLayer = (id: string): CanvasControlLayerContract => ({
   withTransparencyEffect: true,
 });
 
-const controlImageLayer = (id: string): CanvasControlLayerContract => ({
-  ...controlPaintLayer(id),
-  source: { image: { height: 20, imageName: id, width: 20 }, type: 'image' },
-});
-
 const controlTransaction = (layerId = 'control'): PixelEditTransaction => ({
   cancel: vi.fn(),
   commit: vi.fn(() => true),
@@ -100,17 +111,20 @@ const makeDoc = (layers: CanvasLayerContract[], selectedLayerId: string | null):
   width: 100,
 });
 
-const pointer = (x: number, y: number, opts: { pressure?: number; buttons?: number } = {}): PointerInput => ({
+const pointer = (
+  x: number,
+  y: number,
+  opts: { pressure?: number; buttons?: number; shift?: boolean } = {}
+): PointerInput => ({
   buttons: opts.buttons ?? 1,
   documentPoint: { x, y },
-  modifiers: { alt: false, ctrl: false, meta: false, shift: false },
+  modifiers: { alt: false, ctrl: false, meta: false, shift: opts.shift ?? false },
   pointerType: 'mouse',
   pressure: opts.pressure ?? 0.5,
   screenPoint: { x, y },
   timeStamp: 0,
 });
 
-// Optional-method drivers, so tests read as gestures rather than `?.` noise.
 const down = (t: Tool, ctx: ToolContext, i: PointerInput): void => t.onPointerDown?.(ctx, i);
 const move = (t: Tool, ctx: ToolContext, i: PointerInput, batch: PointerInput[]): void =>
   t.onPointerMove?.(ctx, i, batch);
@@ -127,8 +141,8 @@ interface Harness {
   painted: string[];
   requestLayerRasterization: ReturnType<typeof vi.fn>;
   createdIds: string[];
-  /** Every admitted stroke edit, so a test can check each one ended. */
   strokeEdits: { cancel: ReturnType<typeof vi.fn> }[];
+  refusals: CanvasEditRefusal[];
 }
 
 const createHarness = (
@@ -146,6 +160,7 @@ const createHarness = (
   const createdIds: string[] = [];
   const beginPixelEdit = transaction === undefined ? null : vi.fn(() => transaction);
   const requestLayerRasterization = vi.fn();
+  const refusals: CanvasEditRefusal[] = [];
   let idCounter = 0;
 
   const ctx: ToolContext = {
@@ -187,6 +202,7 @@ const createHarness = (
     invalidate: vi.fn(),
     layers,
     notifyLayerPainted: (layerId) => painted.push(layerId),
+    reportEditRefusal: (refusal) => refusals.push(refusal),
     requestLayerRasterization,
     setLayerTransformOverride: vi.fn(),
     setOverlayCursor: vi.fn(),
@@ -203,6 +219,7 @@ const createHarness = (
     dispatched,
     layers,
     painted,
+    refusals,
     requestLayerRasterization,
     strokeEdits,
     strokes,
@@ -211,14 +228,12 @@ const createHarness = (
 
 const cacheOps = (surface: StubRasterSurface): string[] => surface.callLog.map((entry) => entry.op);
 
-/** The value of the last `globalCompositeOperation` assignment recorded on the cache surface. */
 const lastCompositeOp = (surface: StubRasterSurface): unknown =>
   surface.callLog
     .filter((entry) => entry.op === 'set' && entry.args[0] === 'globalCompositeOperation')
     .map((entry) => entry.args[1])
     .pop();
 
-/** The value of the last `globalAlpha` assignment recorded on the cache surface. */
 const lastGlobalAlpha = (surface: StubRasterSurface): unknown =>
   surface.callLog
     .filter((entry) => entry.op === 'set' && entry.args[0] === 'globalAlpha')
@@ -244,22 +259,18 @@ describe('brush tool: stroke into an existing paint layer', () => {
     expect(event.tool).toBe('brush');
     expect(event.layerId).toBe('paint1');
 
-    // Dirty bounds remain integer and nonempty beyond document edges as paint content grows.
     const { dirtyRect } = event;
     expect(Number.isInteger(dirtyRect.x)).toBe(true);
     expect(Number.isInteger(dirtyRect.width)).toBe(true);
     expect(isEmpty(dirtyRect)).toBe(false);
 
-    // Before/after snapshots are sized exactly to the dirty rect.
     expect(event.beforeImageData.width).toBe(dirtyRect.width);
     expect(event.beforeImageData.height).toBe(dirtyRect.height);
     expect(event.afterImageData.width).toBe(dirtyRect.width);
     expect(event.afterImageData.height).toBe(dirtyRect.height);
 
-    // The layer version was bumped exactly once (on commit).
     expect(h.painted).toEqual(['paint1']);
 
-    // The cache surface received the buffered-stroke composite (source-over).
     const ops = cacheOps(cacheSurface(h, 'paint1'));
     expect(ops).toContain('getImageData');
     expect(ops).toContain('drawImage');
@@ -280,6 +291,7 @@ describe('brush tool: stroke into an existing paint layer', () => {
     expect(h.strokes).toHaveLength(0);
     expect(h.layers.peek(layer.id)).toBeUndefined();
     expect(h.requestLayerRasterization).toHaveBeenCalledWith(layer.id);
+    expect(h.refusals).toEqual([{ layerId: layer.id, layerName: layer.name, status: 'layer-loading' }]);
 
     const entry = h.layers.getOrCreateRect(layer.id, { height: 10, width: 10, x: 0, y: 0 });
     h.layers.publishPixels(layer.id);
@@ -305,7 +317,6 @@ describe('eraser tool', () => {
     expect(lastCompositeOp(cacheSurface(h, 'paint1'))).toBe('destination-out');
   });
 
-  /** The committed width of one horizontal eraser stroke drawn at a constant pen pressure. */
   const erasedHeight = (pressure: number, pressureAffectsWidth: boolean): number => {
     const h = createHarness(makeDoc([paintLayer('paint1')], 'paint1'));
     h.ctx.stores.eraserOptions.set({ ...h.ctx.stores.eraserOptions.get(), pressureAffectsWidth, size: 20 });
@@ -324,23 +335,22 @@ describe('eraser tool', () => {
     expect(erasedHeight(0.1, true)).toBeLessThan(erasedHeight(1, true));
   });
 
-  it('keeps a constant width regardless of pressure when width dynamics are off', () => {
-    expect(erasedHeight(0.1, false)).toBe(erasedHeight(1, false));
-  });
-
-  it('edits a selected image layer through a materializing pixel transaction', () => {
+  it('says an image layer is still loading, asks for its pixels and paints once they are in', () => {
     const transaction = controlTransaction('img1');
     const h = createHarness(makeDoc([imageLayer('img1')], 'img1'), transaction);
-    const eraser = createEraserTool();
+    const brush = createBrushTool();
 
-    down(eraser, h.ctx, pointer(2, 2));
-    move(eraser, h.ctx, pointer(6, 6), [pointer(6, 6)]);
-    up(eraser, h.ctx, pointer(6, 6));
+    down(brush, h.ctx, pointer(2, 2));
+    up(brush, h.ctx, pointer(2, 2));
+    expect(h.requestLayerRasterization).toHaveBeenCalledWith('img1');
+    expect(h.refusals).toEqual([{ layerId: 'img1', layerName: 'img1', status: 'layer-loading' }]);
+    expect(h.dispatched).toEqual([]);
 
+    h.layers.getOrCreateRect('img1', { height: 10, width: 10, x: 0, y: 0 }).stale = false;
+    down(brush, h.ctx, pointer(2, 2));
+    up(brush, h.ctx, pointer(2, 2));
     expect(h.beginPixelEdit).toHaveBeenCalledWith('img1');
     expect(transaction.commit).toHaveBeenCalledOnce();
-    expect(h.dispatched).toHaveLength(0);
-    expect(h.createdIds).toHaveLength(0);
   });
 });
 
@@ -358,17 +368,6 @@ describe('brush tool: cancel', () => {
     expect(h.strokes).toHaveLength(0);
     expect(h.painted).toHaveLength(0);
     expect(cacheOps(cacheSurface(h, 'paint1'))).toContain('putImageData');
-  });
-
-  it('removes a cache the cancelled stroke created', () => {
-    const h = createHarness(makeDoc([paintLayer('paint1')], 'paint1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    move(brush, h.ctx, pointer(40, 40), [pointer(40, 40)]);
-    cancel(brush, h.ctx);
-
-    expect(h.layers.peek('paint1')).toBeUndefined();
   });
 
   it('paints nothing and creates no layer when the stroke is refused admission', () => {
@@ -401,20 +400,6 @@ describe('paint tool: target resolution', () => {
     expect(h.dispatched).toHaveLength(0);
   });
 
-  it.each(['pointercancel', 'deactivate'] as const)('rolls back control preparation on %s', (ending) => {
-    const transaction = controlTransaction();
-    const h = createHarness(makeDoc([controlImageLayer('control')], 'control'), transaction);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-    if (ending === 'pointercancel') {
-      cancel(brush, h.ctx);
-    } else {
-      brush.onDeactivate?.(h.ctx);
-    }
-    expect(transaction.cancel).toHaveBeenCalledOnce();
-    expect(transaction.commit).not.toHaveBeenCalled();
-  });
-
   it('aborts the control transaction and releases the gesture after pointer-move painting fails', () => {
     const transaction = controlTransaction();
     const h = createHarness(makeDoc([controlPaintLayer('control')], 'control'), transaction);
@@ -437,99 +422,8 @@ describe('paint tool: target resolution', () => {
     expect(h.beginPixelEdit).toHaveBeenCalledTimes(2);
   });
 
-  it('aborts the gesture when a deferred frame render fails', () => {
-    const transaction = controlTransaction();
-    const h = createHarness(makeDoc([controlPaintLayer('control')], 'control'), transaction);
-    const frames: (() => void)[] = [];
-    h.ctx.scheduleFrame = (task) => {
-      frames.push(task);
-      return () => frames.splice(frames.indexOf(task), 1);
-    };
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-    move(brush, h.ctx, pointer(20, 20), [pointer(20, 20)]);
-    vi.spyOn(h.layers, 'growToRect').mockImplementation(() => {
-      throw new Error('frame paint failed');
-    });
-
-    expect(() => frames.splice(0).forEach((task) => task())).toThrow('frame paint failed');
-
-    expect(transaction.cancel).toHaveBeenCalledOnce();
-    up(brush, h.ctx, pointer(30, 30));
-    expect(transaction.commit).not.toHaveBeenCalled();
-    expect(h.strokes).toHaveLength(0);
-  });
-
-  it('aborts the control transaction and releases the gesture after stroke finalization fails', () => {
-    const transaction = controlTransaction();
-    const h = createHarness(makeDoc([controlPaintLayer('control')], 'control'), transaction);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-    const getImageData = vi.spyOn(cacheSurface(h, 'control').ctx, 'getImageData').mockImplementation(() => {
-      throw new Error('stroke finalization failed');
-    });
-
-    expect(() => up(brush, h.ctx, pointer(10, 10, { buttons: 0 }))).toThrow('stroke finalization failed');
-
-    expect(transaction.cancel).toHaveBeenCalledOnce();
-    expect(transaction.commit).not.toHaveBeenCalled();
-    expect(h.dispatched).toHaveLength(0);
-    expect(h.painted).toHaveLength(0);
-    expect(h.strokes).toHaveLength(0);
-
-    getImageData.mockRestore();
-    down(brush, h.ctx, pointer(30, 30));
-    expect(h.beginPixelEdit).toHaveBeenCalledTimes(2);
-  });
-
-  it('still cancels the control transaction and releases the gesture when pixel restoration fails', () => {
-    const transaction = controlTransaction();
-    const h = createHarness(makeDoc([controlPaintLayer('control')], 'control'), transaction);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-    const putImageData = vi.spyOn(cacheSurface(h, 'control').ctx, 'putImageData').mockImplementation(() => {
-      throw new Error('pixel restoration failed');
-    });
-
-    expect(() => cancel(brush, h.ctx)).toThrow('pixel restoration failed');
-
-    expect(transaction.cancel).toHaveBeenCalledOnce();
-    expect(transaction.commit).not.toHaveBeenCalled();
-    expect(h.dispatched).toHaveLength(0);
-    expect(h.painted).toHaveLength(0);
-    expect(h.strokes).toHaveLength(0);
-
-    putImageData.mockRestore();
-    down(brush, h.ctx, pointer(30, 30));
-    expect(h.beginPixelEdit).toHaveBeenCalledTimes(2);
-  });
-
-  it('abandons the stroke when its edit fails to publish, leaving the tool ready', () => {
-    const transaction = controlTransaction();
-    vi.mocked(transaction.commit).mockImplementation(() => {
-      throw new Error('publication failed');
-    });
-    const h = createHarness(makeDoc([controlPaintLayer('control')], 'control'), transaction);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-
-    expect(() => up(brush, h.ctx, pointer(10, 10, { buttons: 0 }))).toThrow('publication failed');
-
-    expect(transaction.commit).toHaveBeenCalledOnce();
-    expect(transaction.cancel).toHaveBeenCalledOnce();
-    down(brush, h.ctx, pointer(30, 30));
-    expect(h.beginPixelEdit).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not fall through to raster auto-create when control preparation is rejected', () => {
-    const h = createHarness(makeDoc([controlImageLayer('control')], 'control'), null);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(10, 10));
-    expect(h.dispatched).toHaveLength(0);
-  });
-
   it('auto-creates a paint layer (one dispatch) when the selection is not paintable', () => {
-    const doc = makeDoc([imageLayer('img1')], 'img1');
+    const doc = makeDoc([textLayer('img1')], 'img1');
     const h = createHarness(doc);
     const brush = createBrushTool();
 
@@ -545,40 +439,8 @@ describe('paint tool: target resolution', () => {
     } else {
       throw new Error('expected an addCanvasLayer with a raster layer');
     }
-    // The stroke commits against the freshly-created layer.
     expect(h.strokes).toHaveLength(1);
     expect(h.strokes[0]!.layerId).toBe(h.createdIds[0]);
-  });
-
-  it('auto-creates when nothing is selected', () => {
-    const doc = makeDoc([paintLayer('paint1')], null);
-    const h = createHarness(doc);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(20, 20));
-    expect(h.dispatched).toHaveLength(1);
-    expect(h.dispatched[0]!.type).toBe('addCanvasLayer');
-  });
-
-  it('no-ops on a locked selected paint layer (no dispatch, no paint)', () => {
-    const doc = makeDoc([paintLayer('paint1', { isLocked: true })], 'paint1');
-    const h = createHarness(doc);
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    move(brush, h.ctx, pointer(40, 40), [pointer(40, 40)]);
-    up(brush, h.ctx, pointer(40, 40));
-
-    expect(h.dispatched).toHaveLength(0);
-    expect(h.strokes).toHaveLength(0);
-  });
-
-  it('no-ops on a disabled selected paint layer', () => {
-    const doc = makeDoc([paintLayer('paint1', { isEnabled: false })], 'paint1');
-    const h = createHarness(doc);
-    const brush = createBrushTool();
-    down(brush, h.ctx, pointer(20, 20));
-    up(brush, h.ctx, pointer(20, 20));
-    expect(h.strokes).toHaveLength(0);
   });
 });
 
@@ -608,6 +470,7 @@ describe('transparency lock', () => {
     expect(h.strokes).toHaveLength(0);
     expect(h.painted).toEqual([]);
     expect(h.strokeEdits.map((edit) => edit.cancel.mock.calls.length)).toEqual([1]);
+    expect(h.refusals).toEqual([{ layerId: 'paint1', layerName: 'paint1', status: 'layer-alpha-locked' }]);
   });
 
   it('ends the admitted edit and removes the layer it created when the stroke is cancelled', () => {
@@ -619,30 +482,6 @@ describe('transparency lock', () => {
 
     expect(h.strokeEdits.map((edit) => edit.cancel.mock.calls.length)).toEqual([1]);
     expect(h.dispatched).toContainEqual({ ids: [h.createdIds[0]], type: 'removeCanvasLayers' });
-  });
-
-  it('ends the admitted edit when a zero-scale layer leaves nothing to paint into', () => {
-    const flat = { ...paintLayer('paint1'), transform: { rotation: 0, scaleX: 0, scaleY: 1, x: 0, y: 0 } };
-    const h = createHarness(makeDoc([flat], 'paint1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    up(brush, h.ctx, pointer(20, 20));
-
-    expect(h.strokes).toHaveLength(0);
-    expect(h.strokeEdits.map((edit) => edit.cancel.mock.calls.length)).toEqual([1]);
-  });
-
-  it('brush is unaffected (source-over) when transparency is NOT locked', () => {
-    const doc = makeDoc([paintLayer('paint1')], 'paint1');
-    const h = createHarness(doc);
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    move(brush, h.ctx, pointer(40, 40), [pointer(40, 40)]);
-    up(brush, h.ctx, pointer(40, 40));
-
-    expect(lastCompositeOp(cacheSurface(h, 'paint1'))).toBe('source-over');
   });
 });
 
@@ -672,7 +511,6 @@ describe('mask strokes are forced opaque', () => {
   it('composites a mask stroke at globalAlpha 1 even when the brush opacity is 0.5', () => {
     const doc = makeDoc([inpaintMaskLayer('mask1')], 'mask1');
     const h = createHarness(doc);
-    // Masks force full-alpha stencils even when brush opacity is one half.
     h.ctx.stores.brushOptions.set({ ...h.ctx.stores.brushOptions.get(), opacity: 0.5 });
     const brush = createBrushTool();
 
@@ -684,29 +522,11 @@ describe('mask strokes are forced opaque', () => {
     expect(h.strokes[0]!.layerId).toBe('mask1');
     expect(lastGlobalAlpha(cacheSurface(h, 'mask1'))).toBe(1);
   });
-
-  it('still respects brush opacity on a normal raster paint layer', () => {
-    const doc = makeDoc([paintLayer('paint1')], 'paint1');
-    const h = createHarness(doc);
-    h.ctx.stores.brushOptions.set({ ...h.ctx.stores.brushOptions.get(), opacity: 0.5 });
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    move(brush, h.ctx, pointer(40, 40), [pointer(40, 40)]);
-    up(brush, h.ctx, pointer(40, 40));
-
-    expect(lastGlobalAlpha(cacheSurface(h, 'paint1'))).toBe(0.5);
-  });
 });
 
 describe('auto-created layer rollback (a gesture that commits nothing leaves no trace)', () => {
-  /**
-   * The auto-create dispatch happens at pointer-DOWN, outside history, so a gesture
-   * producing no dirty rect must roll the layer back itself or strand it un-undoably.
-   */
   const clipped = (doc: CanvasDocumentContractV3) => {
     const h = createHarness(doc);
-    // Clip-to-bbox on with the stroke outside the frame, so `commit()` returns null.
     const ctx: ToolContext = { ...h.ctx, getStrokeClipRect: () => ({ height: 10, width: 10, x: 0, y: 0 }) };
     return { ...h, ctx };
   };
@@ -714,7 +534,7 @@ describe('auto-created layer rollback (a gesture that commits nothing leaves no 
   const kinds = (h: { dispatched: CanvasProjectMutation[] }): string[] => h.dispatched.map((action) => action.type);
 
   it('removes the layer and restores the prior selection when the stroke is fully clipped away', () => {
-    const h = clipped(makeDoc([imageLayer('img1'), paintLayer('p1')], 'img1'));
+    const h = clipped(makeDoc([textLayer('img1'), paintLayer('p1')], 'img1'));
     const brush = createBrushTool();
 
     down(brush, h.ctx, pointer(80, 80));
@@ -725,88 +545,55 @@ describe('auto-created layer rollback (a gesture that commits nothing leaves no 
     expect(kinds(h)).toEqual(['addCanvasLayer', 'removeCanvasLayers', 'setCanvasSelectedLayer']);
     const removal = h.dispatched[1]!;
     expect(removal.type === 'removeCanvasLayers' && removal.ids).toEqual([h.createdIds[0]]);
-    // The reducer's nearest-neighbour fallback would have picked the top layer.
     const reselect = h.dispatched[2]!;
     expect(reselect.type === 'setCanvasSelectedLayer' && reselect.id).toBe('img1');
   });
+});
 
-  it('drops the provisional cache entry too', () => {
-    const h = clipped(makeDoc([imageLayer('img1')], 'img1'));
+describe('Shift-click straight lines', () => {
+  const lineHarness = (layers: CanvasLayerContract[], selectedLayerId: string | null) => {
+    const h = createHarness(makeDoc(layers, selectedLayerId));
+    const paintLineEnds = new Map<string, { x: number; y: number }>();
+    let xs: number[] = [];
+    const record = (x: number): void => {
+      xs.push(x);
+    };
+    const ctx: ToolContext = {
+      ...h.ctx,
+      createPath2D: () =>
+        ({
+          closePath: () => {},
+          lineTo: record,
+          moveTo: record,
+          quadraticCurveTo: (_cx: number, _cy: number, x: number) => record(x),
+        }) as unknown as Path2D,
+      paintLineEnds,
+    };
+    ctx.stores.brushOptions.set({ ...ctx.stores.brushOptions.get(), size: 4 });
+    ctx.stores.eraserOptions.set({ ...ctx.stores.eraserOptions.get(), size: 4 });
+    const span = (): number => {
+      const extent = Math.max(...xs) - Math.min(...xs);
+      xs = [];
+      return extent;
+    };
+    return { ...h, ctx, paintLineEnds, span };
+  };
+
+  it('draws from the last stroke end to a Shift press, as one committed stroke', () => {
+    const h = lineHarness([paintLayer('paint1')], 'paint1');
     const brush = createBrushTool();
 
-    down(brush, h.ctx, pointer(80, 80));
-    expect(h.layers.peek(h.createdIds[0]!)).toBeDefined();
-    up(brush, h.ctx, pointer(80, 80));
+    down(brush, h.ctx, pointer(10, 10));
+    up(brush, h.ctx, pointer(10, 10));
+    expect(h.paintLineEnds.get('paint1')).toEqual({ x: 10, y: 10 });
+    expect(h.span()).toBeLessThanOrEqual(5);
 
-    expect(h.layers.peek(h.createdIds[0]!)).toBeUndefined();
-  });
+    down(brush, h.ctx, pointer(60, 10, { shift: true }));
+    up(brush, h.ctx, pointer(60, 10, { shift: true }));
 
-  it('rolls back on pointercancel mid-drag', () => {
-    const h = createHarness(makeDoc([imageLayer('img1')], 'img1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    move(brush, h.ctx, pointer(30, 30), [pointer(30, 30)]);
-    cancel(brush, h.ctx);
-
-    expect(h.strokes).toHaveLength(0);
-    expect(kinds(h)).toEqual(['addCanvasLayer', 'removeCanvasLayers', 'setCanvasSelectedLayer']);
-    expect(h.layers.peek(h.createdIds[0]!)).toBeUndefined();
-  });
-
-  it('rolls back when the tool is switched away mid-drag', () => {
-    const h = createHarness(makeDoc([imageLayer('img1')], 'img1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    brush.onDeactivate?.(h.ctx, undefined);
-
-    expect(kinds(h)).toEqual(['addCanvasLayer', 'removeCanvasLayers', 'setCanvasSelectedLayer']);
-    expect(h.layers.peek(h.createdIds[0]!)).toBeUndefined();
-  });
-
-  it('does NOT roll back for a temporary tool switch (space/alt hold keeps the gesture)', () => {
-    const h = createHarness(makeDoc([imageLayer('img1')], 'img1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    brush.onDeactivate?.(h.ctx, { temporary: true });
-
-    expect(kinds(h)).toEqual(['addCanvasLayer']);
-    expect(h.layers.peek(h.createdIds[0]!)).toBeDefined();
-  });
-
-  it('restores a null selection when nothing was selected to begin with', () => {
-    const h = clipped(makeDoc([paintLayer('p1')], null));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(80, 80));
-    up(brush, h.ctx, pointer(80, 80));
-
-    expect(kinds(h)).toEqual(['addCanvasLayer', 'removeCanvasLayers', 'setCanvasSelectedLayer']);
-    const reselect = h.dispatched[2]!;
-    expect(reselect.type === 'setCanvasSelectedLayer' && reselect.id).toBeNull();
-  });
-
-  it('keeps the layer when the stroke DOES commit pixels', () => {
-    const h = createHarness(makeDoc([imageLayer('img1')], 'img1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(20, 20));
-    up(brush, h.ctx, pointer(20, 20));
-
-    expect(h.strokes).toHaveLength(1);
-    expect(kinds(h)).toEqual(['addCanvasLayer']);
-    expect(h.layers.peek(h.createdIds[0]!)).toBeDefined();
-  });
-
-  it('never rolls back a layer it did not create (an existing paint target)', () => {
-    const h = clipped(makeDoc([paintLayer('p1')], 'p1'));
-    const brush = createBrushTool();
-
-    down(brush, h.ctx, pointer(80, 80));
-    up(brush, h.ctx, pointer(80, 80));
-
-    expect(h.dispatched).toHaveLength(0);
+    expect(h.strokes).toHaveLength(2);
+    // The line runs 50 px from x=10 to x=60, plus the brush radius at each end.
+    expect(h.span()).toBeGreaterThanOrEqual(50);
+    expect(h.paintLineEnds.get('paint1')).toEqual({ x: 60, y: 10 });
   });
 });

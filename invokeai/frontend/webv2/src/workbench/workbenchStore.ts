@@ -8,6 +8,7 @@ import {
   type GalleryImage,
   type GeneratedImageContract,
 } from '@features/gallery/contracts';
+import { getGalleryBoardDestinationIds } from '@features/gallery/queries';
 import { recordLogEvent } from '@platform/logging/logger';
 import { flushWorkbenchDrafts } from '@platform/react/draftRegistry';
 import { createExternalStore } from '@platform/state/externalStore';
@@ -23,6 +24,7 @@ import { getLayoutPresetArrangement, resolveSavedLayoutPreset } from './layoutPr
 import { getLayoutWidgetTypeIds } from './layoutWidgetSet';
 import { createBlankWorkflowDocument, findProjectWorkflow } from './projectWorkflows';
 import { getWorkbenchPreferences } from './settings/store';
+import { createWidgetRecovery, type WidgetRecoveryStore } from './widget-frame/widgetRecoveryStore';
 import { areWidgetsLoaded } from './widgetRegistry';
 import { getProjectWidgetValues } from './widgetState';
 import {
@@ -95,7 +97,10 @@ const createCommands = (
     account: {
       updateProjectPreferences: command(
         'setActiveProjectSettings',
-        (settings: ActionPayload<'setActiveProjectSettings'>['settings']) => ({ settings })
+        (settings: ActionPayload<'setActiveProjectSettings'>['settings'], projectId?: string) => ({
+          settings,
+          ...(projectId ? { projectId } : {}),
+        })
       ),
     },
     canvas: {
@@ -128,9 +133,13 @@ const createCommands = (
           itemKeys,
         })
       ),
-      removeItems: command('removeGalleryItems', (itemKeys: ActionPayload<'removeGalleryItems'>['itemKeys']) => ({
-        itemKeys,
-      })),
+      removeItems: command(
+        'removeGalleryItems',
+        (
+          itemKeys: ActionPayload<'removeGalleryItems'>['itemKeys'],
+          options?: Pick<ActionPayload<'removeGalleryItems'>, 'keepComparisonForSuccessor' | 'projectId'>
+        ) => ({ itemKeys, ...options })
+      ),
       reconcileDeletedBoardOutcome: command(
         'reconcileDeletedGalleryBoard',
         (outcome: ActionPayload<'reconcileDeletedGalleryBoard'>['outcome']) => ({ outcome })
@@ -147,6 +156,14 @@ const createCommands = (
           preserveNavigationQuery,
           projectId,
           selectionPage,
+        })
+      ),
+      selectItemInItsBoard: command(
+        'selectGalleryItem',
+        (item: ActionPayload<'selectGalleryItem'>['item'], projectId?: string) => ({
+          item,
+          navigateItemBoard: true,
+          projectId,
         })
       ),
       setCompareItem: command(
@@ -190,7 +207,6 @@ const createCommands = (
           selectionPage,
           type: 'selectGalleryItem',
         }),
-      /** Select an image found outside the Gallery; Preview navigates within the image's own board. */
       selectImageInItsBoard: (image: GeneratedImageContract & Partial<GalleryImage>, projectId?: string): void =>
         dispatch({
           item: legacyGeneratedImageToGalleryItem(image),
@@ -273,6 +289,10 @@ const createCommands = (
         'removePromptFromHistory',
         (prompt: ActionPayload<'removePromptFromHistory'>['prompt'], projectId?: string) => ({ projectId, prompt })
       ),
+      restorePromptHistory: command(
+        'restorePromptHistory',
+        (items: ActionPayload<'restorePromptHistory'>['items'], projectId: string) => ({ items, projectId })
+      ),
       setBatchCount: command('setGenerateBatchCount', (batchCount: number, projectId?: string) => ({
         batchCount,
         projectId,
@@ -292,8 +312,18 @@ const createCommands = (
       setSource: command('setInvocationSource', (sourceId: ActionPayload<'setInvocationSource'>['sourceId']) => ({
         sourceId,
       })),
-      submitCanvas: command('submitCanvasInvocationSnapshot'),
-      submitModelOnlyUpscale: command('submitModelOnlyUpscale'),
+      submitCanvas: (payload: Omit<ActionPayload<'submitCanvasInvocationSnapshot'>, 'runtime'>) =>
+        dispatch({
+          ...payload,
+          runtime: { boardDestinationIds: getGalleryBoardDestinationIds() },
+          type: 'submitCanvasInvocationSnapshot',
+        }),
+      submitModelOnlyUpscale: (payload: Omit<ActionPayload<'submitModelOnlyUpscale'>, 'runtime'>) =>
+        dispatch({
+          ...payload,
+          runtime: { boardDestinationIds: getGalleryBoardDestinationIds() },
+          type: 'submitModelOnlyUpscale',
+        }),
       submitResolved: command('submitResolvedInvocationSnapshot'),
       toggleDestinationLock: command('toggleDestinationLock'),
       toggleRoutingLock: command('toggleRoutingLock'),
@@ -302,10 +332,7 @@ const createCommands = (
     layout: {
       activatePreset: (presetId: ActionPayload<'applyPreset'>['presetId']) =>
         layoutPresetActivator.activate(resolveSavedLayoutPreset(getState().account, presetId)),
-      /**
-       * Drop an activation still waiting on its widgets, leaving the active preset as it is. Choosing the active preset
-       * while another is pending means "stay", not the active preset's revert.
-       */
+      /** Choosing the active preset while another is pending means "stay", not a revert. */
       cancelPresetActivation: (): void => layoutPresetActivator.invalidate(),
       applyPreset: command('applyPreset', (presetId: ActionPayload<'applyPreset'>['presetId']) => ({ presetId })),
       createPreset: command(
@@ -353,15 +380,17 @@ const createCommands = (
         })
       ),
       reset: command('resetActiveLayout'),
-      /** Discards the named preset's unsaved arrangement in the active project. */
+      undo: command('undoProjectChange', (projectId?: string, throughEntryId?: string) => ({
+        ...(projectId === undefined ? {} : { projectId }),
+        ...(throughEntryId === undefined ? {} : { throughEntryId }),
+      })),
+      redo: command('redoProjectChange', (projectId?: string) => (projectId === undefined ? {} : { projectId })),
       revertPreset: command('revertLayoutPreset', (presetId: ActionPayload<'revertLayoutPreset'>['presetId']) => ({
         presetId,
       })),
-      /** Writes the preset's arrangement (live when active, else this project's working copy) back onto it. */
       savePreset: command('saveLayoutPreset', (presetId: ActionPayload<'saveLayoutPreset'>['presetId']) => ({
         presetId,
       })),
-      /** Drops saved arrangement, identity, and route edits from a built-in preset. */
       restorePresetDefault: command(
         'restoreLayoutPresetDefault',
         (presetId: ActionPayload<'restoreLayoutPresetDefault'>['presetId']) => ({ presetId })
@@ -384,15 +413,21 @@ const createCommands = (
     notifications: {
       add: command('recordNotice'),
       clear: command('clearNotifications'),
+      dismiss: command('dismissNotification', (notificationId: string) => ({ notificationId })),
+      withdrawRetry: command('withdrawNotificationRetry', (itemIds: readonly number[]) => ({ itemIds })),
       markAllRead: command('markAllNotificationsRead'),
+      markRead: command('markNotificationsRead', (notificationIds: readonly string[]) => ({ notificationIds })),
+      restore: command(
+        'restoreNotifications',
+        (notifications: ActionPayload<'restoreNotifications'>['notifications']) => ({ notifications })
+      ),
       recordWidgetFailure: command(
         'recordWidgetFailure',
         (failure: ActionPayload<'recordWidgetFailure'>['failure']) => ({ failure })
       ),
       reportError: command('recordError'),
     },
-    // Commands that change the active or open projects first commit drafts still held by mounted editors, so an edit
-    // made while a caller awaited (hydration, a close flush) lands on the project it was typed in.
+    // Commit mounted editors' drafts first, so an edit made while a caller awaited lands on its project.
     projects: {
       /** With `unchangedFrom`, closes only while the project, drafts included, is still exactly that version. */
       close: (projectId: string, unchangedFrom?: Project): ProjectCommandResult => {
@@ -454,17 +489,17 @@ const createCommands = (
         (projectId: string | undefined, queueItemId: string, notice?: ActionPayload<'cancelQueueItem'>['notice']) => ({
           projectId,
           queueItemId,
-          ...(notice ? { notice } : {}),
+          ...(notice !== undefined ? { notice } : {}),
         })
       ),
-      cancelAll: command('cancelAllQueueItems', (projectId?: string) => ({ projectId })),
-      cancelAllExceptCurrent: command(
-        'cancelAllQueueItemsExceptCurrent',
-        (projectId?: string, currentQueueItemId?: string | null) => ({ currentQueueItemId, projectId })
+      cancelUnsubmitted: command('cancelUnsubmittedQueueItems', (projectId?: string) =>
+        projectId === undefined ? {} : { projectId }
       ),
       clearCompleted: command('clearCompletedQueueItems'),
       markBackendCancelled: command('markQueueItemBackendCancelled'),
       markBackendSubmitted: command('markQueueItemBackendSubmitted'),
+      noteFirstProgressFrame: command('noteQueueItemFirstProgressFrame'),
+      recordSubmissionRetry: command('recordQueueItemSubmissionRetry'),
       setCancellationPending: command('setQueueItemCancellationPending'),
       setLocalRecoveryState: command('setQueueItemLocalRecoveryState'),
       routePartialResults: command('routeQueueItemPartialResults'),
@@ -489,6 +524,10 @@ const createCommands = (
       raiseFloating: command('raiseFloatingWidget', (instanceId: string) => ({ instanceId })),
       move: command('moveWidgetInstance'),
       open: command('openRegionWidget'),
+      clearInstanceValues: command(
+        'clearWidgetInstanceValues',
+        (instanceId: string, keys: readonly string[], projectId?: string) => ({ instanceId, keys, projectId })
+      ),
       patchInstanceValues: command(
         'patchWidgetInstanceValues',
         (instanceId: string, values: Record<string, unknown>, projectId?: string) => ({
@@ -545,7 +584,6 @@ const createCommands = (
       toggle: command('toggleRegionWidget'),
     },
     workflows: {
-      /** Adds a workflow to the project and activates it; returns the id it is known by. */
       add: (
         document: ProjectGraphState,
         options: { label: string; projectId?: string; reusePlaceholder?: boolean; source?: ProjectWorkflowSource }
@@ -601,7 +639,6 @@ const createCommands = (
         });
         return { ok: true };
       },
-      /** Replaces a copy's document with a fresh load and activates it; one undo step restores the old one. */
       replaceDocument: command(
         'replaceProjectWorkflowDocument',
         (
@@ -611,7 +648,6 @@ const createCommands = (
         ) => ({ ...target, ...options, document })
       ),
       select: command('selectProjectWorkflow', (workflowId: string, projectId?: string) => ({ projectId, workflowId })),
-      /** Records where a workflow was explicitly published; a no-op once the project or workflow is gone. */
       setSource: command(
         'setProjectWorkflowSource',
         (projectId: string, workflowId: string, source: ProjectWorkflowSource | undefined) => ({
@@ -632,10 +668,7 @@ const createPersistenceAdapter = (dispatch: WorkbenchDispatch, getState: () => W
   const command = createCommandFactory(dispatch);
 
   return {
-    /**
-     * Record the server-assigned board without selecting it: the user may have changed selection during creation,
-     * and unresolved selections already fall back to the project board.
-     */
+    /** Without selecting it: the user may have changed selection during creation. */
     assignProjectBoard: ({ boardId, projectId }: { boardId: string; projectId: string }) => {
       dispatch({ boardId, projectId, type: 'setGalleryProjectBoardId' });
     },
@@ -682,6 +715,8 @@ export type WorkbenchPersistenceCommands = ReturnType<typeof createPersistenceAd
 
 export interface WorkbenchInternalAdapters {
   persistence: WorkbenchPersistenceCommands;
+  /** Mirrors the settings store's `scopedDefaults` into the aggregate; only the workbench runtime calls it. */
+  setScopedDefaults: (scopedDefaults: WorkbenchState['scopedDefaults']) => void;
 }
 
 export interface WorkbenchSnapshot {
@@ -692,9 +727,9 @@ export interface WorkbenchSnapshot {
   hasHydrated: boolean;
   notifications: WorkbenchState['notifications'];
   projects: WorkbenchState['projects'];
+  scopedDefaults: WorkbenchState['scopedDefaults'];
 }
 
-/** Imperative, read-only views for event handlers that must observe post-flush state. */
 export interface WorkbenchQueries {
   getProject(projectId: string): Project | null;
   getSnapshot(): WorkbenchSnapshot;
@@ -702,6 +737,7 @@ export interface WorkbenchQueries {
 }
 
 export interface WorkbenchInternalStore {
+  widgetRecovery: Map<string, WidgetRecoveryStore>;
   commands: WorkbenchCommands;
   getPersistedRevision: () => number;
   getSnapshot: () => WorkbenchSnapshot;
@@ -729,6 +765,7 @@ const createSnapshot = (state: WorkbenchState, hasHydrated: boolean): WorkbenchS
   hasHydrated,
   notifications: state.notifications,
   projects: state.projects,
+  scopedDefaults: state.scopedDefaults,
 });
 
 const hasPersistedStateChanged = (previous: WorkbenchState, next: WorkbenchState): boolean =>
@@ -740,12 +777,10 @@ const hasPersistedStateChanged = (previous: WorkbenchState, next: WorkbenchState
 const getDiagnosticProjectId = (state: WorkbenchState, projectId?: string): string | undefined =>
   projectId ?? getActiveProject(state)?.id;
 
-/** The reason of the retry warning last logged: a retrying save repeats it until a save finishes or fails. */
 interface AutosaveDiagnosticState {
   loggedRetryReason: string | null;
 }
 
-/** The store is the one diagnostic owner for reported errors, widget failures and autosave outcomes. */
 const recordDiagnosticForAction = (
   action: WorkbenchAction,
   previousState: WorkbenchState,
@@ -910,7 +945,11 @@ export const createWorkbenchStore = (
   initialState = createInitialWorkbenchState(),
   options: WorkbenchStoreOptions = {}
 ): WorkbenchInternalStore => {
-  let state = initialState;
+  // Seeded so a workbench created after settings load reads the user's defaults on first render.
+  let state: WorkbenchState = { ...initialState, scopedDefaults: getWorkbenchPreferences().scopedDefaults };
+  const widgetRecovery = new Map(
+    Object.keys(getActiveProject(state).widgetInstances).map((id) => [id, createWidgetRecovery()])
+  );
   let hasHydrated = false;
   let persistedRevision = 0;
   let invalidateLayoutPresetActivation = (): void => undefined;
@@ -926,6 +965,23 @@ export const createWorkbenchStore = (
       persistedRevision += 1;
     }
 
+    const project = getActiveProject(nextState);
+    const previousProject = getActiveProject(state);
+    if (project.id !== previousProject.id || project.widgetInstances !== previousProject.widgetInstances) {
+      if (project.id !== previousProject.id) {
+        widgetRecovery.clear();
+      }
+      for (const id of widgetRecovery.keys()) {
+        if (!project.widgetInstances[id]) {
+          widgetRecovery.delete(id);
+        }
+      }
+      for (const id of Object.keys(project.widgetInstances)) {
+        if (!widgetRecovery.has(id)) {
+          widgetRecovery.set(id, createWidgetRecovery());
+        }
+      }
+    }
     state = nextState;
     hasHydrated = nextHasHydrated;
     snapshotStore.setSnapshot(createSnapshot(state, hasHydrated));
@@ -952,9 +1008,7 @@ export const createWorkbenchStore = (
     if (action.type === 'hydrateWorkbench') {
       clearLayerPanelStates();
     } else if (nextState !== previousState) {
-      // The always-live store boundary collapses stale secondaries after an
-      // external primary change or layer removal, even while the Layers widget
-      // is unmounted.
+      // Runs here so stale secondaries collapse even while the Layers widget is unmounted.
       reconcileLayerPanelStates(nextState.projects);
     }
 
@@ -971,7 +1025,6 @@ export const createWorkbenchStore = (
 
       return current.id === preset.id && current.snapshot === preset.snapshot;
     },
-    // Switching lays out the active project's working copy when it has one, so that is what has to be in memory.
     isLoaded: (preset) => {
       const incoming = { ...preset, snapshot: getLayoutPresetArrangement(getActiveProject(state), preset) };
 
@@ -990,11 +1043,13 @@ export const createWorkbenchStore = (
 
   return {
     commands,
+    widgetRecovery,
     getPersistedRevision: () => persistedRevision,
     getSnapshot: snapshotStore.getSnapshot,
     getState,
     internal: {
       persistence: createPersistenceAdapter(dispatch, getState),
+      setScopedDefaults: (scopedDefaults) => dispatch({ scopedDefaults, type: 'setScopedDefaults' }),
     },
     queries: {
       getProject: (projectId) => state.projects.find((project) => project.id === projectId) ?? null,

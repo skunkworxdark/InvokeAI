@@ -1,8 +1,10 @@
 import type { Project } from '@workbench/projectContracts';
 import type { ProjectWorkflowCollection } from '@workbench/projectWorkflows';
+import type { LayeredSettingKey } from '@workbench/settings/projectSettings';
 
 import { stripInfiniteWindowAnchor, stripSessionScopedGallerySearch } from '@features/gallery/contracts';
 import { migrateProjectGraphToCollection, normalizeProjectWorkflowCollection } from '@workbench/projectWorkflows';
+import { getLayeredSettings } from '@workbench/settings/projectSettings';
 
 import { PROJECT_DOCUMENT_SCHEMA_VERSION } from './documentSchemaVersion';
 
@@ -34,8 +36,13 @@ export type ProjectDocumentV3 = Omit<
   lastFloatingGeometry?: Project['lastFloatingGeometry'];
   /** Optional and additive, so schema 3 holds: a build that predates it ignores it and leaves it out of its next save. */
   presetWorkingLayouts?: Project['presetWorkingLayouts'];
+  /** Additive; an older build drops it, and the next load coerces again (accepted: pins equal to the built-in). */
+  settingsLayering?: number;
   workflows: ProjectWorkflowCollection;
 };
+
+/** Newer builds re-run steps above this on documents they already migrated: every step must be idempotent. */
+export const SETTINGS_LAYERING_VERSION = 1;
 
 export const stripSessionScopedGalleryState = (project: Project): Project => {
   let didChange = false;
@@ -61,10 +68,7 @@ export const stripSessionScopedGalleryState = (project: Project): Project => {
   return didChange ? { ...project, widgetInstances } : project;
 };
 
-/**
- * The durable shape server persistence writes: an allowlist of editable fields. Queue runs, events, undo and workflow
- * histories are session state and never appear.
- */
+/** An allowlist of editable fields; queue runs, events, undo and workflow histories never appear. */
 export const serializeProjectDocumentV3 = (project: Project): ProjectDocumentV3 => {
   const persistent = stripSessionScopedGalleryState(project);
   const document: ProjectDocumentV3 = {
@@ -79,6 +83,7 @@ export const serializeProjectDocumentV3 = (project: Project): ProjectDocumentV3 
     ...(persistent.presetWorkingLayouts ? { presetWorkingLayouts: persistent.presetWorkingLayouts } : {}),
     promptHistory: persistent.promptHistory,
     settings: persistent.settings,
+    settingsLayering: SETTINGS_LAYERING_VERSION,
     widgetGraphs: persistent.widgetGraphs,
     widgetInstances: persistent.widgetInstances,
     widgetRegions: persistent.widgetRegions,
@@ -97,10 +102,7 @@ export const serializeProjectDocumentV3Json = (
   return { byteSize: new TextEncoder().encode(documentJson).byteLength, document, documentJson };
 };
 
-/**
- * The transfer shape export, import and duplication write: every field a loaded project carries except session
- * state, so a document authored with fields this client does not know keeps them, stamped with the current schema.
- */
+/** Keeps fields this client does not know, minus session state, stamped with the current schema. */
 export const serializeProjectDocument = (project: Project): Record<string, unknown> => {
   const {
     events: _events,
@@ -111,7 +113,11 @@ export const serializeProjectDocument = (project: Project): Record<string, unkno
     ...document
   } = stripSessionScopedGalleryState(project) as Project & { graphHistory?: unknown };
 
-  return { ...document, documentSchemaVersion: PROJECT_DOCUMENT_SCHEMA_VERSION };
+  return {
+    ...document,
+    documentSchemaVersion: PROJECT_DOCUMENT_SCHEMA_VERSION,
+    settingsLayering: SETTINGS_LAYERING_VERSION,
+  };
 };
 
 const normalizeInvocationSourceId = (sourceId: unknown): unknown => {
@@ -129,15 +135,66 @@ const normalizeInvocationSourceId = (sourceId: unknown): unknown => {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const withoutBuiltInValues = (
+  values: Record<string, unknown>,
+  layered: Readonly<Record<string, LayeredSettingKey>>
+): Record<string, unknown> | null => {
+  const redundant = Object.keys(layered).filter(
+    (key) => Object.hasOwn(values, key) && layered[key]!.read(values[key]) === layered[key]!.builtIn
+  );
+  if (redundant.length === 0) {
+    return null;
+  }
+  const next = { ...values };
+  for (const key of redundant) {
+    delete next[key];
+  }
+  return next;
+};
+
+const coerceWidgetInstances = (instances: Record<string, unknown>): Record<string, unknown> | null => {
+  const builtIns = getLayeredSettings().widgetValues;
+  let didChange = false;
+  const next: Record<string, unknown> = {};
+  for (const [instanceId, instance] of Object.entries(instances)) {
+    const owner = isRecord(instance) && typeof instance.typeId === 'string' ? builtIns[instance.typeId] : undefined;
+    const state = isRecord(instance) ? instance.state : undefined;
+    const values =
+      owner && isRecord(state) && isRecord(state.values) ? withoutBuiltInValues(state.values, owner) : null;
+    if (values && isRecord(state)) {
+      didChange = true;
+      next[instanceId] = { ...(instance as Record<string, unknown>), state: { ...state, values } };
+    } else {
+      next[instanceId] = instance;
+    }
+  }
+  return didChange ? next : null;
+};
+
+const coerceProjectSettings = (settings: Record<string, unknown>): Record<string, unknown> => {
+  const { antialiasProgressImages: _antialias, ...rest } = settings;
+  return withoutBuiltInValues(rest, getLayeredSettings().projectSettings) ?? rest;
+};
+
+/** Without the marker, stored values equal to the built-in read as absent before layering, so they are dropped. */
+const coerceSettingsLayering = (document: Record<string, unknown>): Record<string, unknown> => {
+  if (typeof document.settingsLayering === 'number' && document.settingsLayering >= SETTINGS_LAYERING_VERSION) {
+    return document;
+  }
+  const widgetInstances = isRecord(document.widgetInstances) ? coerceWidgetInstances(document.widgetInstances) : null;
+  return {
+    ...document,
+    ...(isRecord(document.settings) ? { settings: coerceProjectSettings(document.settings) } : {}),
+    settingsLayering: SETTINGS_LAYERING_VERSION,
+    ...(widgetInstances ? { widgetInstances } : {}),
+  };
+};
+
 export type ProjectDocumentMigration =
   | { status: 'migrated'; document: Record<string, unknown> }
   | { status: 'malformed'; reason: string };
 
-/**
- * The migration boundary: any supported older document comes out as schema 3. A document without a version is
- * schema 1; schema 2 owned one `projectGraph`, which becomes the first, active workflow. Collections that would
- * lose a workflow if repaired are refused instead. Callers check for a future version before calling this.
- */
+/** Any supported older document comes out as schema 3; callers check for a future version first. */
 export const migrateProjectDocument = (data: Record<string, unknown>): ProjectDocumentMigration => {
   const version = data.documentSchemaVersion;
 
@@ -186,7 +243,7 @@ export const migrateProjectDocument = (data: Record<string, unknown>): ProjectDo
 
   return {
     document: {
-      ...rest,
+      ...coerceSettingsLayering(rest),
       documentSchemaVersion: PROJECT_DOCUMENT_SCHEMA_VERSION,
       invocation: isRecord(invocation)
         ? { ...invocation, sourceId: normalizeInvocationSourceId(invocation.sourceId) }
@@ -207,10 +264,7 @@ const patchGalleryValues = (
   ...(selectBoard ? { selectedBoardId: boardId } : {}),
 });
 
-/**
- * Cache the server-authoritative board ID in either persisted widget shape. selectBoard selects it on first open;
- * rehydration preserves the user's destination. Leave documents without gallery state untouched.
- */
+/** Cache the server-authoritative board ID; rehydration preserves the user's destination. */
 export const applyAuthoritativeProjectBoard = (
   projectDocument: Record<string, unknown>,
   boardId: string,

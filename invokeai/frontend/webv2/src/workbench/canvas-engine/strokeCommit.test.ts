@@ -27,7 +27,6 @@ const strokeEvent = (overrides: Partial<StrokeCommittedEvent> = {}): StrokeCommi
   ...overrides,
 });
 
-/** The stroke edits over a real reducer, mutation context and history. */
 const createHarness = (byteBudget?: number, gesture = { active: false }) => {
   let project = applyCanvasProjectMutation(createInitialWorkbenchState().projects[0]!, {
     document: documentFrom([layerContract('paint')]),
@@ -146,7 +145,7 @@ describe('stroke edits', () => {
     h.deps.applyImagePatch.mockRejectedValueOnce(new Error('not ready'));
 
     expect((await h.history.undo()).status).toBe('failed');
-    expect(h.history.entries()).toEqual({ future: [], past: ['Brush stroke'] });
+    expect(h.history.entries()).toEqual({ evicted: 0, future: [], past: ['Brush stroke'] });
   });
 });
 

@@ -6,7 +6,7 @@ import { useWorkbenchFocusTarget } from '@workbench/focusRegions';
 import { useWorkbenchPreferenceSelector } from '@workbench/settings/store';
 import { areWidgetPlacementProjectsEqual, getWidgetPlacementProject } from '@workbench/widgetPlacementMeta';
 import { useActiveProjectSelector, useWorkbenchExtensions } from '@workbench/WorkbenchContext';
-import { useEffect, useEffectEvent, useMemo } from 'react';
+import { useEffect, useEffectEvent, useMemo, useSyncExternalStore } from 'react';
 import { tinykeys } from 'tinykeys';
 
 import type { RegisteredHotkey } from './types';
@@ -23,28 +23,37 @@ export const getHotkeyExecutionSource = (
   activeSource: WidgetContributionSource | null
 ): WidgetContributionSource | null => (hotkey.scope.kind === 'global' ? (hotkey.source ?? null) : activeSource);
 
-/**
- * Claimed bindings suppress browser defaults unless preventDefault is explicitly false. Unclaimed events retain
- * browser behavior.
- */
+/** Claimed bindings suppress browser defaults unless preventDefault is explicitly false. */
 export const shouldPreventHotkeyDefault = (hotkey: RegisteredHotkey | null): boolean =>
   hotkey !== null && hotkey.preventDefault !== false;
 
 export const WorkbenchHotkeyRuntime = () => {
   useRegisterFirstPartyCommands();
 
-  const { commands: commandApi } = useWorkbenchExtensions();
+  const { commands: commandApi, stores } = useWorkbenchExtensions();
+  const commandContributions = useSyncExternalStore(
+    stores.commands.subscribe,
+    stores.commands.list,
+    stores.commands.list
+  );
   const customHotkeys = useWorkbenchPreferenceSelector((preferences) => preferences.customHotkeys);
   const project = useActiveProjectSelector(getWidgetPlacementProject, areWidgetPlacementProjectsEqual);
   const extensionHotkeys = useExtensionHotkeyDefinitions();
   const getFocusTarget = useWorkbenchFocusTarget();
 
   const registeredHotkeys = useMemo(() => {
-    const firstPartyHotkeys = firstPartyHotkeyCatalog.map((hotkey) => applyCustomHotkeys(hotkey, customHotkeys));
+    // The catalog lists every binding a widget can contribute, mounted or not. A row binds only while its command has a
+    // handler, so a key nothing is handling keeps its browser meaning; and a mounted widget's own contribution of the
+    // same id replaces the row, so one binding answers with the widget's scope and flags.
+    const handledCommandIds = new Set(commandContributions.map(({ id }) => id));
+    const contributedIds = new Set(extensionHotkeys.map(({ id }) => id));
+    const firstPartyHotkeys = firstPartyHotkeyCatalog
+      .filter((hotkey) => handledCommandIds.has(hotkey.commandId) && !contributedIds.has(hotkey.id))
+      .map((hotkey) => applyCustomHotkeys(hotkey, customHotkeys));
     const widgetHotkeys = extensionHotkeys.map((hotkey) => applyCustomHotkeys(hotkey, customHotkeys));
 
     return [...firstPartyHotkeys, ...widgetHotkeys];
-  }, [customHotkeys, extensionHotkeys]);
+  }, [commandContributions, customHotkeys, extensionHotkeys]);
 
   const executeHotkey = useEffectEvent((hotkey: RegisteredHotkey, source: WidgetContributionSource | null) => {
     void commandApi.executeForSource(hotkey.commandId, getHotkeyExecutionSource(hotkey, source));
@@ -76,6 +85,10 @@ export const WorkbenchHotkeyRuntime = () => {
       event.preventDefault();
     }
 
+    if (event.repeat && hotkey.ignoreRepeat) {
+      return;
+    }
+
     executeHotkey(hotkey, source);
   });
 
@@ -83,10 +96,6 @@ export const WorkbenchHotkeyRuntime = () => {
     const bindings: Record<string, (event: KeyboardEvent) => void> = {};
 
     for (const hotkey of registeredHotkeys) {
-      if (hotkey.implemented === false) {
-        continue;
-      }
-
       for (const key of hotkey.keys) {
         const tinykeysBinding = toTinykeysBinding(key);
 

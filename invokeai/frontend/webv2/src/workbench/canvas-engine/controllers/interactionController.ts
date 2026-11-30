@@ -6,10 +6,9 @@ export interface InteractionControllerOptions {
   readonly initialToolId?: ToolId;
   readonly getTool: (toolId: ToolId) => Tool | undefined;
   readonly getToolContext: () => ToolContext;
-  readonly isLocked: () => boolean;
   /** Cancels an in-flight gesture through the still-active outgoing tool. */
   readonly cancelGesture?: () => void;
-  readonly beforeSwitch?: (from: ToolId, to: ToolId, options?: { temporary?: boolean }) => void;
+  readonly beforeSwitch?: (from: ToolId, to: ToolId, options?: { temporary?: boolean }) => void | boolean;
   readonly publishActiveTool: (toolId: ToolId) => void;
   readonly updateCursor: () => void;
   readonly invalidateOverlay: () => void;
@@ -43,7 +42,7 @@ export class InteractionController {
   }
 
   setTool(toolId: ToolId, switchOptions?: { temporary?: boolean }): void {
-    if (this.disposed || (this.options.isLocked() && toolId !== 'view') || toolId === this.activeToolId) {
+    if (this.disposed || toolId === this.activeToolId) {
       return;
     }
     if (!switchOptions?.temporary) {
@@ -54,7 +53,9 @@ export class InteractionController {
       }
     }
     const previous = this.activeToolId;
-    this.options.beforeSwitch?.(previous, toolId, switchOptions);
+    if (this.options.beforeSwitch?.(previous, toolId, switchOptions) === false) {
+      return;
+    }
     this.options.getTool(previous)?.onDeactivate?.(this.options.getToolContext(), switchOptions);
     this.activeToolId = toolId;
     this.options.getTool(toolId)?.onActivate?.(this.options.getToolContext(), switchOptions);

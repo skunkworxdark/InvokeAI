@@ -12,7 +12,6 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { page } from 'vitest/browser';
 
 import { PreviewActionStrip } from './PreviewActionStrip';
 import { PreviewFilmstrip } from './PreviewFilmstrip';
@@ -56,12 +55,13 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@features/queue/react', () => ({
   consumeQueueItemSwapProgressImage: () => undefined,
   useItemProgress: () => mocks.itemProgress,
-  useQueueItemBridgeProgressImage: () => null,
   useQueueItemProgressImage: () => mocks.progressImage,
   useQueueItemSwapProgressImage: () => null,
   useActiveProgressTargets: () => [],
   useActiveProgressTarget: () => null,
   useFollowedProgressTargets: () => [],
+  useFramedProgressTargets: () => [],
+  useQueueItemProgress: () => null,
   useActiveProgressItemIds: () => [],
   useProgressImage: () => null,
 }));
@@ -100,7 +100,6 @@ void i18n.use(initReactI18next).init({
           generating: 'Generating',
         },
         widgets: {
-          canvas: { import: { control: 'Control Layer', raster: 'Raster Layer' } },
           gallery: {
             progressPreparing: 'Preparing',
             progressQueued: 'Queued',
@@ -110,7 +109,6 @@ void i18n.use(initReactI18next).init({
           preview: {
             copyCurrentFrame: 'Copy Current Frame',
             details: 'Details',
-            editOnCanvas: 'Edit on Canvas',
             framesPerSecond: '{{count}} fps',
             imageActions: 'Image actions',
             itemCount_one: '{{count}} item',
@@ -121,6 +119,7 @@ void i18n.use(initReactI18next).init({
             starVideo: 'Star video',
             unstarImage: 'Unstar image',
             unstarVideo: 'Unstar video',
+            use: 'Use',
             videoDuration: 'Duration {{duration}}',
           },
           queue: {
@@ -249,7 +248,6 @@ describe('PreviewFilmstrip mixed media', () => {
     const viewportCenterY = viewportRect.top + viewportRect.height / 2;
     const thumbCenterY = thumbRect.top + thumbRect.height / 2;
 
-    // Fill the ScrollArea content height so thumbnails center vertically within the strip.
     expect(Math.abs(thumbCenterY - viewportCenterY)).toBeLessThan(1);
   });
 
@@ -383,16 +381,13 @@ describe('Preview mixed media actions', () => {
       />
     );
 
-    // Image-only verbs: a video has no compare partner and no canvas
-    // destination.
     expect(host?.querySelector('[aria-label="Select for Compare"]')).toBeNull();
-    expect(host?.querySelector('[aria-label="Edit on Canvas"]')).toBeNull();
+    expect(host?.querySelector('[aria-label="Edit"]')).toBeNull();
 
     const copyFrame = host?.querySelector<HTMLButtonElement>('[aria-label="Copy Current Frame"]');
     const star = host?.querySelector<HTMLButtonElement>('[aria-label="Unstar video"]');
     expect(copyFrame).not.toBeNull();
     expect(copyFrame?.disabled).toBe(true);
-    // Details lives beside the header toggles now, not in the strip.
     expect(host?.querySelector('[aria-label="Details"]')).toBeNull();
     expect(star).not.toBeNull();
 
@@ -436,7 +431,6 @@ describe('Preview mixed media actions', () => {
       );
       const copyFrame = host!.querySelector<HTMLButtonElement>('[aria-label="Copy Current Frame"]')!;
 
-      // Not natively disabled: that would take it out of the tab order and hide why.
       expect(copyFrame.disabled).toBe(false);
       expect(copyFrame.getAttribute('aria-disabled')).toBe('true');
       await expect.element(copyFrame).toHaveAccessibleDescription('Copying needs HTTPS or localhost');
@@ -445,50 +439,6 @@ describe('Preview mixed media actions', () => {
     } finally {
       Reflect.deleteProperty(navigator, 'clipboard');
     }
-  });
-
-  it('opens Edit onto the canvas layer destinations and sends the image to the chosen one', async () => {
-    const actions = {
-      copyImage: vi.fn(() => Promise.resolve()),
-      downloadItem: vi.fn(() => Promise.resolve()),
-      selectForCompare: vi.fn(),
-      sendToCanvas: vi.fn(() => Promise.resolve()),
-      setItemsStarred: vi.fn(() => Promise.resolve()),
-    } as unknown as ImageActions;
-
-    await render(
-      <PreviewActionStrip actions={actions} density="full" item={sharedImage} onOpenMenu={() => undefined} />
-    );
-    const editOnCanvas = host?.querySelector<HTMLButtonElement>('[aria-label="Edit on Canvas"]');
-
-    expect(editOnCanvas).not.toBeNull();
-    // Leads the strip and carries a visible label, not just a glyph.
-    expect(host?.querySelector('button')).toBe(editOnCanvas);
-    expect(editOnCanvas?.textContent).toContain('Edit');
-    expect(host?.querySelector('[aria-label="Copy Current Frame"]')).toBeNull();
-
-    await page.getByRole('button', { name: 'Edit on Canvas' }).click();
-    await expect.element(page.getByRole('menuitem', { name: 'Raster Layer' })).toBeVisible();
-    await page.getByRole('menuitem', { name: 'Control Layer' }).click();
-    expect(actions.sendToCanvas).toHaveBeenCalledWith([expect.objectContaining({ imageName: 'shared' })], 'control');
-  });
-
-  it('leaves copy and download to the image-actions dropdown', async () => {
-    const actions = {
-      copyImage: vi.fn(() => Promise.resolve()),
-      downloadItem: vi.fn(() => Promise.resolve()),
-      selectForCompare: vi.fn(),
-      sendToCanvas: vi.fn(() => Promise.resolve()),
-      setItemsStarred: vi.fn(() => Promise.resolve()),
-    } as unknown as ImageActions;
-
-    await render(
-      <PreviewActionStrip actions={actions} density="full" item={sharedImage} onOpenMenu={() => undefined} />
-    );
-
-    expect(host?.querySelector('[aria-label="Copy to clipboard"]')).toBeNull();
-    expect(host?.querySelector('[aria-label="Download image"]')).toBeNull();
-    expect(host?.querySelector('[aria-label="Image actions"]')).not.toBeNull();
   });
 });
 
@@ -512,7 +462,6 @@ describe('PreviewFilmstrip live sessions', () => {
     const onFollowSession = vi.fn();
     const onUnpinSession = vi.fn();
 
-    // A single board item would hide the strip; the live sessions earn it.
     await render(
       <DndContext>
         <PreviewFilmstrip
@@ -533,7 +482,6 @@ describe('PreviewFilmstrip live sessions', () => {
       'Generate 1/2 · GPU 1 · 40%',
       'Generate 2/2 · GPU 1 · Queued',
     ]);
-    // Live thumbs come first; the item thumb follows them.
     expect(host!.querySelector('button')).toBe(thumbs[0]);
     expect(thumbs[0]?.getAttribute('aria-current')).toBe('true');
     expect(thumbs[1]?.getAttribute('aria-current')).toBeNull();
@@ -569,10 +517,8 @@ describe('PreviewFilmstrip live sessions', () => {
     );
 
     const [pinned, settling] = [...host!.querySelectorAll<HTMLButtonElement>('[data-preview-live-thumb]')];
-    // A silent thumb reads as a stuck one, so it says it is preparing.
     expect(pinned?.getAttribute('aria-label')).toBe('Generate 1/2 · Preparing');
     expect(pinned?.getAttribute('aria-pressed')).toBe('true');
-    // The pin shows in place of the progress ring, so the next click reads as "unpin".
     expect(pinned?.hasAttribute('data-preview-live-pinned')).toBe(true);
     expect(pinned?.querySelector('[data-scope="progress-circle"]')).toBeNull();
     expect(settling?.hasAttribute('data-preview-live-pinned')).toBe(false);
@@ -662,7 +608,6 @@ describe('PreviewFilmstrip live sessions', () => {
     const second = host!.querySelector<HTMLButtonElement>('[data-preview-live-thumb="queue-1:2"]')!;
     await interact(() => second.focus());
 
-    // The click that follows it re-renders it as current; focus must stay put.
     await render(strip('queue-1:2'));
     await interact(() => undefined);
     expect(document.activeElement).toBe(second);

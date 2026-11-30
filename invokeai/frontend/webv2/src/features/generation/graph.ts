@@ -2,16 +2,25 @@
 export {
   addLoraCollectionLoader,
   addTransformerLoraCollectionLoader,
+  addWanLoraLoaders,
+  buildImageToImagePipeline,
   compileGenerateGraph,
+  FLUX_REDUX_INFLUENCE,
+  type ImageToImagePipelineBase,
   resolveGenerateSeed,
 } from './core/graph';
+export type { FamilyPipelineSettings } from './core/familyGraph';
 export {
   addEdge,
   addNode,
   createId,
   getActiveCompatibleLoras,
   getLoadedLoras,
+  getRecordedComponents,
+  getRecordedVaePrecision,
+  hasDistinctWanLowNoiseWeight,
   toGraphContract,
+  toMetadataLora,
   toModelIdentifier,
 } from './core/graphBuilder';
 export { detectCanvasMode } from './core/canvas/canvasMode';
@@ -26,15 +35,20 @@ export {
   getControlAdapterMinWeight,
   getControlModelUnusableReason,
   getControlValidationReason,
-  getSuggestedControlKind,
   isControlKindSupportedForBase,
   isControlModelUsableForKind,
 } from './core/canvas/controlValidation';
 export {
+  areRegionalNegativesActive,
+  getEffectiveLayoutKind,
+  getLayoutDraftRejectionReason,
+  getLayoutPromptRejectionReason,
+  getLayoutRegionIssue,
   getRegionalGuidanceRejectionReason,
   getRegionalGuidanceSupport,
   isRegionalGuidanceSupportedForBase,
   type RegionalGuidanceInput,
+  type RegionalLayoutKind,
   type RegionalReferenceImageInput,
 } from './core/canvas/addRegionalGuidance';
 export type { ControlLayerGraphInput } from './core/canvas/addControlLayers';

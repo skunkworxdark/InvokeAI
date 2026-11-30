@@ -9,27 +9,25 @@ import type { Project, WorkbenchState } from '@workbench/projectContracts';
 import {
   resetArchitectureCapabilities,
   setArchitectureCapabilities,
-} from '@features/generation/core/architectureCapabilities';
+} from '@features/models/core/architectureCapabilities';
 import {
   architectureCapabilitiesFixture,
   seedArchitectureCapabilities,
-} from '@features/generation/core/architectureCapabilities.testing';
+} from '@features/models/core/architectureCapabilities.testing';
 import { accountLifecycle } from '@platform/state/accountLifecycle';
-import { getDocumentLeaves } from '@workbench/canvas-engine/api';
+import { createControlLayer, getDocumentLeaves, nextMaskFillColor } from '@workbench/canvas-engine/api';
 import { stacksFrom } from '@workbench/canvas-engine/document-model/documentFixtures.testStub';
 import { createTestInsertionAnchorCapture } from '@workbench/canvas-engine/document/insertionAnchors.testStub';
 import {
-  createControlLayer,
   createEmptyPaintLayer,
   createInpaintMaskFromImage,
   createRegionalGuidanceFromImage,
   createRegionalGuidanceLayerWithRefImage,
   DEFAULT_INPAINT_MASK_FILL,
-  nextRegionalGuidanceFillColor,
 } from '@workbench/widgets/layers/layerOps';
 import { getProjectWidgetValues } from '@workbench/widgetState';
 import { createInitialWorkbenchState, workbenchReducer, type WorkbenchAction } from '@workbench/workbenchState.testing';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { importGalleryImagesToCanvas, type GalleryCanvasImportDestination } from './importGalleryImages';
 
@@ -90,6 +88,7 @@ const setModel = (project: Project, base: GenerateWidgetValues['model']['base'])
     hiDiffusionT2Ratio: 0,
     hiDiffusionWindowAttentionEnabled: true,
     dynamicPromptsCombinatorial: true,
+    dynamicPromptsEnabled: true,
     dynamicPromptsMaxPrompts: 100,
     dynamicPromptsSampleSeed: 0,
     dynamicPromptsResample: true,
@@ -110,10 +109,13 @@ const setModel = (project: Project, base: GenerateWidgetValues['model']['base'])
     qwen3EncoderModel: null,
     qwenVLEncoderModel: null,
     qwen3VLEncoderModel: null,
+    qwen3VLVisionTowerModel: null,
     qwen35EncoderModel: null,
     animaInpaintAdapterModel: null,
     animaInpaintAdapterEnabled: true,
     animaInpaintAdapterWeight: 1,
+    flux3PromptUpsamplerEnabled: false,
+    flux3PromptUpsamplerModel: null,
     wanT5EncoderModel: null,
     wanLowNoiseModel: null,
     ideogram4UnconditionalModel: null,
@@ -137,6 +139,7 @@ const setModel = (project: Project, base: GenerateWidgetValues['model']['base'])
     krea2SeedVarianceEnabled: false,
     krea2SeedVarianceStrength: 0.1,
     krea2SeedVarianceRandomizePercent: 50,
+    krea2ReferenceKvCache: false,
     fluxDypePreset: 'off',
     fluxDypeScale: 2,
     fluxDypeExponent: 2,
@@ -146,6 +149,7 @@ const setModel = (project: Project, base: GenerateWidgetValues['model']['base'])
     zImageSeedVarianceRandomizePercent: 50,
     qwenImageShift: null,
     qwenImageEncoderQuantization: 'none',
+    mossImageUncondSkipLayers: [22],
     pidMode: 'off',
     pidDecoderModel: null,
     gemma2EncoderModel: null,
@@ -226,14 +230,14 @@ const expectedLayer = (
       };
     case 'control':
       return {
-        ...createControlLayer(`Control Layer ${index + 1}`, 'expected', base),
+        ...createControlLayer({ base, id: 'expected', name: `Control Layer ${index + 1}` }),
         id: expect.any(String) as string,
         source: { image: ref, type: 'image' },
         transform: { rotation: 0, scaleX: 1, scaleY: 1, x: bbox.x, y: bbox.y },
       };
     case 'inpaint-mask':
       return createInpaintMaskFromImage({
-        fill: DEFAULT_INPAINT_MASK_FILL,
+        fill: { ...DEFAULT_INPAINT_MASK_FILL, color: ['#83d683', '#f59e42'][index]! },
         id: expect.any(String) as string,
         image: ref,
         name: `Inpaint Mask ${index + 1}`,
@@ -241,14 +245,18 @@ const expectedLayer = (
       });
     case 'regional-guidance':
       return createRegionalGuidanceFromImage({
-        fill: { color: nextRegionalGuidanceFillColor(index), style: 'solid' },
+        fill: { color: ['#83d683', '#f59e42'][index]!, style: 'solid' },
         id: expect.any(String) as string,
         image: ref,
         name: `Regional Guidance ${index + 1}`,
         rect: bbox,
       });
     case 'regional-reference': {
-      const layer = createRegionalGuidanceLayerWithRefImage(`Regional Guidance ${index + 1}`, index, base);
+      const layer = createRegionalGuidanceLayerWithRefImage(
+        `Regional Guidance ${index + 1}`,
+        ['#83d683', '#f59e42'][index]!,
+        base
+      );
       const reference = layer.referenceImages[0]!;
       return {
         ...layer,
@@ -264,6 +272,10 @@ const expectedLayer = (
 seedArchitectureCapabilities();
 
 describe('importGalleryImagesToCanvas', () => {
+  beforeEach(() => {
+    accountLifecycle.invalidate();
+    setArchitectureCapabilities(architectureCapabilitiesFixture);
+  });
   it.each<Exclude<GalleryCanvasImportDestination, 'control-resized'>>([
     'raster',
     'control',
@@ -313,13 +325,9 @@ describe('importGalleryImagesToCanvas', () => {
     });
   });
 
-  it('seeds new control layers with the default control model for the selected base', async () => {
+  it('imports control layers untyped and without a model, so generation resolves the model', async () => {
     const { project, state } = withProject((value) => setModel(value, 'sd-1'));
     const canvasEngine = engine(project.id);
-    const models = [
-      { base: 'sd-1', key: 'sd1-canny', name: 'Canny', type: 'controlnet' },
-      { base: 'sd-1', key: 'sd1-union', name: 'Union Pro', type: 'controlnet' },
-    ] as unknown as Parameters<typeof importGalleryImagesToCanvas>[0]['models'];
 
     const result = await importGalleryImagesToCanvas({
       destination: 'control',
@@ -327,14 +335,16 @@ describe('importGalleryImagesToCanvas', () => {
       engine: canvasEngine,
       ...queriesFor(() => state),
       images: [image('a.png')],
-      models,
       project,
     });
 
     expect(result.status).toBe('imported');
     const [, forward] = vi.mocked(canvasEngine.layers.commitStructural).mock.calls[0]!;
     const layer = getForwardLayers(forward)[0]!;
-    expect(layer.type === 'control' ? layer.adapter.model : null).toBe('sd1-union');
+    expect(layer).toMatchObject({ adapter: { kind: 'controlnet', model: null }, type: 'control' });
+    expect(layer).not.toHaveProperty('controlType');
+    expect(layer).not.toHaveProperty('detection');
+    expect(layer).not.toHaveProperty('original');
   });
 
   it('fetches and uploads each resized control once with optimal model dimensions and durable hidden policy', async () => {
@@ -390,13 +400,13 @@ describe('importGalleryImagesToCanvas', () => {
     const layers = getForwardLayers(forward);
     expect(layers).toEqual([
       {
-        ...createControlLayer('Control Layer 1', 'expected', 'flux2'),
+        ...createControlLayer({ base: 'flux2', id: 'expected', name: 'Control Layer 1' }),
         id: expect.any(String),
         source: { image: { height: 768, imageName: 'resized-wide.png', width: 1360 }, type: 'image' },
         transform: { rotation: 0, scaleX: 1, scaleY: 1, x: 31, y: 47 },
       },
       {
-        ...createControlLayer('Control Layer 2', 'expected', 'flux2'),
+        ...createControlLayer({ base: 'flux2', id: 'expected', name: 'Control Layer 2' }),
         id: expect.any(String),
         source: { image: { height: 1024, imageName: 'resized-square.png', width: 1024 }, type: 'image' },
         transform: { rotation: 0, scaleX: 1, scaleY: 1, x: 31, y: 47 },
@@ -616,6 +626,44 @@ describe('importGalleryImagesToCanvas', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it('reports blocked and keeps the mask colors when the project refuses the ingested layers', async () => {
+    const { project, state } = withProject();
+    const applyCanvasMutation = vi.fn(() => false);
+
+    const result = await importGalleryImagesToCanvas({
+      applyCanvasMutation,
+      destination: 'regional-guidance',
+      engine: null,
+      ...queriesFor(() => state),
+      images: [image('a.png'), image('b.png')],
+      project,
+    });
+
+    expect(result).toEqual({ status: 'blocked' });
+    expect(applyCanvasMutation).toHaveBeenCalledOnce();
+    expect(nextMaskFillColor('regional_guidance')).toBe('#83d683');
+  });
+
+  it('advances the palette across accepted imports and skips a refusal between them', async () => {
+    const { project, state } = withProject();
+    const applyCanvasMutation = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const options = {
+      applyCanvasMutation,
+      destination: 'regional-guidance' as const,
+      engine: null,
+      ...queriesFor(() => state),
+      images: [image('a.png')],
+      project,
+    };
+    expect((await importGalleryImagesToCanvas(options)).status).toBe('imported');
+    expect((await importGalleryImagesToCanvas(options)).status).toBe('blocked');
+    expect((await importGalleryImagesToCanvas(options)).status).toBe('imported');
+    const colors = applyCanvasMutation.mock.calls.map(([, mutation]) =>
+      getForwardLayers(mutation).map((layer) => layer.type === 'regional_guidance' && layer.mask.fill.color)
+    );
+    expect(colors).toEqual([['#83d683'], ['#f59e42'], ['#f59e42']]);
+  });
+
   it('returns stale-document when the captured target document identity changes', async () => {
     const { project, state } = withProject();
     let current = state;
@@ -695,8 +743,7 @@ describe('importGalleryImagesToCanvas', () => {
 
   it('does not upload an old account image after local preprocessing crosses an account switch', async () => {
     accountLifecycle.activate('user-a');
-    // Reseed capabilities after the account reset so this test reaches the account fence rather than the resize
-    // gate.
+    // Reseed capabilities after the account reset so this test reaches the account fence rather than the resize gate.
     setArchitectureCapabilities(architectureCapabilitiesFixture);
     const { project, state } = withProject();
     let resolveFetch: ((response: Response) => void) | undefined;

@@ -22,7 +22,6 @@ afterEach(async () => {
 
 const SIZE = 200;
 
-/** A real engine over a new project (its inpaint mask selected), attached to on-page canvases. */
 const setup = async () => {
   const store = createWorkbenchStore();
   const projectId = store.getState().activeProjectId;
@@ -48,9 +47,9 @@ const setup = async () => {
   engine.surface.attach(screen, overlay);
   engine.interaction.set('clipToBbox', false);
 
-  const document_ = store.getState().projects[0]!.canvas.document;
-  const mask = document_.stacks.inpaint_mask[0] as CanvasLayerContract;
-  expect(document_.selectedLayerId).toBe(mask.id);
+  const mask = store.getState().projects[0]!.canvas.document.stacks.inpaint_mask[0] as CanvasLayerContract;
+  store.commands.canvas.apply(projectId, { id: mask.id, type: 'setCanvasSelectedLayer' });
+  expect(store.getState().projects[0]!.canvas.document.selectedLayerId).toBe(mask.id);
 
   const host = document.createElement('div');
   host.style.cssText = 'position:fixed;right:0;top:0;width:48px;height:48px';
@@ -81,7 +80,6 @@ const setup = async () => {
       fire('pointerup', points.at(-1)!, 0);
     });
   };
-  /** Pixels the thumbnail shows in the mask's red fill (the checkerboard behind it is grey); 0 without a canvas. */
   const thumbnailCoverage = (): number => {
     const canvas = host.querySelector('canvas');
     if (!canvas || canvas.style.display === 'none' || canvas.width === 0) {

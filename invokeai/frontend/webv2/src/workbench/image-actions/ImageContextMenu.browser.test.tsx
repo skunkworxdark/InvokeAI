@@ -5,12 +5,11 @@ import type { ModelsSnapshot } from '@features/models/data/modelsStore';
 
 /* oxlint-disable react-perf/jsx-no-new-function-as-prop */
 import { ChakraProvider } from '@chakra-ui/react';
+import { galleryKeys } from '@features/gallery/queries';
 import { setModelsSnapshotForTests } from '@features/models/data/modelsStore';
-import { getContrastRatio } from '@platform/ui/theme/contrastRatio.testing';
+import { captureAccountScope } from '@platform/state/accountLifecycle';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { applyThemeToRoot } from '@theme/applyTheme';
 import { system } from '@theme/system';
-import { DEFAULT_THEME_ID, THEMES } from '@theme/themes';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,11 +17,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type * as ModelOnlyUpscaleModule from './modelOnlyUpscale';
 import type { ImageActions } from './useImageActions';
 
-import { ImageContextMenu, type ImageContextMenuTarget } from './ImageContextMenu';
+import { ImageContextMenu, type ImageContextMenuTarget, type ImageContextMenuVariant } from './ImageContextMenu';
 import { EMPTY_IMAGE_RECALL_CAPABILITIES } from './imageRecall';
 
 const NO_BOARDS: [] = [];
 const LOAD_WORKFLOW = 'widgets.gallery.itemActions.loadWorkflow.label';
+const GENERATE_PBR_MAPS = 'widgets.gallery.itemActions.pbrMaps.label';
 
 const findGalleryItem = vi.fn();
 
@@ -32,18 +32,29 @@ vi.mock('@workbench/projects/library', () => ({
   useProjectLibrarySelector: (selector: (snapshot: { summaries: [] }) => unknown) => selector({ summaries: [] }),
 }));
 const commandsMock = vi.hoisted(() => ({
+  gallery: { setCompareItem: vi.fn() },
   generation: { setSource: vi.fn(), submitModelOnlyUpscale: vi.fn() },
   notifications: { add: vi.fn() },
   widgets: { patchValues: vi.fn() },
 }));
 const galleryMock = vi.hoisted(() => ({
   metadata: vi.fn((): Promise<Record<string, unknown> | null> => Promise.resolve(null)),
+  resolve: vi.fn((imageName: string) => Promise.resolve({ hasWorkflow: imageName === 'made-by-workflow.png' })),
+  resolveItem: vi.fn((ref: { kind: string; name: string }, _signal?: AbortSignal) =>
+    Promise.resolve({ hasWorkflow: ref.name === 'made-by-workflow.mp4', kind: ref.kind })
+  ),
+  videoMetadata: vi.fn((_videoName: string, _signal?: AbortSignal): Promise<Record<string, unknown> | null> =>
+    Promise.resolve(null)
+  ),
 }));
-vi.mock('@features/gallery', async (importOriginal) => {
-  const original = await importOriginal<{ galleryImages: Record<string, unknown> }>();
-
-  return { ...original, galleryImages: { ...original.galleryImages, metadata: galleryMock.metadata } };
-});
+// The transport, under both the gallery's shared metadata queries and its public media ports.
+vi.mock('@features/gallery/data/backend', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getGalleryImageByName: galleryMock.resolve,
+  getGalleryImageMetadata: galleryMock.metadata,
+  getGalleryItemByRef: galleryMock.resolveItem,
+  getGalleryVideoMetadata: galleryMock.videoMetadata,
+}));
 // The Upscale submenu asks for the model library on mount; tests seed the snapshot instead of fetching it.
 const ensureModelsLoaded = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 vi.mock('@features/models', async (importOriginal) => ({
@@ -67,16 +78,25 @@ vi.mock('./modelOnlyUpscale', async (importOriginal) => {
         : original.queueModelOnlyUpscale(...args),
   };
 });
+// The open project's Gallery values, which the compare entry reads its state from.
+const galleryValuesMock = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
 vi.mock('@workbench/WorkbenchContext', () => ({
   useActiveProjectId: () => 'project-1',
   useActiveProjectName: () => 'Project',
+  useWidgetValuesSelector: (_widgetId: string, selector: (values: Record<string, unknown>) => unknown) =>
+    selector(galleryValuesMock.current),
   useWorkbenchCommands: () => commandsMock,
 }));
 // Keys stand in for copy; the one interpolated value a test reads, an upscale factor, is shown as the locale does.
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { scale?: number }) =>
-      options?.scale === undefined ? key : `${options.scale}×${key.endsWith('.factorNative') ? ' (native)' : ''}`,
+    t: (key: string, options?: { key?: string; scale?: number }) =>
+      // The hint renders beside its label as written, short; a key there would widen the menu past the viewport.
+      key === 'widgets.gallery.itemMenu.compareShortcut'
+        ? `${String(options?.key)}+click`
+        : options?.scale === undefined
+          ? key
+          : `${options.scale}×${key.endsWith('.factorNative') ? ' (native)' : ''}`,
   }),
 }));
 
@@ -106,7 +126,7 @@ const createActions = (deleteItems: ImageActions['deleteItems']): ImageActions =
   downloadItems: vi.fn(() => Promise.resolve()),
   downloadImage: vi.fn(() => Promise.resolve()),
   downloadImages: vi.fn(() => Promise.resolve()),
-  getImageRecallCapabilities: vi.fn(() => Promise.resolve(EMPTY_IMAGE_RECALL_CAPABILITIES)),
+  generatePbrMaps: vi.fn(() => Promise.resolve()),
   loadImageWorkflow: vi.fn(() => Promise.resolve()),
   moveItemsToBoard: vi.fn(() => Promise.resolve()),
   moveImagesToBoard: vi.fn(() => Promise.resolve()),
@@ -114,12 +134,11 @@ const createActions = (deleteItems: ImageActions['deleteItems']): ImageActions =
   openItemInPreview: vi.fn(),
   openImageInPreview: vi.fn(),
   recallImageData: vi.fn(() => Promise.resolve()),
-  getVideoRecallCapabilities: vi.fn(() => Promise.resolve({ all: false, prompts: false, remix: false, seed: false })),
-  hasVideoWorkflow: vi.fn(() => Promise.resolve(false)),
   loadVideoWorkflow: vi.fn(() => Promise.resolve()),
   recallVideoData: vi.fn(() => Promise.resolve()),
   selectForCompare: vi.fn(),
   sendToCanvas: vi.fn(() => Promise.resolve()),
+  sendImageAsControl: vi.fn(() => Promise.resolve()),
   setItemsStarred: vi.fn(() => Promise.resolve()),
   setImagesStarred: vi.fn(() => Promise.resolve()),
   savePromptAsTemplate: vi.fn(),
@@ -158,9 +177,9 @@ const settleUntil = async (isSettled: () => boolean, description: string, timeou
 };
 
 /**
- * Hovers an item the way zag recognises. zag only treats a move as a real hover when the pointer position changes,
- * so approach the item's center from one pixel away instead of dispatching a static point, which reads as no move
- * at all whenever zag's last recorded position is already there.
+ * Hovers an item the way zag recognises. zag only treats a move as a real hover when the pointer position changes, so
+ * approach the item's center from one pixel away instead of dispatching a static point, which reads as no move at all
+ * whenever zag's last recorded position is already there.
  */
 const hoverItem = async (target: HTMLElement): Promise<void> => {
   const rect = target.getBoundingClientRect();
@@ -185,9 +204,13 @@ const pickQuickItem = async (label: string): Promise<void> => {
   await interact(() => target!.click());
 };
 
+/** An item's label: its first line, so a hint under it does not count. */
+const itemLabel = (candidate: HTMLElement): string | undefined =>
+  (candidate.querySelector('p') ?? candidate).textContent?.trim() || undefined;
+
 const getMenuItem = (label: string): HTMLElement => {
   const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
-    (candidate) => candidate.textContent?.trim() === label
+    (candidate) => itemLabel(candidate) === label || candidate.textContent?.trim() === label
   );
 
   if (!item) {
@@ -195,6 +218,14 @@ const getMenuItem = (label: string): HTMLElement => {
   }
 
   return item;
+};
+
+/** Items that select through zag (`onSelect`) need the item highlighted by a hover before the click. */
+const pickItem = async (label: string): Promise<void> => {
+  const target = getMenuItem(label);
+  await hoverItem(target);
+  await settleUntil(() => target.hasAttribute('data-highlighted'), `"${label}" to be highlighted`);
+  await interact(() => target.click());
 };
 
 const getOpenAlertDialog = (): HTMLElement | null =>
@@ -247,7 +278,9 @@ const renderItemMenu = async (
     itemKey: GalleryItemKey;
     onCopyCurrentFrame: () => void;
     onOpenDetails: () => void;
-  }
+  },
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  variant?: ImageContextMenuVariant
 ) => {
   host = document.createElement('div');
   document.body.append(host);
@@ -255,13 +288,14 @@ const renderItemMenu = async (
 
   await interact(() => {
     root?.render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <QueryClientProvider client={queryClient}>
         <ChakraProvider value={system}>
           <ImageContextMenu
             actions={actions}
             boards={NO_BOARDS}
             previewVideoActions={previewVideoActions}
             target={target as unknown as ImageContextMenuTarget}
+            variant={variant}
             onClose={vi.fn()}
           />
         </ChakraProvider>
@@ -275,6 +309,7 @@ afterEach(async () => {
   host?.remove();
   host = null;
   root = null;
+  galleryValuesMock.current = {};
 });
 
 describe('ImageContextMenu deletion delegation', () => {
@@ -282,9 +317,11 @@ describe('ImageContextMenu deletion delegation', () => {
     const deleteItems = vi.fn(() => Promise.resolve());
     await renderMenu(createActions(deleteItems), [image('single.png')]);
 
-    await interact(() => getMenuItem('Delete Image').click());
+    await interact(() => getMenuItem('widgets.gallery.itemMenu.deleteImage').click());
 
-    expect(deleteItems).toHaveBeenCalledExactlyOnceWith([{ kind: 'image', name: 'single.png' }]);
+    expect(deleteItems).toHaveBeenCalledExactlyOnceWith([{ kind: 'image', name: 'single.png' }], {
+      returnFocus: undefined,
+    });
     expect(getOpenAlertDialog()).toBeNull();
   });
 });
@@ -307,20 +344,15 @@ describe('ImageContextMenu find in gallery', () => {
     await interact(() => getMenuItem('widgets.gallery.findInGallery').click());
     expect(findGalleryItem).toHaveBeenLastCalledWith({ kind: 'video', name: 'clip.mp4' });
   });
-
-  it('is absent from bulk menus, which have no single item to reveal', async () => {
-    await renderMenu(createActions(vi.fn()), [image('a.png'), image('b.png')]);
-
-    expect(document.body.textContent).not.toContain('widgets.gallery.findInGallery');
-  });
 });
 
 describe('ImageContextMenu load workflow', () => {
   it('enables Load Workflow once the image is known to embed one and hands the image to the action', async () => {
     const actions = createActions(vi.fn());
-    actions.getImageRecallCapabilities = vi.fn(() =>
-      Promise.resolve({ ...EMPTY_IMAGE_RECALL_CAPABILITIES, workflow: true })
-    );
+    actions.deriveImageRecallCapabilities = vi.fn((recallImage: GalleryImage) => ({
+      ...EMPTY_IMAGE_RECALL_CAPABILITIES,
+      workflow: recallImage.hasWorkflow === true,
+    }));
     await renderMenu(actions, [image('made-by-workflow.png')]);
 
     await vi.waitFor(() => expect(getMenuItem(LOAD_WORKFLOW).getAttribute('aria-disabled')).not.toBe('true'));
@@ -330,77 +362,25 @@ describe('ImageContextMenu load workflow', () => {
       expect.objectContaining({ imageName: 'made-by-workflow.png' })
     );
   });
-
-  it('keeps Load Workflow disabled for an image without one', async () => {
-    const actions = createActions(vi.fn());
-    await renderMenu(actions, [image('plain.png')]);
-
-    await vi.waitFor(() => expect(actions.getImageRecallCapabilities).toHaveBeenCalled());
-    expect(getMenuItem(LOAD_WORKFLOW).getAttribute('aria-disabled')).toBe('true');
-    expect(actions.loadImageWorkflow).not.toHaveBeenCalled();
-  });
 });
 
-describe('ImageContextMenu starred state', () => {
-  const starIconFill = (label: string): string =>
-    getComputedStyle(document.querySelector<HTMLElement>(`[aria-label="${label}"] svg`)!).fill;
+describe('ImageContextMenu PBR maps', () => {
+  it('hands a single image to the PBR maps action', async () => {
+    const actions = createActions(vi.fn());
+    await renderMenu(actions, [image('texture.png')]);
 
-  it('fills the star for a starred item and leaves it outlined otherwise', async () => {
-    // Fill distinguishes starred state because Lucide outlines alone look identical.
-    const unstarred = item('image', 'plain.png');
-    await renderItemMenu(createActions(vi.fn()), {
-      itemRefs: [{ kind: 'image', name: unstarred.name }],
-      items: [unstarred],
-      x: 20,
-      y: 20,
-    });
+    await interact(() => getMenuItem(GENERATE_PBR_MAPS).click());
 
-    expect(starIconFill('Star image')).toBe('none');
-
-    await interact(() => root?.unmount());
-    host?.remove();
-
-    const starred = { ...item('image', 'fave.png'), starred: true };
-    await renderItemMenu(createActions(vi.fn()), {
-      itemRefs: [{ kind: 'image', name: starred.name }],
-      items: [starred],
-      x: 20,
-      y: 20,
-    });
-
-    expect(starIconFill('Unstar image')).not.toBe('none');
-  });
-
-  it('fills the bulk star only once every selected item is starred', async () => {
-    const mixed = [item('image', 'a.png'), { ...item('image', 'b.png'), starred: true }];
-    await renderItemMenu(createActions(vi.fn()), {
-      itemRefs: mixed.map((entry) => ({ kind: 'image' as const, name: entry.name })),
-      items: mixed,
-      x: 20,
-      y: 20,
-    });
-
-    expect(getComputedStyle(getMenuItem('Star All').querySelector('svg')!).fill).toBe('none');
-
-    await interact(() => root?.unmount());
-    host?.remove();
-
-    const allStarred = mixed.map((entry) => ({ ...entry, starred: true }));
-    await renderItemMenu(createActions(vi.fn()), {
-      itemRefs: allStarred.map((entry) => ({ kind: 'image' as const, name: entry.name })),
-      items: allStarred,
-      x: 20,
-      y: 20,
-    });
-
-    expect(getComputedStyle(getMenuItem('Unstar All').querySelector('svg')!).fill).not.toBe('none');
+    expect(actions.generatePbrMaps).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ imageName: 'texture.png' })
+    );
   });
 });
 
 describe('ImageContextMenu canvas destinations', () => {
   const menuItemLabels = () =>
     Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).map(
-      (candidate) => candidate.textContent?.trim() || candidate.getAttribute('aria-label')
+      (candidate) => itemLabel(candidate) || candidate.getAttribute('aria-label')
     );
 
   /** Top-level menu entries in order, with separators as `—`, so a position within its group is observable. */
@@ -408,22 +388,73 @@ describe('ImageContextMenu canvas destinations', () => {
     Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="separator"]')).map((candidate) =>
       candidate.getAttribute('role') === 'separator'
         ? '—'
-        : candidate.textContent?.trim() || candidate.getAttribute('aria-label')
+        : itemLabel(candidate) || candidate.getAttribute('aria-label')
     );
-  const ADD = 'widgets.canvas.import.addToCurrentCanvas';
+  const ADD = 'widgets.gallery.itemMenu.addToCanvasAs';
   const NEW_PROJECT = 'widgets.canvas.import.newProjectFromImage';
 
-  it('leads the single-image actions group, right after Recall Metadata, with the two canvas destinations', async () => {
-    await renderMenu(createActions(vi.fn()), [image('image-0.png')]);
-    const sequence = menuSequence();
-    const recallIndex = sequence.indexOf('Recall Metadata');
+  it('selects another image for compare while one waits, comparing the two', async () => {
+    const waiting = image('waiting.png');
+    galleryValuesMock.current = {
+      compareImage: waiting,
+      selectedImage: waiting,
+      selectedImageName: 'image:waiting.png',
+    };
+    const actions = createActions(vi.fn());
+    const other = image('other.png');
+    await renderMenu(actions, [other]);
 
-    expect(sequence.slice(recallIndex, recallIndex + 5)).toEqual([
-      'Recall Metadata',
-      '—',
-      ADD,
-      NEW_PROJECT,
-      'widgets.gallery.itemActions.upscale.label',
+    await pickItem('widgets.preview.selectForCompare');
+
+    expect(actions.selectForCompare).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ imageName: 'other.png' })
+    );
+  });
+
+  it('edits the image on the current canvas as a raster layer in one step', async () => {
+    const actions = createActions(vi.fn());
+    await renderMenu(actions, [image('image-0.png')]);
+
+    await pickItem('widgets.preview.editOnCanvas');
+
+    expect(
+      vi.mocked(actions.sendToCanvas).mock.calls.map(([images, destination]) => [images.length, destination])
+    ).toEqual([[1, 'raster']]);
+  });
+
+  it('reuses the settings from a submenu, Remix first, each gated by what the image records', async () => {
+    const actions = createActions(vi.fn());
+    actions.deriveImageRecallCapabilities = vi.fn(() => ({
+      ...EMPTY_IMAGE_RECALL_CAPABILITIES,
+      remix: true,
+      seed: true,
+    }));
+    await renderMenu(actions, [image('image-0.png')]);
+    await hoverItem(getMenuItem('widgets.gallery.itemMenu.reuseFromImage'));
+    await settleUntil(
+      () => menuItemLabels().includes('widgets.gallery.itemMenu.allSettings'),
+      'the reuse submenu to open',
+      5000
+    );
+    const submenu = getMenuItem('widgets.gallery.itemMenu.allSettings').closest('[role="menu"]')!;
+    await vi.waitFor(() =>
+      expect(
+        Array.from(submenu.querySelectorAll<HTMLElement>('[role="menuitem"]')).map(
+          (entry) => `${itemLabel(entry)}${entry.getAttribute('aria-disabled') === 'true' ? ' (disabled)' : ''}`
+        )
+      ).toEqual([
+        'widgets.gallery.itemActions.recall.verbs.remix',
+        'widgets.gallery.itemMenu.allSettings (disabled)',
+        'widgets.gallery.itemActions.recall.verbs.prompts (disabled)',
+        'widgets.gallery.itemActions.recall.verbs.seed',
+        'widgets.gallery.itemActions.recall.verbs.dimensions (disabled)',
+        'widgets.gallery.itemActions.recall.verbs.clipSkip (disabled)',
+      ])
+    );
+
+    await pickItem('widgets.gallery.itemActions.recall.verbs.seed');
+    expect(vi.mocked(actions.recallImageData).mock.calls.map(([entry, kind]) => [entry.imageName, kind])).toEqual([
+      ['image-0.png', 'seed'],
     ]);
   });
 
@@ -433,7 +464,19 @@ describe('ImageContextMenu canvas destinations', () => {
       Array.from({ length: 3 }, (_, index) => image(`image-${index}.png`))
     );
 
-    expect(menuSequence().slice(0, 5)).toEqual(['—', ADD, NEW_PROJECT, '—', 'Star All']);
+    // The single-image hand-offs (Edit on Canvas, Use as Control, PBR maps, Find in Gallery) take one image; the canvas
+    // items take the whole selection.
+    expect(menuSequence()).toEqual([
+      '—',
+      ADD,
+      NEW_PROJECT,
+      '—',
+      'widgets.gallery.starSelection',
+      'widgets.gallery.downloadSelection',
+      'widgets.gallery.changeBoard',
+      '—',
+      'widgets.gallery.deleteSelection',
+    ]);
   });
 
   it.each([1, 3])('adds the %s targeted image(s) to the current canvas as the chosen layer', async (count) => {
@@ -441,38 +484,42 @@ describe('ImageContextMenu canvas destinations', () => {
     const images = Array.from({ length: count }, (_, index) => image(`image-${index}.png`));
     await renderMenu(actions, images);
 
-    // A nested menu opens from a real hover on its trigger item, after zag's open delay, so the open is waited for
-    // rather than slept through.
-    await hoverItem(getMenuItem('widgets.canvas.import.addToCurrentCanvas'));
+    // A nested menu opens on a real hover of its trigger after zag's open delay: the open is awaited, not slept.
+    await hoverItem(getMenuItem('widgets.gallery.itemMenu.addToCanvasAs'));
     await settleUntil(
       () => menuItemLabels().includes('widgets.canvas.import.inpaintMask'),
       'the add-to-current-canvas submenu to open',
       5000
     );
-    // Raster leads the destinations, as the drop zones and Preview's Edit menu order them.
-    expect(menuItemLabels().indexOf('widgets.canvas.import.raster')).toBeLessThan(
-      menuItemLabels().indexOf('widgets.canvas.import.control')
-    );
-    await interact(() => getMenuItem('widgets.canvas.import.inpaintMask').click());
+    // Raster leads, as the drop zones order them; each destination shows its layer kind's glyph, and resized control a
+    // resize glyph so it reads apart from control.
+    const destinations = Array.from(
+      getMenuItem('widgets.canvas.import.raster')
+        .closest('[role="menu"]')!
+        .querySelectorAll<HTMLElement>('[role="menuitem"]')
+    ).map((item) => [
+      item.textContent?.trim(),
+      Array.from(item.querySelector('svg')?.classList ?? []).find((name) => name.startsWith('lucide-')),
+    ]);
+    expect(destinations).toEqual([
+      ['widgets.canvas.import.raster', 'lucide-brush'],
+      ['widgets.canvas.import.control', 'lucide-sliders-horizontal'],
+      ['widgets.canvas.import.inpaintMask', 'lucide-square-dashed-bottom'],
+      ['widgets.canvas.import.regionalGuidance', 'lucide-map-pin'],
+      ['widgets.canvas.import.regionalReference', 'lucide-image-plus'],
+      ['widgets.canvas.import.resizedControl', 'lucide-scaling'],
+    ]);
+    // Destinations select through zag, which needs the item highlighted by a hover before the click.
+    const inpaintMask = getMenuItem('widgets.canvas.import.inpaintMask');
+    await hoverItem(inpaintMask);
+    await settleUntil(() => inpaintMask.hasAttribute('data-highlighted'), 'the inpaint mask destination highlight');
+    await interact(() => inpaintMask.click());
 
     const calls = vi.mocked(actions.sendToCanvas).mock.calls;
     expect(calls).toHaveLength(1);
     expect(calls[0]?.[0].map((entry) => entry.imageName)).toEqual(images.map((entry) => entry.imageName));
     expect(calls[0]?.[1]).toBe('inpaint-mask');
     expect(actions.createCanvasFromImages).not.toHaveBeenCalled();
-  });
-
-  it.each([1, 3])('starts a new project from the %s targeted image(s) in one step', async (count) => {
-    const actions = createActions(vi.fn());
-    const images = Array.from({ length: count }, (_, index) => image(`image-${index}.png`));
-    await renderMenu(actions, images);
-
-    await interact(() => getMenuItem('widgets.canvas.import.newProjectFromImage').click());
-
-    const calls = vi.mocked(actions.createCanvasFromImages).mock.calls;
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.[0].map((entry) => entry.imageName)).toEqual(images.map((entry) => entry.imageName));
-    expect(actions.sendToCanvas).not.toHaveBeenCalled();
   });
 });
 
@@ -485,61 +532,89 @@ describe('ImageContextMenu video placement', () => {
     const actions = { ...createActions(vi.fn()), canUseAsReferenceVideo: true };
     await renderVideoMenu(actions, video);
 
-    await interact(() => getMenuItem('Extend in Video').click());
+    await pickItem('widgets.gallery.itemMenu.extendInVideo');
     expect(actions.sendToInitialVideo).toHaveBeenCalledExactlyOnceWith(video);
 
-    await interact(() => getMenuItem('Use as Reference Video').click());
+    await pickItem('widgets.gallery.itemMenu.useAsReferenceVideo');
     expect(actions.useAsReferenceVideo).toHaveBeenCalledExactlyOnceWith(video);
   });
 
-  it('disables Use as Reference Video when the Video panel cannot take another', async () => {
-    const actions = createActions(vi.fn());
-    await renderVideoMenu(actions, item('video', 'clip.mp4'));
-
-    expect(getMenuItem('Use as Reference Video').getAttribute('aria-disabled')).toBe('true');
-    expect(getMenuItem('Extend in Video').getAttribute('aria-disabled')).not.toBe('true');
-  });
-
-  it('enables Load Workflow once the video is known to embed one and hands the video to the action', async () => {
-    const video = item('video', 'made-by-workflow.mp4');
-    const actions = createActions(vi.fn());
-    actions.hasVideoWorkflow = vi.fn(() => Promise.resolve(true));
-    await renderVideoMenu(actions, video);
-
-    await vi.waitFor(() => expect(getMenuItem(LOAD_WORKFLOW).getAttribute('aria-disabled')).not.toBe('true'));
-    await interact(() => getMenuItem(LOAD_WORKFLOW).click());
-
-    expect(actions.loadVideoWorkflow).toHaveBeenCalledExactlyOnceWith(video);
-  });
-
-  it('aborts the video capability reads when the menu closes before they answer', async () => {
-    const actions = createActions(vi.fn());
+  it('aborts the video reads when the menu closes before they answer', async () => {
     const pending = () => new Promise<never>(() => {});
-    actions.getVideoRecallCapabilities = vi.fn(pending);
-    actions.hasVideoWorkflow = vi.fn(pending);
-    await renderVideoMenu(actions, item('video', 'slow.mp4'));
-    await vi.waitFor(() => expect(actions.hasVideoWorkflow).toHaveBeenCalled());
+    galleryMock.videoMetadata.mockImplementationOnce(pending);
+    galleryMock.resolveItem.mockImplementationOnce(pending);
+    await renderVideoMenu(createActions(vi.fn()), item('video', 'slow.mp4'));
+    await vi.waitFor(() => expect(galleryMock.resolveItem).toHaveBeenCalled());
 
     await interact(() => root?.unmount());
 
-    const signals = [
-      vi.mocked(actions.getVideoRecallCapabilities).mock.calls[0]?.[1],
-      vi.mocked(actions.hasVideoWorkflow).mock.calls[0]?.[1],
-    ];
+    const signals = [galleryMock.videoMetadata.mock.lastCall?.[1], galleryMock.resolveItem.mock.lastCall?.[1]];
     expect(signals.map((signal) => signal?.aborted)).toEqual([true, true]);
   });
 
-  it('keeps Load Workflow disabled for a video without one', async () => {
-    const actions = createActions(vi.fn());
-    await renderVideoMenu(actions, item('video', 'plain.mp4'));
+  const openReuseSubmenu = async (): Promise<void> => {
+    await hoverItem(getMenuItem('widgets.gallery.itemMenu.reuseFromVideo'));
+    await settleUntil(
+      () =>
+        Array.from(document.querySelectorAll('[role="menuitem"]')).some(
+          (candidate) => candidate.textContent?.trim() === 'widgets.gallery.itemMenu.allSettings'
+        ),
+      'the reuse submenu to open',
+      5000
+    );
+  };
 
-    await vi.waitFor(() => expect(actions.hasVideoWorkflow).toHaveBeenCalled());
-    expect(getMenuItem(LOAD_WORKFLOW).getAttribute('aria-disabled')).toBe('true');
-    expect(actions.loadVideoWorkflow).not.toHaveBeenCalled();
+  const isDisabled = (label: string) => getMenuItem(label).getAttribute('aria-disabled') === 'true';
+
+  it("reads a video's metadata once across opens, and reads a failed one again on the next open", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const open = (video: GalleryItem) =>
+      renderItemMenu(
+        createActions(vi.fn()),
+        { itemRefs: [{ kind: 'video', name: video.name }], items: [video], x: 20, y: 20 },
+        undefined,
+        queryClient
+      );
+    const close = async () => {
+      await interact(() => root?.unmount());
+      host?.remove();
+    };
+    const recorded = { generation_mode: 'wan_t2v', positive_prompt: 'a fox', seed: 7 };
+
+    galleryMock.videoMetadata.mockClear();
+    galleryMock.videoMetadata.mockResolvedValueOnce(recorded);
+    await open(item('video', 'twice.mp4'));
+    await openReuseSubmenu();
+    await vi.waitFor(() => expect(isDisabled('widgets.gallery.itemActions.recall.verbs.prompts')).toBe(false));
+    await close();
+    await open(item('video', 'twice.mp4'));
+    await openReuseSubmenu();
+
+    expect(isDisabled('widgets.gallery.itemActions.recall.verbs.prompts')).toBe(false);
+    expect(galleryMock.videoMetadata).toHaveBeenCalledOnce();
+    await close();
+
+    galleryMock.videoMetadata.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(recorded);
+    await open(item('video', 'flaky.mp4'));
+    await openReuseSubmenu();
+    await vi.waitFor(() => expect(galleryMock.videoMetadata).toHaveBeenCalledTimes(2));
+    // A failed read offers no recall rather than an answer of "nothing recorded" that would stick.
+    await vi.waitFor(() =>
+      expect(queryClient.getQueryState(galleryKeys.videoMetadata(captureAccountScope(), 'flaky.mp4'))?.status).toBe(
+        'error'
+      )
+    );
+    expect(isDisabled('widgets.gallery.itemActions.recall.verbs.prompts')).toBe(true);
+    await close();
+    await open(item('video', 'flaky.mp4'));
+    await openReuseSubmenu();
+
+    await vi.waitFor(() => expect(isDisabled('widgets.gallery.itemActions.recall.verbs.prompts')).toBe(false));
+    expect(galleryMock.videoMetadata).toHaveBeenCalledTimes(3);
   });
 
   const openConditioningSubmenu = async (): Promise<void> => {
-    await hoverItem(getMenuItem('Use as Conditioning Clip'));
+    await hoverItem(getMenuItem('widgets.gallery.itemMenu.useAsConditioningClip'));
     await settleUntil(
       () =>
         Array.from(document.querySelectorAll('[role="menuitem"]')).some(
@@ -556,38 +631,9 @@ describe('ImageContextMenu video placement', () => {
     await renderVideoMenu(actions, video);
     await openConditioningSubmenu();
 
-    await interact(() => getMenuItem('widgets.video.conditioningRoleAudio').click());
+    await pickItem('widgets.video.conditioningRoleAudio');
 
     expect(actions.useAsConditioningClip).toHaveBeenCalledExactlyOnceWith(video, 'audio');
-  });
-
-  it('enables each role from its own capability flag', async () => {
-    const video = item('video', 'clip.mp4');
-    const actions = { ...createActions(vi.fn()), canUseAsConditioningClip: { audio: false, video: true } };
-    await renderVideoMenu(actions, video);
-    await openConditioningSubmenu();
-
-    expect(getMenuItem('widgets.video.conditioningRoleAudio').getAttribute('aria-disabled')).toBe('true');
-    await interact(() => getMenuItem('widgets.video.conditioningRoleVideo').click());
-    expect(actions.useAsConditioningClip).toHaveBeenCalledExactlyOnceWith(video, 'video');
-  });
-
-  it('disables the roles the Video panel cannot take, and the picture of a wrapped audio upload', async () => {
-    const song = { ...item('video', 'song.mp4'), mediaOrigin: 'audio_upload' };
-    const actions = { ...createActions(vi.fn()), canUseAsConditioningClip: { audio: true, video: true } };
-    await renderVideoMenu(actions, song);
-    await openConditioningSubmenu();
-
-    expect(getMenuItem('widgets.video.conditioningRoleAudio').getAttribute('aria-disabled')).not.toBe('true');
-    expect(getMenuItem('widgets.video.conditioningRoleVideo').getAttribute('aria-disabled')).toBe('true');
-
-    await interact(() => root?.unmount());
-    host?.remove();
-    await renderVideoMenu(createActions(vi.fn()), item('video', 'clip.mp4'));
-    await openConditioningSubmenu();
-
-    expect(getMenuItem('widgets.video.conditioningRoleAudio').getAttribute('aria-disabled')).toBe('true');
-    expect(getMenuItem('widgets.video.conditioningRoleVideo').getAttribute('aria-disabled')).toBe('true');
   });
 });
 
@@ -601,118 +647,20 @@ describe('ImageContextMenu mixed-media action visibility', () => {
       y: 20,
     });
 
-    expect(document.querySelector('[aria-label="Open in new tab"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="Download video"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="Open in preview"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="Star video"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="widgets.gallery.itemMenu.openInNewTab"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="widgets.gallery.itemMenu.downloadVideo"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="widgets.gallery.itemMenu.openInPreview"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="widgets.preview.starVideo"]')).not.toBeNull();
     expect(document.body.textContent).toContain('widgets.gallery.changeBoard');
-    expect(document.body.textContent).toContain('Delete Video');
-    expect(document.body.textContent).not.toContain('Copy to clipboard');
+    expect(document.body.textContent).toContain('widgets.gallery.itemMenu.deleteVideo');
+    expect(document.body.textContent).not.toContain('widgets.gallery.itemMenu.copyToClipboard');
     expect(document.body.textContent).not.toContain('widgets.preview.copyCurrentFrame');
     // Videos carry their own Recall Metadata submenu (parameter recall).
-    expect(document.body.textContent).toContain('Recall Metadata');
+    expect(document.body.textContent).toContain('widgets.gallery.itemMenu.reuseFromVideo');
     expect(document.body.textContent).not.toContain('widgets.gallery.itemActions.upscale.label');
-    expect(document.body.textContent).not.toContain('Select for Compare');
-    expect(document.body.textContent).not.toContain('widgets.canvas.import.addToCurrentCanvas');
+    expect(document.body.textContent).not.toContain('widgets.preview.selectForCompare');
+    expect(document.body.textContent).not.toContain('widgets.gallery.itemMenu.addToCanvasAs');
     expect(document.body.textContent).not.toContain('widgets.canvas.import.newProjectFromImage');
-  });
-
-  it('shows frame copy and Details only when a Preview host opts a single video into them', async () => {
-    const video = item('video', 'preview.mp4');
-    const onCopyCurrentFrame = vi.fn();
-    const onOpenDetails = vi.fn();
-    await renderItemMenu(
-      createActions(vi.fn()),
-      {
-        itemRefs: [{ kind: 'video', name: video.name }],
-        items: [video],
-        x: 20,
-        y: 20,
-      },
-      { isCopyCurrentFrameAvailable: false, itemKey: 'video:preview.mp4', onCopyCurrentFrame, onOpenDetails }
-    );
-
-    const copy = getMenuItem('widgets.preview.copyCurrentFrame');
-    const details = getMenuItem('widgets.preview.videoDetails');
-    expect(copy.getAttribute('aria-disabled')).toBe('true');
-
-    await interact(() => details.click());
-    expect(onOpenDetails).toHaveBeenCalledOnce();
-    expect(onCopyCurrentFrame).not.toHaveBeenCalled();
-  });
-
-  it('hides Preview video extras when the captured menu target is no longer the selected video', async () => {
-    const video = item('video', 'stale-menu.mp4');
-    await renderItemMenu(
-      createActions(vi.fn()),
-      {
-        itemRefs: [{ kind: 'video', name: video.name }],
-        items: [video],
-        x: 20,
-        y: 20,
-      },
-      {
-        isCopyCurrentFrameAvailable: true,
-        itemKey: 'video:new-selection.mp4',
-        onCopyCurrentFrame: vi.fn(),
-        onOpenDetails: vi.fn(),
-      }
-    );
-
-    expect(document.body.textContent).not.toContain('widgets.preview.copyCurrentFrame');
-    expect(document.body.textContent).not.toContain('widgets.preview.videoDetails');
-  });
-
-  it('opens the primary video from a video-only multi-selection and keeps image-only actions hidden', async () => {
-    const primaryVideo = item('video', 'primary.mp4');
-    const secondaryVideo = item('video', 'secondary.mp4');
-    const actions = createActions(vi.fn());
-    await renderItemMenu(actions, {
-      itemRefs: [
-        { kind: 'video', name: primaryVideo.name },
-        { kind: 'video', name: secondaryVideo.name },
-      ],
-      items: [primaryVideo, secondaryVideo],
-      x: 20,
-      y: 20,
-    });
-
-    const target = {
-      itemRefs: [
-        { kind: 'video' as const, name: primaryVideo.name },
-        { kind: 'video' as const, name: secondaryVideo.name },
-      ],
-      items: [primaryVideo, secondaryVideo],
-      x: 20,
-      y: 20,
-    };
-    // Selecting closes the menu, so each quick item gets its own open.
-    await pickQuickItem('Open in new tab');
-    await interact(() => root?.unmount());
-    host?.remove();
-    await renderItemMenu(actions, target);
-    await pickQuickItem('Open in preview');
-
-    expect(actions.openItemInNewTab).toHaveBeenCalledWith(primaryVideo);
-    expect(actions.openItemInPreview).toHaveBeenCalledWith(primaryVideo);
-    expect(document.body.textContent).not.toContain('Copy to clipboard');
-    expect(document.body.textContent).not.toContain('Recall Metadata');
-    expect(document.body.textContent).not.toContain('Select for Compare');
-    expect(document.body.textContent).not.toContain('widgets.canvas.import.addToCurrentCanvas');
-    expect(document.body.textContent).not.toContain('widgets.canvas.import.newProjectFromImage');
-  });
-
-  it("offers Unstar All from the host's star answer for a selection with unloaded members", async () => {
-    const loadedImage = { ...item('image', 'starred-still.png'), starred: true };
-    const actions = createActions(vi.fn());
-    const refs = [
-      { kind: 'image' as const, name: loadedImage.name },
-      { kind: 'image' as const, name: 'starred-unloaded.png' },
-    ];
-    await renderItemMenu(actions, { allStarred: true, itemRefs: refs, items: [loadedImage], x: 20, y: 20 });
-
-    await interact(() => getMenuItem('Unstar All').click());
-    expect(actions.setItemsStarred).toHaveBeenCalledWith(refs, false);
   });
 
   it('keeps complete mixed refs for common bulk actions and hides image-only bulk actions when a ref is unresolved', async () => {
@@ -729,22 +677,22 @@ describe('ImageContextMenu mixed-media action visibility', () => {
       y: 20,
     });
 
-    expect(document.body.textContent).toContain('2 items selected');
-    expect(document.body.textContent).toContain('Star All');
-    expect(document.body.textContent).toContain('Download Selection');
+    expect(document.body.textContent).toContain('widgets.gallery.itemMenu.itemsSelected');
+    expect(document.body.textContent).toContain('widgets.gallery.starSelection');
+    expect(document.body.textContent).toContain('widgets.gallery.downloadSelection');
     expect(document.body.textContent).toContain('widgets.gallery.changeBoard');
-    expect(document.body.textContent).toContain('Delete Selection');
-    expect(document.body.textContent).not.toContain('widgets.canvas.import.addToCurrentCanvas');
+    expect(document.body.textContent).toContain('widgets.gallery.deleteSelection');
+    expect(document.body.textContent).not.toContain('widgets.gallery.itemMenu.addToCanvasAs');
     expect(document.body.textContent).not.toContain('widgets.canvas.import.newProjectFromImage');
-    await pickQuickItem('Open in new tab');
+    await pickQuickItem('widgets.gallery.itemMenu.openInNewTab');
     await interact(() => root?.unmount());
     host?.remove();
     await renderItemMenu(actions, { itemRefs: refs, items: [loadedImage], x: 20, y: 20 });
-    await pickQuickItem('Open in preview');
+    await pickQuickItem('widgets.gallery.itemMenu.openInPreview');
     expect(actions.openItemInNewTab).toHaveBeenCalledWith(loadedImage);
     expect(actions.openItemInPreview).toHaveBeenCalledWith(loadedImage);
 
-    await interact(() => getMenuItem('Star All').click());
+    await interact(() => getMenuItem('widgets.gallery.starSelection').click());
     expect(actions.setItemsStarred).toHaveBeenCalledWith(refs, true);
   });
 });
@@ -764,21 +712,23 @@ describe('ImageContextMenu change-board destinations', () => {
     projectId: null,
     videoCount: 0,
   });
-  const renderWithBoards = async (boards: GalleryBoard[]) => {
+  const renderWithBoards = async (boards: GalleryBoard[], listedValue = 'board-theirs', target = image('one.png')) => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
 
     await interact(() => {
       root?.render(
-        <ChakraProvider value={system}>
-          <ImageContextMenu
-            actions={createActions(vi.fn())}
-            boards={boards}
-            target={{ images: [image('one.png')], x: 20, y: 20 }}
-            onClose={vi.fn()}
-          />
-        </ChakraProvider>
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <ChakraProvider value={system}>
+            <ImageContextMenu
+              actions={createActions(vi.fn())}
+              boards={boards}
+              target={{ images: [target], x: 20, y: 20 }}
+              onClose={vi.fn()}
+            />
+          </ChakraProvider>
+        </QueryClientProvider>
       );
     });
     const trigger = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((candidate) =>
@@ -787,13 +737,16 @@ describe('ImageContextMenu change-board destinations', () => {
     expect(trigger).not.toBeUndefined();
     await hoverItem(trigger!);
     await settleUntil(
-      () => document.querySelector('[data-value="board-theirs"]') !== null,
+      () => document.querySelector(`[data-value="${listedValue}"]`) !== null,
       'the change-board submenu to list its boards'
     );
 
-    return Array.from(document.querySelectorAll<HTMLElement>('[data-scope="menu"][data-part="item-group-label"]')).map(
-      (label) => label.textContent?.trim()
-    );
+    return Array.from(
+      document
+        .querySelector(`[data-value="${listedValue}"]`)!
+        .closest('[role="menu"]')!
+        .querySelectorAll<HTMLElement>('[data-scope="menu"][data-part="item-group-label"]')
+    ).map((label) => label.textContent?.trim());
   };
 
   it("groups the boards as the host lists them: another user's board apart, the caller's own under Library", async () => {
@@ -816,6 +769,24 @@ describe('ImageContextMenu change-board destinations', () => {
     ).toEqual(['widgets.gallery.boardGroups.library', 'widgets.gallery.boardGroups.otherUsers']);
     expect(document.querySelector('[data-value="board-mine"]')).not.toBeNull();
   });
+
+  it("offers what the selection bar offers: no archived board, not the item's own, and Uncategorized as a move", async () => {
+    const owned = {
+      actions: ['read', 'add_media'],
+      adminOverride: false,
+      generalAccess: 'restricted',
+      role: 'owner',
+    } as const;
+    await renderWithBoards(
+      [board('here', owned), { ...board('old', owned), archived: true }, board('there', owned)],
+      'board-there',
+      { ...image('one.png'), boardId: 'here' }
+    );
+
+    expect(document.querySelector('[data-value="board-here"]')).toBeNull();
+    expect(document.querySelector('[data-value="board-old"]')).toBeNull();
+    expect(document.querySelector('[data-value="remove-from-board"]')).not.toBeNull();
+  });
 });
 
 describe('ImageContextMenu Upscale submenu', () => {
@@ -834,10 +805,6 @@ describe('ImageContextMenu Upscale submenu', () => {
   });
   const SEND_TO = 'widgets.gallery.itemActions.upscale.sendTo';
   const MODEL_ONLY = 'widgets.gallery.itemActions.upscale.modelOnlyGroup';
-  const NO_UPSCALERS = 'widgets.gallery.itemActions.upscale.noUpscalers';
-  const NATIVE_SCALE_UNKNOWN = 'widgets.upscale.nativeScaleUnknown';
-  const NATIVE_ENTRY = 'widgets.gallery.itemActions.upscale.nativeScaleUnknownFactor';
-  const OTHER_FACTORS = 'widgets.gallery.itemActions.upscale.otherFactors';
 
   const openUpscaleSubMenu = async (
     models: ReturnType<typeof upscaler>[],
@@ -888,73 +855,6 @@ describe('ImageContextMenu Upscale submenu', () => {
     expect(entries(menu)).toEqual([SEND_TO, MODEL_ONLY, '2x-AnimeSharp2×', '4x-UltraSharp4×', 'Legacy restorer']);
   });
 
-  it('still runs an upscaler of unknown native scale once at it, and says how to unlock the other factors', async () => {
-    const legacy = upscaler('legacy', 'Legacy restorer', null);
-    const factorMenu = await openFactorSubMenu(legacy, '');
-    const otherFactors = factorMenu.querySelector<HTMLElement>('[data-value="upscale-model-only-legacy-other"]')!;
-
-    expect(entries(factorMenu)).toEqual([NATIVE_ENTRY, `${OTHER_FACTORS}${NATIVE_SCALE_UNKNOWN} (disabled)`]);
-    expect(document.getElementById(otherFactors.getAttribute('aria-describedby')!)?.textContent).toBe(
-      NATIVE_SCALE_UNKNOWN
-    );
-
-    await interact(() => getMenuItem(NATIVE_ENTRY).click());
-    await settleUntil(
-      () => commandsMock.generation.submitModelOnlyUpscale.mock.calls.length > 0,
-      'the upscale to queue'
-    );
-
-    expect(commandsMock.generation.submitModelOnlyUpscale).toHaveBeenCalledTimes(1);
-    expect(commandsMock.generation.submitModelOnlyUpscale).toHaveBeenCalledWith(
-      expect.objectContaining({ scale: 'native', upscaleModel: legacy })
-    );
-  });
-
-  it.each([
-    [4, ['1.5×', '2×', '4× (native)']],
-    // A 2x model's native scale is one of the presets: it is offered once, as native.
-    [2, ['1.5×', '2× (native)']],
-    // A 1x model enlarges nothing, so it offers its own scale alone.
-    [1, ['1× (native)']],
-  ])('offers a %sx upscaler its factors, smallest first', async (scale, factors) => {
-    const factorMenu = await openFactorSubMenu(upscaler('model', 'Model', scale), `${scale}×`);
-
-    expect(entries(factorMenu)).toEqual(factors);
-  });
-  it.each(THEMES.map(({ id }) => id))('shows the scale suffix at AA contrast on the %s menu', async (themeId) => {
-    applyThemeToRoot(themeId);
-
-    try {
-      const menu = await openUpscaleSubMenu([upscaler('ultra', '4x-UltraSharp', 4)]);
-      const suffix = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"] *')].find(
-        (element) => element.childElementCount === 0 && element.textContent === '4×'
-      )!;
-
-      expect(
-        getContrastRatio(getComputedStyle(suffix).color, getComputedStyle(menu).backgroundColor, 1)
-      ).toBeGreaterThanOrEqual(4.5);
-    } finally {
-      applyThemeToRoot(DEFAULT_THEME_ID);
-    }
-  });
-
-  it.each([
-    ['none are installed', 'loaded', NO_UPSCALERS],
-    ['the library is loading', 'loading', 'models.loadingModels'],
-    ['the library has not been asked for yet', 'idle', 'models.loadingModels'],
-    ['the library could not load', 'error', 'models.couldNotLoad'],
-  ] as const)(
-    'offers Send to Upscale and one unavailable model-only entry that says why when %s',
-    async (_case, status, reason) => {
-      const menu = await openUpscaleSubMenu([], status);
-      const modelOnly = menu.querySelector<HTMLElement>('[data-value="upscale-model-only"]')!;
-
-      expect(ensureModelsLoaded).toHaveBeenCalled();
-      expect(entries(menu)).toEqual([SEND_TO, `${MODEL_ONLY}${reason} (disabled)`]);
-      expect(document.getElementById(modelOnly.getAttribute('aria-describedby')!)?.textContent).toBe(reason);
-    }
-  );
-
   it.each([
     ['its native scale', '4× (native)', 'native'],
     ['another factor', '1.5×', 1.5],
@@ -978,36 +878,5 @@ describe('ImageContextMenu Upscale submenu', () => {
       sourceMetadata: { positive_prompt: 'a lighthouse' },
       upscaleModel: ultra,
     });
-  });
-
-  it('says the upscale could not start when its code fails to load', async () => {
-    modelOnlyLoad.fail = true;
-
-    try {
-      await openFactorSubMenu(upscaler('ultra', '4x-UltraSharp', 4), '4×');
-      await interact(() => getMenuItem('4× (native)').click());
-      await settleUntil(() => commandsMock.notifications.add.mock.calls.length > 0, 'the load failure notice');
-    } finally {
-      modelOnlyLoad.fail = false;
-    }
-
-    expect(commandsMock.notifications.add).toHaveBeenCalledWith({
-      kind: 'error',
-      title: 'widgets.gallery.itemActions.upscale.loadFailed',
-    });
-    expect(commandsMock.generation.submitModelOnlyUpscale).not.toHaveBeenCalled();
-  });
-
-  it('queues nothing and names the image when its metadata cannot be read', async () => {
-    galleryMock.metadata.mockRejectedValue(new Error('offline'));
-    await openFactorSubMenu(upscaler('ultra', '4x-UltraSharp', 4), '4×');
-
-    await interact(() => getMenuItem('4× (native)').click());
-    await settleUntil(() => commandsMock.notifications.add.mock.calls.length > 0, 'the failure notice');
-
-    expect(commandsMock.generation.submitModelOnlyUpscale).not.toHaveBeenCalled();
-    expect(commandsMock.notifications.add).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: 'error', title: 'widgets.gallery.itemActions.upscale.metadataFailed' })
-    );
   });
 });

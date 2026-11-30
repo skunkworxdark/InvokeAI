@@ -10,8 +10,8 @@ import { useGalleryUi } from './GalleryUiContext';
 import { useGalleryWidget } from './GalleryWidgetContext';
 
 /**
- * How an arrow moves: `select` replaces the selection with the next tile, `extend` selects the range from the anchor
- * to it, and `focus` moves keyboard focus alone, so a toggle can then build a discontiguous selection.
+ * How an arrow moves: `select` replaces the selection with the next tile, `extend` selects the range from the anchor to
+ * it, and `focus` moves keyboard focus alone, so a toggle can then build a discontiguous selection.
  */
 export type GalleryNavigationMode = 'extend' | 'focus' | 'select';
 
@@ -23,7 +23,7 @@ export interface GalleryUnloadedNavigationRequest {
 
 const GALLERY_HOTKEYS = [
   ['gallery.selectAllOnPage', 'widgets.gallery.commands.selectAllOnPage', null, ['mod+a']],
-  ['gallery.clearSelection', 'widgets.gallery.commands.clearSelection', null, ['esc']],
+  ['gallery.clearSelection', 'widgets.gallery.commands.clearSelection', null, []],
   ['gallery.galleryNavUp', 'widgets.gallery.commands.navigationUp', ['up', 'select'], ['arrowup']],
   ['gallery.galleryNavRight', 'widgets.gallery.commands.navigationRight', ['right', 'select'], ['arrowright']],
   ['gallery.galleryNavDown', 'widgets.gallery.commands.navigationDown', ['down', 'select'], ['arrowdown']],
@@ -66,10 +66,7 @@ const GALLERY_HOTKEYS = [
   readonly string[],
 ])[];
 
-/**
- * Read current handler state without re-registering commands on selection changes, avoiding palette and hotkey
- * churn.
- */
+/** Read current handler state without re-registering commands on selection changes (palette and hotkey churn). */
 export const useGalleryGridHotkeys = ({
   actionSelectionRefs,
   columnCount,
@@ -89,19 +86,16 @@ export const useGalleryGridHotkeys = ({
   actionSelectionRefs: GalleryItemRef[];
   columnCount: number;
   /**
-   * Where the arrow keys step from, in priority order: the tile holding keyboard focus, the followed session, the
-   * selected item. The first the grid shows is the cursor.
+   * Where arrows step from, by priority: the focused tile, the followed session, the selection; the first shown wins.
    */
   getCursorCandidates: () => (string | null)[];
   /** Where focus returns from a dialog a command opens; undefined leaves that to the dialog. */
   getDialogReturnFocus: () => (() => HTMLElement | null) | undefined;
   /** The first thumbnail in view: where the arrows land when no cursor is on screen. */
   getFirstVisibleTileKey: () => string | null;
-  /** The thumbnail holding keyboard focus, if any. */
   getFocusedItem: () => GalleryItem | null;
   /**
-   * Applies `select` (none for a focus-only move), brings the entry's tile into view, and moves keyboard focus there
-   * when the grid holds it.
+   * Applies `select` (none for focus-only moves), brings the tile into view, and focuses it while the grid has focus.
    */
   moveToEntry: (entry: GalleryNavigationEntry, select: (() => void) | null) => void;
   /** The arrow-key sections in visual order: the starred strip, in progress, the listing. */
@@ -121,13 +115,13 @@ export const useGalleryGridHotkeys = ({
   toggleItem: (item: GalleryItem) => void;
 }) => {
   const { t } = useTranslation();
-  const { actions, gallery, itemActions, runtime } = useGalleryWidget();
+  const { actions, gallery, itemActions, loadedItems, runtime } = useGalleryWidget();
   const { followProgressSession, gallery: galleryCommands } = useGalleryUi();
   // A run of Shift+arrows keeps the anchor it started from; the range it last reached says whether it is still running.
   const keyboardRangeRef = useRef<{ anchorKey: GalleryItemKey | null; reachedKey: GalleryItemKey } | null>(null);
 
-  // A run continues from its own anchor. A new one starts from the persisted primary, which outlives its tile when
-  // a sparse page leaves the viewport; a stored null would let the next step re-anchor on the moved primary.
+  // A run continues from its own anchor. A new one starts from the persisted primary, which outlives its tile when a
+  // sparse page leaves the viewport; a stored null would let the next step re-anchor on the moved primary.
   const getRangeAnchorKey = (cursorKey: string | null): GalleryItemKey | null => {
     const range = keyboardRangeRef.current;
 
@@ -232,7 +226,13 @@ export const useGalleryGridHotkeys = ({
     }
 
     if (commandId === 'gallery.deleteSelection' && actionSelectionRefs.length > 0) {
-      void itemActions.deleteItems(actionSelectionRefs, { returnFocus: getDialogReturnFocus() });
+      // A member no loaded page holds is off screen: the deletion then always asks and shows what it takes.
+      const loadedKeys = new Set(loadedItems.map(toGalleryItemKey));
+
+      void itemActions.deleteItems(actionSelectionRefs, {
+        returnFocus: getDialogReturnFocus(),
+        targetsOffScreen: actionSelectionRefs.some((ref) => !loadedKeys.has(toGalleryItemKey(ref))),
+      });
       return;
     }
 
