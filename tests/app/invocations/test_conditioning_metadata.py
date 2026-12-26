@@ -3216,3 +3216,245 @@ def test_flux3_plain_upsampler_caption_preservation_matrix(
     md = build_denoise_metadata(existing, {}, positive_conditioning=cond).root
     assert md["positive_prompt"] == expected_prompt
     assert md.get("flux3_caption") == expected_caption
+
+
+def test_build_denoise_metadata_clears_stale_self_matching_source_and_conditioning_keys() -> None:
+    """Audit Bug #3: Self-matching *_source keys are popped from both merged_updates and md,
+    and fresh conditioning replacement clears stale conditioning-derived keys."""
+    diffusers_a = _make_model_id(key="diffusers-a", name="Diffusers A", model_type=ModelType.Main)
+    diffusers_b = _make_model_id(key="diffusers-b", name="Diffusers B", model_type=ModelType.Main)
+    old_t5 = _make_model_id(key="old-t5", name="Old T5", model_type=ModelType.T5Encoder)
+
+    # 3a-1: existing has qwen3_source=DiffusersA; Pass 2 runs model=DiffusersB with qwen3_source=DiffusersB.
+    # Popping from both merged_updates and md prevents stale DiffusersA from surviving.
+    existing_a = MetadataField.model_validate(
+        {"model": diffusers_a.model_dump(), "qwen3_source": diffusers_a.model_dump()}
+    )
+    md_b = build_denoise_metadata(
+        existing_a,
+        {"model": diffusers_b, "qwen3_source": diffusers_b},
+        positive_conditioning=None,
+    ).root
+    assert md_b["model"] == diffusers_b
+    assert "qwen3_source" not in md_b
+
+    # 3a-2: existing already has qwen3_source=DiffusersB; Pass 2 runs model=DiffusersB with no conditioning.
+    existing_b = MetadataField.model_validate({"qwen3_source": diffusers_b.model_dump()})
+    md_b2 = build_denoise_metadata(existing_b, {"model": diffusers_b}).root
+    assert "qwen3_source" not in md_b2
+
+    # 3a-3: existing has qwen3_source=DiffusersB; Pass 2 runs model=DiffusersB with new qwen3_source=DiffusersC.
+    # Stale md[qwen3_source] matching main_keys must NOT pop the valid new merged_updates[qwen3_source]=DiffusersC.
+    diffusers_c = _make_model_id(key="diffusers-c", name="Diffusers C", model_type=ModelType.Main)
+    md_bc = build_denoise_metadata(
+        existing_b,
+        {"model": diffusers_b, "qwen3_source": diffusers_c},
+    ).root
+    assert md_bc["model"] == diffusers_b
+    assert md_bc["qwen3_source"] == diffusers_c
+
+    # 3b-1: Fresh positive conditioning replacement (CFG=1, negative_conditioning=None) clears stale keys.
+    stale_full = MetadataField.model_validate(
+        {
+            "seed": 42,
+            "positive_prompt": "old pos",
+            "negative_prompt": "old neg",
+            "negative_prompts": ["old neg 1", "old neg 2"],
+            "negative_style_prompt": "old neg style",
+            "negative_aesthetic_score": 2.0,
+            "positive_style_prompt": "old pos style",
+            "clip_skip": 2,
+            "positive_aesthetic_score": 7.5,
+            "krea2_rebalance_enabled": True,
+            "krea2_rebalance_multiplier": 1.5,
+            "krea2_rebalance_weights": "1.0,2.0",
+            "krea2_seed_variance_enabled": True,
+            "krea2_seed_variance_strength": 0.4,
+            "krea2_seed_variance_randomize_percent": 15.0,
+            "krea2_seed_variance_seed": 99,
+            "z_image_seed_variance_enabled": True,
+            "z_image_seed_variance_strength": 0.3,
+            "z_image_seed_variance_randomize_percent": 10.0,
+            "z_image_seed_variance_seed": 88,
+            "ideogram4_color_palette": ["#ff0000"],
+            "qwen_image_quantization": "int8",
+            "t5_encoder": old_t5.model_dump(),
+            "qwen3_source": diffusers_a.model_dump(),
+            "flux3_caption": "old flux3 caption",
+            "moss_image_layout_prompt": "old layout",
+            "ideogram4_caption": "old ideo caption",
+            "regions": [{"positive_prompt": "old region"}],
+        }
+    )
+    fresh_md = build_denoise_metadata(
+        stale_full,
+        {"model": diffusers_b, "seed": 42},
+        positive_conditioning=SimpleNamespace(prompt="fresh plain"),
+        negative_conditioning=None,
+    ).root
+    assert fresh_md["positive_prompt"] == "fresh plain"
+    for cleared_key in (
+        "negative_prompt",
+        "negative_prompts",
+        "negative_style_prompt",
+        "negative_aesthetic_score",
+        "positive_style_prompt",
+        "clip_skip",
+        "positive_aesthetic_score",
+        "krea2_rebalance_enabled",
+        "krea2_rebalance_multiplier",
+        "krea2_rebalance_weights",
+        "krea2_seed_variance_enabled",
+        "krea2_seed_variance_strength",
+        "krea2_seed_variance_randomize_percent",
+        "krea2_seed_variance_seed",
+        "z_image_seed_variance_enabled",
+        "z_image_seed_variance_strength",
+        "z_image_seed_variance_randomize_percent",
+        "z_image_seed_variance_seed",
+        "ideogram4_color_palette",
+        "qwen_image_quantization",
+        "t5_encoder",
+        "qwen3_source",
+        "flux3_caption",
+        "moss_image_layout_prompt",
+        "ideogram4_caption",
+        "regions",
+    ):
+        assert cleared_key not in fresh_md, f"Expected stale key {cleared_key} to be cleared"
+
+    # 3b-2: Negative-only replacement preserves positive regions and seed variance seeds,
+    # removes negative-only regions, and clears stale negative prompt/style/aesthetic keys.
+    neg_only_md = build_denoise_metadata(
+        MetadataField.model_validate(
+            {
+                "positive_prompt": "keep pos",
+                "negative_prompt": "old neg",
+                "negative_prompts": ["old neg 1", "old neg 2"],
+                "negative_style_prompt": "old neg style",
+                "negative_aesthetic_score": 1.5,
+                "krea2_seed_variance_seed": 77,
+                "z_image_seed_variance_seed": 88,
+                "regions": [
+                    {"positive_prompt": "keep pos region"},
+                    {"negative_prompt": "old neg region"},
+                ],
+            }
+        ),
+        {},
+        positive_conditioning=None,
+        negative_conditioning=SimpleNamespace(prompt="fresh neg"),
+    ).root
+    assert neg_only_md["positive_prompt"] == "keep pos"
+    assert neg_only_md["negative_prompt"] == "fresh neg"
+    assert "negative_prompts" not in neg_only_md
+    assert neg_only_md["regions"] == [{"positive_prompt": "keep pos region"}]
+    assert neg_only_md["krea2_seed_variance_seed"] == 77
+    assert neg_only_md["z_image_seed_variance_seed"] == 88
+    assert "negative_style_prompt" not in neg_only_md
+    assert "negative_aesthetic_score" not in neg_only_md
+
+    # Negative-only replacement with only negative regions and prompt=None drops regions and stale negative prompts.
+    neg_promptless_md = build_denoise_metadata(
+        MetadataField.model_validate(
+            {
+                "positive_prompt": "keep pos",
+                "negative_prompt": "old neg",
+                "negative_prompts": ["old neg 1"],
+                "regions": [{"negative_prompt": "old neg region"}],
+            }
+        ),
+        {},
+        positive_conditioning=None,
+        negative_conditioning=SimpleNamespace(prompt=None),
+    ).root
+    assert "negative_prompt" not in neg_promptless_md
+    assert "negative_prompts" not in neg_promptless_md
+    assert "regions" not in neg_promptless_md
+
+    # 3b-4: seed=0 vs seed_variance_seed=0 (omitted) and seed=0 vs seed_variance_seed=7 (preserved).
+    same_zero_md = build_denoise_metadata(
+        None,
+        {"seed": 0, "krea2_seed_variance_seed": 0, "z_image_seed_variance_seed": 0},
+        positive_conditioning=SimpleNamespace(prompt="zero"),
+    ).root
+    assert same_zero_md["seed"] == 0
+    assert "krea2_seed_variance_seed" not in same_zero_md
+    assert "z_image_seed_variance_seed" not in same_zero_md
+
+    diff_zero_md = build_denoise_metadata(
+        None,
+        {"seed": 0, "krea2_seed_variance_seed": 7, "z_image_seed_variance_seed": 7},
+        positive_conditioning=SimpleNamespace(prompt="zero diff"),
+    ).root
+    assert diff_zero_md["seed"] == 0
+    assert diff_zero_md["krea2_seed_variance_seed"] == 7
+    assert diff_zero_md["z_image_seed_variance_seed"] == 7
+
+    # 3b-3: Partial updates without conditioning (e.g. anima_denoise_meta) and cond_updates preserve existing keys.
+    partial_md = build_denoise_metadata(stale_full, {"steps": 12}).root
+    assert partial_md["t5_encoder"] == old_t5.model_dump()
+    assert partial_md["krea2_seed_variance_seed"] == 99
+    assert partial_md["regions"] == [{"positive_prompt": "old region"}]
+
+    cond_updates_md = build_denoise_metadata(stale_full, {}, cond_updates={"refiner_steps": 10}).root
+    assert cond_updates_md["t5_encoder"] == old_t5.model_dump()
+    assert cond_updates_md["krea2_seed_variance_seed"] == 99
+    assert cond_updates_md["regions"] == [{"positive_prompt": "old region"}]
+
+
+def test_all_masked_positive_does_not_leak_encoder_or_sdxl_attrs() -> None:
+    """Audit Bug #4: _strict_first_unmasked prevents masked regional conditionings from supplying
+    global standalone encoders, style_prompt, clip_skip, or aesthetic_score."""
+    m1 = TensorField(tensor_name="m1")
+    m2 = TensorField(tensor_name="m2")
+    regional_t5 = _make_model_id(key="regional-t5", name="Regional T5", model_type=ModelType.T5Encoder)
+
+    # All-masked pos_list + unmasked bundled neg_list must pick the unmasked neg_list item, not masked pos.
+    masked_pos = SimpleNamespace(
+        prompt="masked region",
+        mask=m1,
+        t5_encoder=regional_t5,
+        style_prompt="MASKED STYLE",
+        skipped_layers=4,
+        aesthetic_score=9.0,
+    )
+    unmasked_neg = SimpleNamespace(
+        prompt="global neg",
+        mask=None,
+        t5_encoder=None,
+        style_prompt="GLOBAL NEG STYLE",
+        aesthetic_score=2.0,
+    )
+    extracted = extract_conditioning_metadata(positive_conditioning=[masked_pos], negative_conditioning=[unmasked_neg])
+    assert extracted["positive_prompt"] == "masked region"
+    assert extracted["negative_prompt"] == "global neg"
+    assert extracted["negative_style_prompt"] == "GLOBAL NEG STYLE"
+    assert extracted["negative_aesthetic_score"] == 2.0
+    assert "t5_encoder" not in extracted
+    assert "positive_style_prompt" not in extracted
+    assert "clip_skip" not in extracted
+    assert "positive_aesthetic_score" not in extracted
+
+    # Reversing an all-masked pos_list must yield identical omitted SDXL/encoder metadata (no order flip).
+    pos_a = ConditioningField(
+        conditioning_name="pa",
+        prompt="region a",
+        mask=m1,
+        style_prompt="STYLE A",
+        skipped_layers=1,
+        aesthetic_score=5.0,
+    )
+    pos_b = ConditioningField(
+        conditioning_name="pb",
+        prompt="region b",
+        mask=m2,
+        style_prompt="STYLE B",
+        skipped_layers=3,
+        aesthetic_score=8.0,
+    )
+    ext_ab = extract_conditioning_metadata(positive_conditioning=[pos_a, pos_b])
+    ext_ba = extract_conditioning_metadata(positive_conditioning=[pos_b, pos_a])
+    for key in ("positive_style_prompt", "clip_skip", "positive_aesthetic_score"):
+        assert key not in ext_ab
+        assert key not in ext_ba

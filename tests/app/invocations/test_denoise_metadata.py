@@ -4769,3 +4769,211 @@ def test_transformer_only_denoisers_emit_untargeted_loras() -> None:
     )
     assert h3_img_md["loras"] == [{"model": lora_id.model_dump(exclude_none=True), "weight": 0.75}]
     assert "target" not in h3_img_md["loras"][0]
+
+
+def test_sdxl_refiner_preserves_base_adapters_and_non_refiner_clears_stale_refiner_keys() -> None:
+    """Audit Bug #5: Chained SDXL refiner with empty lists preserves base LoRAs/ControlNets/T2I/ref_images,
+    and a subsequent non-refiner pass with fresh conditioning clears stale refiner_* keys."""
+    base_model = _make_model_id(key="sdxl-base", base=BaseModelType.StableDiffusionXL)
+    refiner_model = _make_model_id(key="sdxl-refiner", base=BaseModelType.StableDiffusionXLRefiner)
+    base_lora = _make_model_id(key="base-lora", base=BaseModelType.StableDiffusionXL, model_type=ModelType.LoRA)
+    base_cn = _make_model_id(key="base-cn", base=BaseModelType.StableDiffusionXL, model_type=ModelType.ControlNet)
+    base_t2i = _make_model_id(key="base-t2i", base=BaseModelType.StableDiffusionXL, model_type=ModelType.T2IAdapter)
+    base_ipa = _make_model_id(key="base-ipa", base=BaseModelType.StableDiffusionXL, model_type=ModelType.IPAdapter)
+
+    base_loras = serialize_lora_metadata([LoRAField(lora=base_lora, weight=0.7)], target="unet")
+    base_cns = serialize_adapter_metadata(
+        ControlField(
+            image=ImageField(image_name="cn.png"),
+            control_model=base_cn,
+            control_weight=0.8,
+            begin_step_percent=0.0,
+            end_step_percent=1.0,
+            control_mode="balanced",
+            resize_mode="just_resize",
+        )
+    )
+    base_t2is = serialize_adapter_metadata(
+        T2IAdapterField(
+            image=ImageField(image_name="t2i.png"),
+            t2i_adapter_model=base_t2i,
+            weight=0.5,
+            begin_step_percent=0.0,
+            end_step_percent=1.0,
+            resize_mode="just_resize",
+        )
+    )
+    base_refs = serialize_ip_adapter_ref_images(
+        IPAdapterField(
+            image=ImageField(image_name="ipa.png"),
+            ip_adapter_model=base_ipa,
+            image_encoder_model=base_ipa,
+            weight=0.6,
+            method="full",
+            begin_step_percent=0.0,
+            end_step_percent=1.0,
+        ),
+        default_width=1024,
+        default_height=1024,
+    )
+
+    base_md = MetadataField.model_validate(
+        {
+            "model": base_model.model_dump(),
+            "positive_prompt": "alpine lake",
+            "loras": base_loras,
+            "controlnets": base_cns,
+            "t2iAdapters": base_t2is,
+            "ref_images": base_refs,
+        }
+    )
+
+    refiner_md = DenoiseLatentsInvocation.model_construct(
+        unet=UNetField(unet=refiner_model, scheduler=base_model, loras=[]),
+        positive_conditioning=SimpleNamespace(
+            prompt="refiner prompt", style_prompt="refiner style", aesthetic_score=7.0
+        ),
+        negative_conditioning=SimpleNamespace(
+            prompt="refiner neg", style_prompt="refiner neg style", aesthetic_score=2.0
+        ),
+        steps=10,
+        cfg_scale=5.0,
+        scheduler="euler",
+        denoising_start=0.8,
+        denoising_end=1.0,
+        cfg_rescale_multiplier=0.0,
+        hidiffusion=False,
+        hidiffusion_raunet=False,
+        hidiffusion_window_attn=False,
+        hidiffusion_auto_ratios=True,
+        hidiffusion_t1_ratio=0.0,
+        hidiffusion_t2_ratio=0.0,
+        control=None,
+        ip_adapter=None,
+        t2i_adapter=None,
+        metadata=base_md,
+    )._build_metadata(width=1024, height=1024)
+    assert refiner_md.root["loras"] == base_loras
+    assert refiner_md.root["controlnets"] == base_cns
+    assert refiner_md.root["t2iAdapters"] == base_t2is
+    assert refiner_md.root["ref_images"] == base_refs
+    assert refiner_md.root["refiner_model"] == refiner_model
+
+    # Non-refiner pass running with fresh conditioning after a refiner metadata record clears stale refiner_* keys.
+    non_refiner_md = (
+        DenoiseLatentsInvocation.model_construct(
+            unet=UNetField(unet=base_model, scheduler=base_model, loras=[]),
+            positive_conditioning=SimpleNamespace(prompt="fresh base prompt"),
+            negative_conditioning=SimpleNamespace(prompt="fresh base neg"),
+            steps=20,
+            cfg_scale=7.0,
+            scheduler="euler",
+            denoising_start=0.0,
+            denoising_end=1.0,
+            cfg_rescale_multiplier=0.0,
+            hidiffusion=False,
+            hidiffusion_raunet=False,
+            hidiffusion_window_attn=False,
+            hidiffusion_auto_ratios=True,
+            hidiffusion_t1_ratio=0.0,
+            hidiffusion_t2_ratio=0.0,
+            control=None,
+            ip_adapter=None,
+            t2i_adapter=None,
+            metadata=refiner_md,
+        )
+        ._build_metadata(width=1024, height=1024)
+        .root
+    )
+    assert non_refiner_md["positive_prompt"] == "fresh base prompt"
+    for stale_refiner_key in (
+        "refiner_model",
+        "refiner_cfg_scale",
+        "refiner_steps",
+        "refiner_scheduler",
+        "refiner_start",
+        "refiner_positive_aesthetic_score",
+        "refiner_negative_aesthetic_score",
+        "refiner_positive_style_prompt",
+        "refiner_negative_style_prompt",
+    ):
+        assert stale_refiner_key not in non_refiner_md
+    # Non-refiner pass also keeps authoritative empty lists.
+    assert non_refiner_md["loras"] == []
+    assert non_refiner_md["controlnets"] == []
+    assert non_refiner_md["t2iAdapters"] == []
+    assert non_refiner_md["ref_images"] == []
+
+    # Chained refiner with empty unet.loras and non-empty refiner conditioning loras merges both
+    # without mutating existing_md.root.
+    from invokeai.app.invocations.fields import LoRAMetadataField
+
+    enc_lora = _make_model_id(
+        key="ref-enc-lora", base=BaseModelType.StableDiffusionXLRefiner, model_type=ModelType.LoRA
+    )
+    enc_lora_entry = LoRAMetadataField(model=enc_lora, weight=0.45, target="text_encoder")
+    base_md_snapshot = base_md.root.copy()
+    merged_refiner_md = (
+        DenoiseLatentsInvocation.model_construct(
+            unet=UNetField(unet=refiner_model, scheduler=base_model, loras=[]),
+            positive_conditioning=SimpleNamespace(prompt="refiner prompt", loras=[enc_lora_entry]),
+            negative_conditioning=None,
+            steps=10,
+            cfg_scale=5.0,
+            scheduler="euler",
+            denoising_start=0.8,
+            denoising_end=1.0,
+            cfg_rescale_multiplier=0.0,
+            hidiffusion=False,
+            hidiffusion_raunet=False,
+            hidiffusion_window_attn=False,
+            hidiffusion_auto_ratios=True,
+            hidiffusion_t1_ratio=0.0,
+            hidiffusion_t2_ratio=0.0,
+            control=None,
+            ip_adapter=None,
+            t2i_adapter=None,
+            metadata=base_md,
+        )
+        ._build_metadata(width=1024, height=1024)
+        .root
+    )
+    assert base_md.root == base_md_snapshot
+    assert [(item["model"]["key"], item["weight"]) for item in merged_refiner_md["loras"]] == [
+        ("base-lora", 0.7),
+        ("ref-enc-lora", 0.45),
+    ]
+    assert merged_refiner_md["controlnets"] == base_cns
+    assert merged_refiner_md["t2iAdapters"] == base_t2is
+    assert merged_refiner_md["ref_images"] == base_refs
+
+    # Standalone refiner (existing_md=None) keeps authoritative empty lists.
+    standalone_refiner_md = (
+        DenoiseLatentsInvocation.model_construct(
+            unet=UNetField(unet=refiner_model, scheduler=base_model, loras=[]),
+            positive_conditioning=SimpleNamespace(prompt="standalone refiner"),
+            negative_conditioning=None,
+            steps=10,
+            cfg_scale=5.0,
+            scheduler="euler",
+            denoising_start=0.8,
+            denoising_end=1.0,
+            cfg_rescale_multiplier=0.0,
+            hidiffusion=False,
+            hidiffusion_raunet=False,
+            hidiffusion_window_attn=False,
+            hidiffusion_auto_ratios=True,
+            hidiffusion_t1_ratio=0.0,
+            hidiffusion_t2_ratio=0.0,
+            control=None,
+            ip_adapter=None,
+            t2i_adapter=None,
+            metadata=None,
+        )
+        ._build_metadata(width=1024, height=1024)
+        .root
+    )
+    assert standalone_refiner_md["loras"] == []
+    assert standalone_refiner_md["controlnets"] == []
+    assert standalone_refiner_md["t2iAdapters"] == []
+    assert standalone_refiner_md["ref_images"] == []

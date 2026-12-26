@@ -987,12 +987,13 @@ class DenoiseLatentsInvocation(BaseInvocation, WithMetadata):
         elif self.latents and self.latents.seed is not None:
             updates["seed"] = self.latents.seed
 
-        cond_updates = extract_conditioning_metadata(
-            self.positive_conditioning, getattr(self, "negative_conditioning", None)
-        )
+        pos_cond = getattr(self, "positive_conditioning", None)
+        neg_cond = getattr(self, "negative_conditioning", None)
         existing_md = getattr(self, "metadata", None)
         existing_root = existing_md.root if existing_md is not None else {}
-        if getattr(self.unet.unet, "base", None) == BaseModelType.StableDiffusionXLRefiner:
+        is_refiner = getattr(self.unet.unet, "base", None) == BaseModelType.StableDiffusionXLRefiner
+        if is_refiner:
+            cond_updates = extract_conditioning_metadata(pos_cond, neg_cond)
             updates["refiner_model"] = self.unet.unet
             updates["refiner_cfg_scale"] = self.cfg_scale
             updates["refiner_steps"] = self.steps
@@ -1022,8 +1023,38 @@ class DenoiseLatentsInvocation(BaseInvocation, WithMetadata):
                 cond_updates.pop("negative_prompts", None)
             if has_base_pos or has_base_neg or "regions" in existing_root:
                 cond_updates.pop("regions", None)
+            # When chained after a base pass, empty refiner lists must not wipe the base pass's adapters/LoRAs.
+            if existing_md is not None:
+                for list_key in ("loras", "controlnets", "t2iAdapters", "ref_images"):
+                    if not updates.get(list_key):
+                        updates.pop(list_key, None)
+                base_loras = existing_root.get("loras")
+                if "loras" not in updates and cond_updates.get("loras") and isinstance(base_loras, list) and base_loras:
+                    updates["loras"] = list(base_loras)
+            return build_denoise_metadata(existing_md, updates, cond_updates=cond_updates)
 
-        return build_denoise_metadata(existing_md, updates, cond_updates=cond_updates)
+        result = build_denoise_metadata(
+            existing_md,
+            updates,
+            positive_conditioning=pos_cond,
+            negative_conditioning=neg_cond,
+        )
+        if pos_cond is not None or neg_cond is not None:
+            stale_refiner_keys = (
+                "refiner_model",
+                "refiner_cfg_scale",
+                "refiner_steps",
+                "refiner_scheduler",
+                "refiner_start",
+                "refiner_positive_aesthetic_score",
+                "refiner_negative_aesthetic_score",
+                "refiner_positive_style_prompt",
+                "refiner_negative_style_prompt",
+            )
+            cleaned = {k: v for k, v in result.root.items() if k not in stale_refiner_keys}
+            if len(cleaned) != len(result.root):
+                result = MetadataField.model_validate(cleaned)
+        return result
 
     def invoke(self, context: InvocationContext) -> LatentsMetaOutput:
         self.validate_hidiffusion_ratio_order()

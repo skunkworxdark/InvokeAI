@@ -110,7 +110,7 @@ The current value is `CORE_METADATA_VERSION` in `invokeai/app/invocations/metada
 | `width`, `height` | integer |
 | `model` | `ModelIdentifier`: the main (transformer) model |
 | `vae` | `ModelIdentifier`: the VAE the graph loads; absent when the main model or a component source supplies it |
-| `loras` | `LoRA[]`: the LoRAs the graph loaded, in order; empty or absent when none ran. Optional `target` records selective routing: Wan dual-expert entries use `"high"`, `"low"`, or `"both"` (with `low_noise_weight` when high/low expert weights differ); single-component entries use `"transformer"`, `"unet"`, or `"text_encoder"` on dual-component families where both denoiser and text encoder accept LoRAs (transformer-only families without encoder LoRA support emit untargeted entries and remain recallable in Gallery); omitted `target` means shared across both denoiser and text encoder (or a legacy record). Gallery recall skips single-component entries (`"text_encoder"`, `"transformer"`, `"unet"`) with `unsupportedTarget` because Generate wires every recalled LoRA to all components and cannot tell whether a denoiser-only entry came from a mixed LoRA file containing encoder layers |
+| `loras` | `LoRA[]`: the LoRAs the graph loaded, in order; empty or absent when none ran. Optional `target` records selective routing: Wan dual-expert entries use `"high"`, `"low"`, or `"both"` (with `low_noise_weight` when high/low expert weights differ); single-component entries use `"transformer"`, `"unet"`, or `"text_encoder"` on dual-component families where both denoiser and text encoder accept LoRAs (transformer-only families without encoder LoRA support emit untargeted entries and remain recallable in Gallery); omitted `target` means shared across both denoiser and text encoder (on dual-component families), untargeted (on transformer-only families), or a legacy record. Gallery recall (`imageRecall.ts`) skips single-component entries (`"text_encoder"`, `"transformer"`, `"unet"`) with `unsupportedTarget`, and video recall (`videoRecall.ts`) omits them, because Generate wires every recalled LoRA to all components (and video recall cannot isolate single-component weights) and cannot tell whether a denoiser-only entry came from a mixed LoRA file containing encoder layers |
 
 ### Image profile
 
@@ -118,7 +118,7 @@ Image records add the sampling settings (`cfg_scale`, FLUX's `guidance`, `schedu
 `seamless_x`/`seamless_y`, `clip_skip`, `hidiffusion_*`), each component under its family's key (`t5_encoder`,
 `qwen3_encoder`, `qwen3_source`, `mistral_source`, `pid_decoder`, ...), `vae_precision` (SD-1, SD-2 and SDXL, in an SD upscale too),
 the reference images (`ref_images`), the SDXL refiner (`refiner_*`, including `refiner_positive_style_prompt` and
-`refiner_negative_style_prompt`), per-family tuning (`dype_*`, `z_image_*`, `qwen_image_*`, `krea2_*`, `ideogram4_*`,
+`refiner_negative_style_prompt`), per-family tuning (`dype_*`, `flux3_*`, `z_image_*`, `qwen_image_*`, `krea2_*`, `ideogram4_*`,
 `moss_image_*`, `pid_*`), hosted-provider options (`image_size`, `openai_*`, `gemini_*`, `seedream_*`), and, from the
 Canvas, `strength`, the control layers, `canvas_v3_metadata` and, for an SDXL encode, `color_compensation`. An upscale
 adds its own settings (`upscale_*`, `creativity`, `structure`, `tile_*`). The keys the coverage fixtures write and the

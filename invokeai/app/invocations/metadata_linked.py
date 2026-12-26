@@ -3,6 +3,7 @@
 # Thanks to @skunworkxdark for the original implementation!
 
 import copy
+import math
 from typing import Any, Callable, Dict, Optional, TypeVar, Union
 
 from pydantic import model_validator
@@ -858,6 +859,47 @@ def _extract_lora_target(lora: Any) -> Optional[str]:
     return lora.get("target") if isinstance(lora, dict) else getattr(lora, "target", None)
 
 
+def _extract_raw_lora_list(data: dict[str, Any], key: str, context: InvocationContext) -> list[Any]:
+    raw = data.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        _warn(context, f'Expected list for metadata key "{key}", got {type(raw).__name__}; skipping')
+        return []
+    return raw
+
+
+def _extract_lora_model_key(lora: Any, context: InvocationContext) -> str:
+    if not isinstance(lora, dict):
+        return ""
+    return extract_model_key(lora, "model", "", ModelType.LoRA, context) or extract_model_key(
+        lora, "lora", "", ModelType.LoRA, context
+    )
+
+
+def _parse_finite_lora_weight(
+    raw_weight: Any,
+    model_key: str,
+    context: InvocationContext,
+    label: str = "weight",
+    fallback_note: Optional[str] = None,
+) -> Optional[float]:
+    suffix = f"; {fallback_note}" if fallback_note else "; skipping"
+    if raw_weight is None or isinstance(raw_weight, bool):
+        reason = "missing" if raw_weight is None else "invalid"
+        _warn(context, f'LoRA "{model_key}" has {reason} {label} {raw_weight!r}{suffix}')
+        return None
+    try:
+        weight = float(raw_weight)
+    except (TypeError, ValueError, OverflowError):
+        _warn(context, f'LoRA "{model_key}" has invalid {label} {raw_weight!r}{suffix}')
+        return None
+    if not math.isfinite(weight):
+        _warn(context, f'LoRA "{model_key}" has non-finite {label} {raw_weight!r}{suffix}')
+        return None
+    return weight
+
+
 @invocation_output("metadata_to_lora_collection_output")
 class MetadataToLorasCollectionOutput(BaseInvocationOutput):
     """Model loader output"""
@@ -891,10 +933,7 @@ class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
         if not key:
             key = "loras"
 
-        if key in metadata:
-            loras = metadata[key]
-        else:
-            loras = []
+        loras = _extract_raw_lora_list(metadata, key, context)
 
         if self.loras is None:
             input_loras: list[LoRAField] = []
@@ -916,39 +955,32 @@ class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
         resolved_entries: list[tuple[str, float]] = []
         weights_by_key: dict[str, set[float]] = {}
         for lora in loras:
-            model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
-            if not model_key:
-                model_key = extract_model_key(lora, "lora", "", ModelType.LoRA, context)
+            model_key = _extract_lora_model_key(lora, context)
             if not model_key:
                 continue
             target = _extract_lora_target(lora)
             if target in _WAN_LORA_TARGETS:
-                context.logger.warning(
-                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRA Collection'
+                _warn(
+                    context,
+                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRA Collection',
                 )
                 continue
             if target in _COMPONENT_LORA_TARGETS:
-                context.logger.warning(
-                    f'Skipping component-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRA Collection'
+                _warn(
+                    context,
+                    f'Skipping component-targeted LoRA "{model_key}" (target={target!r}) '
+                    "in Metadata To LoRA Collection",
                 )
                 continue
             if target is not None:
-                context.logger.warning(
-                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRA Collection'
+                _warn(
+                    context,
+                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRA Collection',
                 )
                 continue
             raw_weight = lora.get("weight") if isinstance(lora, dict) else getattr(lora, "weight", None)
-            if raw_weight is None or isinstance(raw_weight, bool):
-                context.logger.warning(
-                    f'Skipping LoRA "{model_key}" with missing weight {raw_weight!r} in Metadata To LoRA Collection'
-                )
-                continue
-            try:
-                weight = float(raw_weight)
-            except (TypeError, ValueError):
-                context.logger.warning(
-                    f'Skipping LoRA "{model_key}" with invalid weight {raw_weight!r} in Metadata To LoRA Collection'
-                )
+            weight = _parse_finite_lora_weight(raw_weight, model_key, context)
+            if weight is None:
                 continue
             resolved_entries.append((model_key, weight))
             weights_by_key.setdefault(model_key, set()).add(weight)
@@ -960,9 +992,10 @@ class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
             key_weights = weights_by_key[model_key]
             if len(key_weights) > 1:
                 if model_key not in warned_conflicts:
-                    context.logger.warning(
+                    _warn(
+                        context,
                         f'Skipping LoRA "{model_key}" with conflicting weights {sorted(key_weights)} '
-                        "in Metadata To LoRA Collection"
+                        "in Metadata To LoRA Collection",
                     )
                     warned_conflicts.add(model_key)
                 continue
@@ -999,11 +1032,7 @@ class MetadataToLorasInvocation(BaseInvocation, WithMetadata):
 
     def invoke(self, context: InvocationContext) -> LoRALoaderOutput:
         data = {} if self.metadata is None else self.metadata.root
-        key = "loras"
-        if key in data:
-            loras = data[key]
-        else:
-            loras = []
+        loras = _extract_raw_lora_list(data, "loras", context)
 
         output = LoRALoaderOutput()
 
@@ -1014,29 +1043,28 @@ class MetadataToLorasInvocation(BaseInvocation, WithMetadata):
             output.clip = copy.deepcopy(self.clip)
 
         for lora in loras:
-            model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
-            if model_key == "":
+            model_key = _extract_lora_model_key(lora, context)
+            if not model_key:
                 continue
 
             target = _extract_lora_target(lora)
             if target in _WAN_LORA_TARGETS:
-                context.logger.warning(
-                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRAs'
-                )
+                _warn(context, f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRAs')
                 continue
 
             apply_unet = target is None or target in _DENOISER_LORA_TARGETS
             apply_clip = target is None or target == "text_encoder"
             if not apply_unet and not apply_clip:
-                context.logger.warning(
-                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRAs'
-                )
+                _warn(context, f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRAs')
                 continue
             if not ((apply_unet and output.unet is not None) or (apply_clip and output.clip is not None)):
                 continue
 
+            raw_weight = lora.get("weight") if isinstance(lora, dict) else getattr(lora, "weight", None)
+            weight = _parse_finite_lora_weight(raw_weight, model_key, context)
+            if weight is None:
+                continue
             model = get_model(model_key, context)
-            weight = float(lora["weight"])
 
             if apply_unet and output.unet is not None:
                 if any(existing.lora.key == model_key for existing in output.unet.loras):
@@ -1095,11 +1123,7 @@ class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
 
     def invoke(self, context: InvocationContext) -> SDXLLoRALoaderOutput:
         data = {} if self.metadata is None else self.metadata.root
-        key = "loras"
-        if key in data:
-            loras = data[key]
-        else:
-            loras = []
+        loras = _extract_raw_lora_list(data, "loras", context)
 
         output = SDXLLoRALoaderOutput()
 
@@ -1113,22 +1137,24 @@ class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
             output.clip2 = copy.deepcopy(self.clip2)
 
         for lora in loras:
-            model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
-            if model_key == "":
+            model_key = _extract_lora_model_key(lora, context)
+            if not model_key:
                 continue
 
             target = _extract_lora_target(lora)
             if target in _WAN_LORA_TARGETS:
-                context.logger.warning(
-                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To SDXL LoRAs'
+                _warn(
+                    context,
+                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To SDXL LoRAs',
                 )
                 continue
 
             apply_unet = target is None or target in _DENOISER_LORA_TARGETS
             apply_clip = target is None or target == "text_encoder"
             if not apply_unet and not apply_clip:
-                context.logger.warning(
-                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To SDXL LoRAs'
+                _warn(
+                    context,
+                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To SDXL LoRAs',
                 )
                 continue
             if not (
@@ -1138,8 +1164,11 @@ class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
             ):
                 continue
 
+            raw_weight = lora.get("weight") if isinstance(lora, dict) else getattr(lora, "weight", None)
+            weight = _parse_finite_lora_weight(raw_weight, model_key, context)
+            if weight is None:
+                continue
             model = get_model(model_key, context)
-            weight = float(lora["weight"])
 
             if apply_unet and output.unet is not None:
                 if any(existing.lora.key == model_key for existing in output.unet.loras):
@@ -1182,7 +1211,7 @@ class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
     title="Metadata To Wan LoRAs",
     tags=["metadata", "wan"],
     category="metadata",
-    version="1.0.0",
+    version="1.1.0",
     classification=Classification.Beta,
 )
 class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
@@ -1207,8 +1236,8 @@ class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
         output_transformer = self.transformer.model_copy(deep=True)
         metadata = {} if self.metadata is None else self.metadata.root
         key = self.custom_label.strip() or "loras"
-        raw_loras = metadata.get(key) or []
-        if not raw_loras or not isinstance(raw_loras, list):
+        raw_loras = _extract_raw_lora_list(metadata, key, context)
+        if not raw_loras:
             return WanLoRALoaderOutput(transformer=output_transformer)
 
         main_config = context.models.get_config(self.transformer.transformer)
@@ -1217,11 +1246,24 @@ class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
             if not isinstance(entry, dict):
                 _warn(context, f"Skipping invalid Wan LoRA metadata entry: {entry}")
                 continue
-            model_key = extract_model_key(entry, "model", "", ModelType.LoRA, context) or extract_model_key(
-                entry, "lora", "", ModelType.LoRA, context
-            )
+            model_key = _extract_lora_model_key(entry, context)
             if not model_key or not context.models.exists(model_key):
                 _warn(context, f"Could not resolve Wan LoRA model from metadata: {entry}")
+                continue
+
+            raw_target = entry.get("target")
+            if raw_target is not None and raw_target not in _WAN_LORA_TARGETS:
+                if raw_target in _COMPONENT_LORA_TARGETS:
+                    _warn(
+                        context,
+                        f'Skipping component-targeted LoRA "{model_key}" (target={raw_target!r}) '
+                        "in Metadata To Wan LoRAs",
+                    )
+                else:
+                    _warn(
+                        context,
+                        f'Skipping LoRA "{model_key}" with unsupported target={raw_target!r} in Metadata To Wan LoRAs',
+                    )
                 continue
 
             lora_config = context.models.get_config(model_key)
@@ -1229,8 +1271,7 @@ class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
             _assert_lora_variant_matches_main(lora_config, main_config, model_key)
             lora_model = ModelIdentifierField.from_config(lora_config)
 
-            raw_target = entry.get("target")
-            target: WanLoRATarget = raw_target if raw_target in ("high", "low", "both") else "auto"
+            target: WanLoRATarget = raw_target if raw_target is not None else "auto"
             lora_expert = getattr(lora_config, "expert", None)
             to_primary, to_low_noise = _resolve_target(target, lora_expert)
             to_primary, to_low_noise = _correct_inert_low_routing(
@@ -1238,9 +1279,8 @@ class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
             )
 
             if "weight" in entry:
-                parsed_high_weight = _coerce_float(entry["weight"])
+                parsed_high_weight = _parse_finite_lora_weight(entry["weight"], model_key, context)
                 if parsed_high_weight is None:
-                    _warn(context, f"Invalid weight {entry['weight']!r} for Wan LoRA '{model_key}'; skipping entry.")
                     continue
                 high_weight = parsed_high_weight
             else:
@@ -1249,20 +1289,38 @@ class MetadataToWanLorasInvocation(BaseInvocation, WithMetadata):
             low_weight_raw = entry.get("low_noise_weight")
             low_weight = high_weight
             if low_weight_raw is not None and (target == "both" or (to_primary and to_low_noise)):
-                parsed_low_weight = _coerce_float(low_weight_raw)
-                if parsed_low_weight is None:
-                    _warn(
-                        context,
-                        f"Invalid low_noise_weight {low_weight_raw!r} for Wan LoRA '{model_key}'; "
-                        f"falling back to weight {high_weight}.",
-                    )
-                else:
+                parsed_low_weight = _parse_finite_lora_weight(
+                    low_weight_raw,
+                    model_key,
+                    context,
+                    label="low_noise_weight",
+                    fallback_note=f"falling back to weight {high_weight}",
+                )
+                if parsed_low_weight is not None:
                     low_weight = parsed_low_weight
 
-            if to_primary and not any(item.lora.key == model_key for item in output_transformer.loras):
-                output_transformer.loras.append(LoRAField(lora=lora_model, weight=high_weight))
-            if to_low_noise and not any(item.lora.key == model_key for item in output_transformer.loras_low_noise):
-                output_transformer.loras_low_noise.append(LoRAField(lora=lora_model, weight=low_weight))
+            if to_primary:
+                existing_high = next((item for item in output_transformer.loras if item.lora.key == model_key), None)
+                if existing_high is None:
+                    output_transformer.loras.append(LoRAField(lora=lora_model, weight=high_weight))
+                elif existing_high.weight != high_weight:
+                    _warn(
+                        context,
+                        f'Skipping duplicate Wan LoRA "{model_key}" on high-noise expert with conflicting weight '
+                        f"{high_weight} (keeping {existing_high.weight})",
+                    )
+            if to_low_noise:
+                existing_low = next(
+                    (item for item in output_transformer.loras_low_noise if item.lora.key == model_key), None
+                )
+                if existing_low is None:
+                    output_transformer.loras_low_noise.append(LoRAField(lora=lora_model, weight=low_weight))
+                elif existing_low.weight != low_weight:
+                    _warn(
+                        context,
+                        f'Skipping duplicate Wan LoRA "{model_key}" on low-noise expert with conflicting weight '
+                        f"{low_weight} (keeping {existing_low.weight})",
+                    )
 
         return WanLoRALoaderOutput(transformer=output_transformer)
 

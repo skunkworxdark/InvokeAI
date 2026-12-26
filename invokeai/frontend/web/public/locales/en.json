@@ -4120,6 +4120,15 @@
       "useThisVideo": "Use this video",
       "showGallery": "Show Gallery",
       "metadataWeight": "Weight {{weight}}",
+      "metadataLowNoiseWeight": "Low-noise weight {{weight}}",
+      "metadataLoraTargets": {
+        "both": "Both experts",
+        "high": "High-noise expert",
+        "low": "Low-noise expert",
+        "text_encoder": "Text encoder",
+        "transformer": "Transformer",
+        "unet": "UNet"
+      },
       "metadataMore": "{{count}} more (see raw JSON)",
       "metadataLayerCount_one": "{{count}} layer",
       "metadataLayerCount_other": "{{count}} layers",

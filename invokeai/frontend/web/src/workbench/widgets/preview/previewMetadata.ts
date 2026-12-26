@@ -359,6 +359,23 @@ export const parsePreviewMetadata = (
       if (typeof weight === 'number' && Number.isFinite(weight)) {
         parts.push(t('widgets.preview.metadataWeight', { weight }));
       }
+      if (key === 'loras') {
+        const target = config.target;
+        if (
+          target === 'high' ||
+          target === 'low' ||
+          target === 'both' ||
+          target === 'transformer' ||
+          target === 'unet' ||
+          target === 'text_encoder'
+        ) {
+          parts.push(t(`widgets.preview.metadataLoraTargets.${target}`));
+        }
+        const lowNoiseWeight = config.low_noise_weight;
+        if (target === 'both' && typeof lowNoiseWeight === 'number' && Number.isFinite(lowNoiseWeight)) {
+          parts.push(t('widgets.preview.metadataLowNoiseWeight', { weight: lowNoiseWeight }));
+        }
+      }
       const [begin, end] = Array.isArray(config.beginEndStepPct)
         ? config.beginEndStepPct
         : [config.begin_step_percent, config.end_step_percent];

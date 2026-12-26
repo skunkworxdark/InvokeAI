@@ -843,6 +843,65 @@ def extract_loras_metadata(
     return res or None
 
 
+_STANDALONE_ENCODER_ATTRS: tuple[str, ...] = (
+    "t5_encoder",
+    "clip_embed_model",
+    "clip_l_model",
+    "clip_g_model",
+    "mistral_encoder",
+    "mistral_source",
+    "qwen3_encoder",
+    "qwen3_source",
+    "qwen3_5_encoder",
+    "qwen3_vl_encoder",
+    "qwen3_vl_vision_tower",
+    "qwen_vl_encoder",
+    "qwen_image_qwen_vl_encoder",
+    "qwen_image_component_source",
+    "glm_encoder",
+    "wan_t5_encoder_model",
+    "wan_component_source",
+    "ltx2_text_encoder_model",
+    "ltx2_component_source",
+    "minimax_h3_text_encoder_model",
+    "minimax_h3_component_source",
+    "minimax_h3_image_component_source",
+)
+
+_COMPONENT_SOURCE_KEYS: tuple[str, ...] = (
+    "ltx2_component_source",
+    "minimax_h3_component_source",
+    "minimax_h3_image_component_source",
+    "wan_component_source",
+    "qwen_image_component_source",
+    "qwen3_source",
+    "mistral_source",
+)
+
+_POSITIVE_COND_DERIVED_KEYS: tuple[str, ...] = (
+    "krea2_rebalance_enabled",
+    "krea2_rebalance_multiplier",
+    "krea2_rebalance_weights",
+    "krea2_seed_variance_enabled",
+    "krea2_seed_variance_strength",
+    "krea2_seed_variance_randomize_percent",
+    "krea2_seed_variance_seed",
+    "z_image_seed_variance_enabled",
+    "z_image_seed_variance_strength",
+    "z_image_seed_variance_randomize_percent",
+    "z_image_seed_variance_seed",
+    "ideogram4_color_palette",
+    "qwen_image_quantization",
+    "positive_style_prompt",
+    "clip_skip",
+    "positive_aesthetic_score",
+    *_STANDALONE_ENCODER_ATTRS,
+    "flux3_caption",
+    "moss_image_layout_prompt",
+    "ideogram4_caption",
+)
+
+
 def extract_conditioning_metadata(
     positive_conditioning: Union[Any, list[Any], None] = None,
     negative_conditioning: Union[Any, list[Any], None] = None,
@@ -884,13 +943,11 @@ def extract_conditioning_metadata(
         non_empty = [p for p in candidates if isinstance(p, str) and p.strip()]
         return ", ".join(non_empty) if non_empty else candidates[0]
 
-    def _first_unmasked(items: Sequence[Any]) -> Optional[Any]:
-        if not items:
-            return None
+    def _strict_first_unmasked(items: Sequence[Any]) -> Optional[Any]:
         for item in items:
             if _get(item, "mask") is None:
                 return item
-        return items[0]
+        return None
 
     # Single vs. Multi-Prompt: Positive & Negative
     for prefix, items in (("positive", pos_list), ("negative", neg_list)):
@@ -912,8 +969,8 @@ def extract_conditioning_metadata(
     if regions:
         updates["regions"] = regions
 
-    # SDXL style prompts & clip skip
-    pos_primary = _first_unmasked(pos_list)
+    # SDXL style prompts & clip skip (global only — never leak from masked regions)
+    pos_primary = _strict_first_unmasked(pos_list)
     if pos_primary is not None:
         style_prompt = _get(pos_primary, "style_prompt")
         if style_prompt is not None:
@@ -925,7 +982,7 @@ def extract_conditioning_metadata(
         if aesthetic_score is not None:
             updates["positive_aesthetic_score"] = aesthetic_score
 
-    neg_primary = _first_unmasked(neg_list)
+    neg_primary = _strict_first_unmasked(neg_list)
     if neg_primary is not None:
         style_prompt = _get(neg_primary, "style_prompt")
         if style_prompt is not None:
@@ -934,36 +991,11 @@ def extract_conditioning_metadata(
         if aesthetic_score is not None:
             updates["negative_aesthetic_score"] = aesthetic_score
 
-    # Standalone Text Encoder Submodels
-    standalone_attrs = (
-        "t5_encoder",
-        "clip_embed_model",
-        "clip_l_model",
-        "clip_g_model",
-        "mistral_encoder",
-        "mistral_source",
-        "qwen3_encoder",
-        "qwen3_source",
-        "qwen3_5_encoder",
-        "qwen3_vl_encoder",
-        "qwen3_vl_vision_tower",
-        "qwen_vl_encoder",
-        "qwen_image_qwen_vl_encoder",
-        "qwen_image_component_source",
-        "glm_encoder",
-        "wan_t5_encoder_model",
-        "wan_component_source",
-        "ltx2_text_encoder_model",
-        "ltx2_component_source",
-        "minimax_h3_text_encoder_model",
-        "minimax_h3_component_source",
-        "minimax_h3_image_component_source",
-    )
     # Select standalone encoder fields from one coherent global conditioning so a masked regional
     # encoder never fills a slot left None by a bundled global encoder regardless of collection order.
     encoder_source = pos_primary if pos_primary is not None else neg_primary
     if encoder_source is not None:
-        for attr in standalone_attrs:
+        for attr in _STANDALONE_ENCODER_ATTRS:
             val = _get(encoder_source, attr)
             if val is not None:
                 updates[attr] = unwrap_metadata_value(val, label=attr)
@@ -1071,7 +1103,10 @@ def build_denoise_metadata(
             if k not in merged_updates:
                 merged_updates[k] = v
 
-    # Drop redundant *_component_source / *_source keys when they merely point at the active main model.
+    md: dict[str, Any] = {} if existing is None else existing.root.copy()
+
+    # Drop redundant *_component_source / *_source keys when they merely point at the active main model
+    # (popping from both merged_updates and md so an older stale source cannot survive model replacement).
     main_keys: set[str] = set()
     for mk in ("model", "minimax_h3_hybrid_base_model"):
         mv = merged_updates.get(mk)
@@ -1079,21 +1114,18 @@ def build_denoise_metadata(
         if isinstance(key, str) and key:
             main_keys.add(key)
     if main_keys:
-        for src_key in (
-            "ltx2_component_source",
-            "minimax_h3_component_source",
-            "minimax_h3_image_component_source",
-            "wan_component_source",
-            "qwen_image_component_source",
-            "qwen3_source",
-            "mistral_source",
-        ):
-            sv = merged_updates.get(src_key)
-            s_key = sv.get("key") if isinstance(sv, dict) else getattr(sv, "key", None)
-            if isinstance(s_key, str) and s_key in main_keys:
+        for src_key in _COMPONENT_SOURCE_KEYS:
+            mv_src = merged_updates.get(src_key)
+            m_key = mv_src.get("key") if isinstance(mv_src, dict) else getattr(mv_src, "key", None)
+            if isinstance(m_key, str) and m_key in main_keys:
                 merged_updates.pop(src_key, None)
+                md.pop(src_key, None)
+            else:
+                ev_src = md.get(src_key)
+                e_key = ev_src.get("key") if isinstance(ev_src, dict) else getattr(ev_src, "key", None)
+                if isinstance(e_key, str) and e_key in main_keys:
+                    md.pop(src_key, None)
 
-    md: dict[str, Any] = {} if existing is None else existing.root.copy()
     existing_gen_mode = md.get("generation_mode")
     existing_pos_prompt = md.get("positive_prompt")
     has_compiled_caption = any(
@@ -1112,6 +1144,48 @@ def build_denoise_metadata(
     ):
         md["positive_prompt"] = existing_pos_prompt
 
+    # Clear stale conditioning-derived keys on fresh conditioning replacement (never on cond_updates remapping
+    # such as SDXL refiner, or partial updates without conditioning such as anima_denoise_meta).
+    is_cond_replacement = cond_updates is None and (
+        positive_conditioning is not None or negative_conditioning is not None
+    )
+    if is_cond_replacement:
+        if positive_conditioning is not None:
+            for stale_key in _POSITIVE_COND_DERIVED_KEYS:
+                if stale_key not in merged_updates:
+                    md.pop(stale_key, None)
+            if negative_conditioning is None:
+                for neg_key in (
+                    "negative_prompt",
+                    "negative_prompts",
+                    "negative_style_prompt",
+                    "negative_aesthetic_score",
+                ):
+                    if neg_key not in merged_updates:
+                        md.pop(neg_key, None)
+        if negative_conditioning is not None:
+            for neg_key in (
+                "negative_prompt",
+                "negative_prompts",
+                "negative_style_prompt",
+                "negative_aesthetic_score",
+            ):
+                if neg_key not in merged_updates:
+                    md.pop(neg_key, None)
+        if "regions" not in merged_updates:
+            if positive_conditioning is None and negative_conditioning is not None:
+                existing_regions = md.get("regions")
+                if isinstance(existing_regions, list):
+                    kept_regions = [r for r in existing_regions if not (isinstance(r, dict) and "negative_prompt" in r)]
+                    if kept_regions:
+                        md["regions"] = kept_regions
+                    else:
+                        md.pop("regions", None)
+                else:
+                    md.pop("regions", None)
+            else:
+                md.pop("regions", None)
+
     # Clear stale regional, multi-prompt, and compiled-caption fields when switching to plain/non-regional
     if "positive_prompt" in merged_updates:
         if "positive_prompts" not in merged_updates:
@@ -1124,12 +1198,14 @@ def build_denoise_metadata(
     if "negative_prompt" in merged_updates and "negative_prompts" not in merged_updates:
         md.pop("negative_prompts", None)
 
-    # Omit redundant seed-variance seeds when they equal the denoise seed so standard Generate records stay clean.
+    # Omit redundant seed-variance seeds when they equal the denoise seed (or are stale on positive replacement).
     denoise_seed = md.get("seed")
-    if denoise_seed is not None:
-        for var_seed_key in ("krea2_seed_variance_seed", "z_image_seed_variance_seed"):
-            if var_seed_key in merged_updates and md.get(var_seed_key) == denoise_seed:
+    for var_seed_key in ("krea2_seed_variance_seed", "z_image_seed_variance_seed"):
+        if var_seed_key in merged_updates:
+            if denoise_seed is not None and md.get(var_seed_key) == denoise_seed:
                 md.pop(var_seed_key, None)
+        elif is_cond_replacement and positive_conditioning is not None:
+            md.pop(var_seed_key, None)
 
     # Denoise execution lists must be authoritative to the executing denoise node.
     authoritative_lists = ("loras", "controlnets", "t2iAdapters", "ref_images")

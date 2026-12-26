@@ -495,3 +495,39 @@ it('displays regions using both Canvas camelCase positivePrompt and backend snak
     { key: 'regions-4', label: 'Regions', value: 'red hat · Negative: blue hat', isMultiline: true },
   ]);
 });
+
+it('displays LoRA targets and low-noise weights while leaving untargeted rows unchanged', () => {
+  const entries = parsePreviewMetadata(
+    {
+      loras: [
+        { model: { name: 'Plain' }, weight: 0.75 },
+        { model: { name: 'Encoder' }, target: 'text_encoder', weight: 0.5 },
+        { model: { name: 'Denoiser' }, target: 'transformer', weight: 0.8 },
+        { model: { name: 'Classic' }, target: 'unet', weight: 0.6 },
+        { model: { name: 'Wan High' }, target: 'high', weight: 0.9 },
+        { model: { name: 'Wan Low' }, target: 'low', weight: 0.4 },
+        { low_noise_weight: 0.3, model: { name: 'Wan Both' }, target: 'both', weight: 0.85 },
+        { low_noise_weight: 0.3, model: { name: 'Wan High Stray' }, target: 'high', weight: 0.9 },
+        { low_noise_weight: Number.NaN, model: { name: 'Bad Target' }, target: 'unknown', weight: 1 },
+      ],
+    },
+    image
+  );
+
+  expect(entries).toEqual([
+    { key: 'loras-0', label: 'LoRAs', value: 'Plain · Weight 0.75', isMultiline: true },
+    { key: 'loras-1', label: 'LoRAs', value: 'Encoder · Weight 0.5 · Text encoder', isMultiline: true },
+    { key: 'loras-2', label: 'LoRAs', value: 'Denoiser · Weight 0.8 · Transformer', isMultiline: true },
+    { key: 'loras-3', label: 'LoRAs', value: 'Classic · Weight 0.6 · UNet', isMultiline: true },
+    { key: 'loras-4', label: 'LoRAs', value: 'Wan High · Weight 0.9 · High-noise expert', isMultiline: true },
+    { key: 'loras-5', label: 'LoRAs', value: 'Wan Low · Weight 0.4 · Low-noise expert', isMultiline: true },
+    {
+      key: 'loras-6',
+      label: 'LoRAs',
+      value: 'Wan Both · Weight 0.85 · Both experts · Low-noise weight 0.3',
+      isMultiline: true,
+    },
+    { key: 'loras-7', label: 'LoRAs', value: 'Wan High Stray · Weight 0.9 · High-noise expert', isMultiline: true },
+    { key: 'loras-8', label: 'LoRAs', value: 'Bad Target · Weight 1', isMultiline: true },
+  ]);
+});
