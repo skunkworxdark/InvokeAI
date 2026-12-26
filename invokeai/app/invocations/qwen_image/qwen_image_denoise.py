@@ -169,7 +169,7 @@ class QwenImageDenoiseInvocation(BaseInvocation, WithMetadata):
             updates["vae"] = self.vae.vae
             updates["qwen_image_vae"] = self.vae.vae
 
-        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
         updates["controlnets"] = serialize_adapter_metadata(self.control)
 
         cfg_scale = getattr(self, "cfg_scale", 1.0)

@@ -251,7 +251,7 @@ class Flux2DenoiseInvocation(BaseInvocation, WithMetadata):
         if self.vae is not None:
             updates["vae"] = self.vae.vae
 
-        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
         updates["controlnets"] = serialize_adapter_metadata(self.control)
 
         if (

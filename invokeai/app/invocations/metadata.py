@@ -466,13 +466,17 @@ def _lora_dedup_key(lora: Any) -> Any:
     return lora if isinstance(lora, Hashable) else id(lora)
 
 
-def serialize_lora_metadata(*lora_lists: Optional[Sequence[Any]]) -> list[dict[str, Any]]:
+def serialize_lora_metadata(
+    *lora_lists: Optional[Sequence[Any]],
+    target: Optional[Literal["high", "low", "both", "transformer", "unet", "text_encoder"]] = None,
+) -> list[dict[str, Any]]:
     """Serialize and deduplicate LoRA field sequences into metadata dictionaries.
 
-    When the same ``(model_key, weight)`` appears from both a denoiser (untargeted ``None``,
-    ``"transformer"``, or ``"unet"``) and a text encoder (``"text_encoder"``), collapse them to a
-    single untargeted entry (``target=None``). Wan expert targets (``"high"``, ``"low"``,
-    ``"both"``) keep their exact entries unchanged."""
+    When keyword ``target`` is provided, entries that do not already declare an explicit ``target``
+    receive it without mutating caller dicts. When the same ``(model_key, weight)`` appears from
+    both a denoiser (untargeted ``None``, ``"transformer"``, or ``"unet"``) and a text encoder
+    (``"text_encoder"``), collapse them to a single untargeted entry (``target=None``). Wan expert
+    targets (``"high"``, ``"low"``, ``"both"``) keep their exact entries unchanged."""
     seen: set[tuple[Any, ...]] = set()
     # Track first slot and seen component kinds for non-Wan (key, weight) pairs so denoiser + encoder collapse.
     component_slots: dict[tuple[Any, Any], tuple[int, bool, bool]] = {}
@@ -484,24 +488,31 @@ def serialize_lora_metadata(*lora_lists: Optional[Sequence[Any]]) -> list[dict[s
             if isinstance(item, dict):
                 model_val = item.get("model")
                 weight = float(item.get("weight", 1.0))
-                target = item.get("target")
+                item_target = item.get("target")
                 low_noise_weight = item.get("low_noise_weight")
-                entry: dict[str, Any] = item
+                if item_target is None and target is not None:
+                    item_target = target
+                    entry: dict[str, Any] = dict(item)
+                    entry["target"] = target
+                else:
+                    entry = item
             else:
                 model_val = getattr(item, "model", None) or getattr(item, "lora", None)
                 weight = float(getattr(item, "weight", 1.0))
-                target = getattr(item, "target", None)
+                item_target = getattr(item, "target", None)
+                if item_target is None and target is not None:
+                    item_target = target
                 low_noise_weight = getattr(item, "low_noise_weight", None)
-                entry = _serialize_lora_entry(model_val, weight, target=target, low_noise_weight=low_noise_weight)
+                entry = _serialize_lora_entry(model_val, weight, target=item_target, low_noise_weight=low_noise_weight)
 
             key = _lora_dedup_key(model_val)
-            ident = (key, weight, target, low_noise_weight)
+            ident = (key, weight, item_target, low_noise_weight)
             if ident in seen:
                 continue
             seen.add(ident)
 
-            is_encoder = target == "text_encoder"
-            is_denoiser = target in _DENOISER_COMPONENT_TARGETS
+            is_encoder = item_target == "text_encoder"
+            is_denoiser = item_target in _DENOISER_COMPONENT_TARGETS
             if low_noise_weight is None and (is_encoder or is_denoiser):
                 pair_key = (key, weight)
                 existing_slot = component_slots.get(pair_key)
@@ -948,10 +959,13 @@ def extract_conditioning_metadata(
         "minimax_h3_component_source",
         "minimax_h3_image_component_source",
     )
-    for item in (*pos_list, *neg_list):
+    # Select standalone encoder fields from one coherent global conditioning so a masked regional
+    # encoder never fills a slot left None by a bundled global encoder regardless of collection order.
+    encoder_source = pos_primary if pos_primary is not None else neg_primary
+    if encoder_source is not None:
         for attr in standalone_attrs:
-            val = _get(item, attr)
-            if val is not None and attr not in updates:
+            val = _get(encoder_source, attr)
+            if val is not None:
                 updates[attr] = unwrap_metadata_value(val, label=attr)
 
     # Modifier Parameters (global only — masked regional conditionings must not leak into global settings)

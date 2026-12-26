@@ -921,15 +921,56 @@ describe('image recall', () => {
       expect(loraWeights(recalled.backendGraph)).toEqual(loraWeights(generated));
     });
 
-    it('skips encoder-only LoRAs and recalls untargeted and denoiser-only LoRAs through graph compilation', () => {
+    it.each(['text_encoder', 'transformer', 'unet'] as const)(
+      'skips single-component %s LoRAs with no compiled LoRA nodes or edges',
+      (target) => {
+        const { model, settings } = satisfiedSettingsFor('sdxl', {
+          label: 'diffusers',
+          overrides: { format: 'diffusers' },
+        });
+        const result = buildImageRecallSettings({
+          mayBeWorkflowRun: false,
+          currentValues: { ...settings, loras: [{ isEnabled: true, model: staleLora, weight: 0.9 }], model },
+          image,
+          kind: 'all',
+          metadata: {
+            generation_mode: 'sdxl_txt2img',
+            loras: [{ model: inkLora, target, weight: 0.7 }],
+            model,
+          },
+          models: [model, inkLora, staleLora],
+          supportedModels: [model],
+          vaeModels: [],
+        });
+
+        expect(result?.values.loras).toEqual([]);
+        expect(result?.skipped).toEqual([{ name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' }]);
+
+        const { backendGraph } = compileGenerateGraph(result!.values, result!.values.model, 'gallery', {
+          useCpuNoise: true,
+          useNsfwChecker: false,
+          useWatermark: false,
+        });
+        const loraNodeIds = new Set(
+          Object.values(backendGraph.nodes)
+            .filter((node) => node.type === 'lora_selector' || node.type === 'sdxl_lora_collection_loader')
+            .map((node) => String(node.id))
+        );
+
+        expect([...loraNodeIds]).toEqual([]);
+        expect(
+          backendGraph.edges.filter(
+            (edge) => loraNodeIds.has(edge.source.node_id) || loraNodeIds.has(edge.destination.node_id)
+          )
+        ).toEqual([]);
+      }
+    );
+
+    it('recalls untargeted shared LoRAs while skipping single-component entries and wires both denoiser and encoder edges', () => {
       const { model, settings } = satisfiedSettingsFor('sdxl', {
         label: 'diffusers',
         overrides: { format: 'diffusers' },
       });
-      const loraWeights = (backendGraph: { nodes: Record<string, Record<string, unknown>> }) =>
-        Object.values(backendGraph.nodes)
-          .filter((node) => node.type === 'lora_selector')
-          .map((node) => [(node.lora as { key: string }).key, node.weight]);
       const result = buildImageRecallSettings({
         mayBeWorkflowRun: false,
         currentValues: { ...settings, loras: [{ isEnabled: true, model: staleLora, weight: 0.9 }], model },
@@ -940,6 +981,7 @@ describe('image recall', () => {
           loras: [
             { model: inkLora, target: 'text_encoder', weight: 0.7 },
             { model: grainLora, weight: 0.4 },
+            { model: inkLora, target: 'transformer', weight: 0.6 },
             { model: inkLora, target: 'unet', weight: 0.8 },
           ],
           model,
@@ -949,46 +991,50 @@ describe('image recall', () => {
         vaeModels: [],
       });
 
-      expect(result?.skipped).toEqual([{ name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' }]);
-      expect(result?.values.loras).toEqual([
-        { isEnabled: true, model: grainLora, weight: 0.4 },
-        { isEnabled: true, model: inkLora, weight: 0.8 },
+      expect(result?.skipped).toEqual([
+        { name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' },
+        { name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' },
+        { name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' },
       ]);
+      expect(result?.values.loras).toEqual([{ isEnabled: true, model: grainLora, weight: 0.4 }]);
 
-      const recalled = compileGenerateGraph(result!.values, result!.values.model, 'gallery', {
+      const { backendGraph } = compileGenerateGraph(result!.values, result!.values.model, 'gallery', {
         useCpuNoise: true,
         useNsfwChecker: false,
         useWatermark: false,
       });
+      const selectors = Object.values(backendGraph.nodes).filter((node) => node.type === 'lora_selector');
+      const loaders = Object.values(backendGraph.nodes).filter((node) => node.type === 'sdxl_lora_collection_loader');
 
-      expect(loraWeights(recalled.backendGraph)).toEqual([
+      expect(selectors.map((node) => [(node.lora as { key: string }).key, node.weight])).toEqual([
         [grainLora.key, 0.4],
-        [inkLora.key, 0.8],
       ]);
+      expect(loaders).toHaveLength(1);
 
-      const encoderOnly = buildImageRecallSettings({
-        mayBeWorkflowRun: false,
-        currentValues: { ...settings, loras: [{ isEnabled: true, model: staleLora, weight: 0.9 }], model },
-        image,
-        kind: 'all',
-        metadata: {
-          generation_mode: 'sdxl_txt2img',
-          loras: [{ model: inkLora, target: 'text_encoder', weight: 0.7 }],
-          model,
-        },
-        models: [model, inkLora, staleLora],
-        supportedModels: [model],
-        vaeModels: [],
-      });
+      const selectorId = String(selectors[0]!.id);
+      const loaderId = String(loaders[0]!.id);
+      const collectorEdge = backendGraph.edges.find(
+        (edge) => edge.source.node_id === selectorId && edge.source.field === 'lora'
+      );
 
-      expect(encoderOnly?.values.loras).toEqual([]);
-      expect(encoderOnly?.skipped).toEqual([{ name: 'Ink', reason: 'unsupportedTarget', subject: 'concept' }]);
-      const encoderOnlyGraph = compileGenerateGraph(encoderOnly!.values, encoderOnly!.values.model, 'gallery', {
-        useCpuNoise: true,
-        useNsfwChecker: false,
-        useWatermark: false,
-      });
-      expect(loraWeights(encoderOnlyGraph.backendGraph)).toEqual([]);
+      expect(collectorEdge).toBeDefined();
+      expect(
+        backendGraph.edges.some(
+          (edge) =>
+            edge.source.node_id === collectorEdge!.destination.node_id &&
+            edge.source.field === 'collection' &&
+            edge.destination.node_id === loaderId &&
+            edge.destination.field === 'loras'
+        )
+      ).toBe(true);
+
+      const loaderOutputFields = new Set(
+        backendGraph.edges.filter((edge) => edge.source.node_id === loaderId).map((edge) => edge.source.field)
+      );
+
+      expect(loaderOutputFields.has('unet')).toBe(true);
+      expect(loaderOutputFields.has('clip')).toBe(true);
+      expect(loaderOutputFields.has('clip2')).toBe(true);
     });
   });
 
@@ -2582,6 +2628,55 @@ describe('MiniMax-H3-Image recall', () => {
     expect(result?.values.componentSourceModel).toBe(componentSource);
     expect(result?.values.qwen3VLEncoderModel).toBe(h3Encoder);
     expect(result?.cleared).toEqual([]);
+  });
+
+  it('clears a prior standalone Qwen3-VL encoder when recalling a bundled model omitting qwen3_vl_encoder', () => {
+    const singleFile: MainModelConfig = {
+      base: 'minimax-h3-image',
+      format: 'checkpoint',
+      key: 'h3-image-single-file',
+      name: 'MiniMax-H3-Image INT8',
+      type: 'main',
+    };
+    const bundled: MainModelConfig = {
+      base: 'minimax-h3-image',
+      format: 'diffusers',
+      key: 'h3-image-bundled',
+      name: 'MiniMax-H3-Image Bundled',
+      submodels: { text_encoder: {} },
+      type: 'main',
+    };
+    const h3Encoder: ComponentModelConfig = {
+      base: 'minimax-h3',
+      key: 'h3-encoder',
+      name: 'MiniMax H3 Text Encoder',
+      type: 'qwen3_vl_encoder',
+    };
+    const result = buildImageRecallSettings({
+      mayBeWorkflowRun: false,
+      currentValues: createValues({
+        model: singleFile,
+        modelKey: singleFile.key,
+        qwen3VLEncoderModel: h3Encoder,
+      }),
+      image,
+      kind: 'all',
+      metadata: {
+        generation_mode: 'minimax_h3_image_txt2img',
+        height: 2048,
+        model: { key: bundled.key },
+        positive_prompt: 'a bundled prompt',
+        rand_device: 'cpu',
+        width: 2048,
+      },
+      models: [singleFile, bundled, h3Encoder],
+      supportedModels: [singleFile, bundled],
+      vaeModels: [],
+    });
+
+    expect(result?.values.model).toBe(bundled);
+    expect(result?.values.qwen3VLEncoderModel).toBeNull();
+    expect(result?.cleared).toContain('qwen3VLEncoderModel');
   });
 });
 

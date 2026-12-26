@@ -96134,7 +96134,7 @@
         "tags": ["metadata"],
         "title": "Metadata To LoRA Collection",
         "type": "object",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "output": {
           "$ref": "#/components/schemas/MetadataToLorasCollectionOutput"
         }
@@ -96258,7 +96258,7 @@
         "tags": ["metadata"],
         "title": "Metadata To LoRAs",
         "type": "object",
-        "version": "1.1.1",
+        "version": "1.2.0",
         "output": {
           "$ref": "#/components/schemas/LoRALoaderOutput"
         }
@@ -96532,7 +96532,7 @@
         "tags": ["metadata"],
         "title": "Metadata To SDXL LoRAs",
         "type": "object",
-        "version": "1.1.1",
+        "version": "1.2.0",
         "output": {
           "$ref": "#/components/schemas/SDXLLoRALoaderOutput"
         }

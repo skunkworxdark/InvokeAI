@@ -280,7 +280,7 @@ class AnimaDenoiseInvocation(BaseInvocation, WithMetadata):
             "add_noise": self.add_noise,
             "model": self.transformer.transformer,
         }
-        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
         updates["controlnets"] = serialize_adapter_metadata(self.control_lllite)
         updates["ref_images"] = serialize_ip_adapter_ref_images(
             getattr(self, "ip_adapter", None), context=context, default_width=self.width, default_height=self.height

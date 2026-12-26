@@ -174,7 +174,7 @@ class SD3DenoiseInvocation(BaseInvocation, WithMetadata):
             "denoising_end": self.denoising_end,
             "model": self.transformer.transformer,
         }
-        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
 
         if self.noise is not None and self.noise.seed is not None:
             updates["seed"] = self.noise.seed

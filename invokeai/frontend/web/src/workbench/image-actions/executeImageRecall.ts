@@ -611,16 +611,9 @@ export const executeImageRecall = async ({
         });
       }
     }
-    const skippedConcepts = result.skipped.filter(
-      (skipped): skipped is Extract<ImageRecallSkip, { subject: 'concept' }> => skipped.subject === 'concept'
-    );
-    const skippedRefiner = result.skipped.find(
-      (skipped): skipped is Extract<ImageRecallSkip, { subject: 'refiner' }> => skipped.subject === 'refiner'
-    );
-    const skippedSeedVarianceSeed = result.skipped.find(
-      (skipped): skipped is Extract<ImageRecallSkip, { subject: 'seedVarianceSeed' }> =>
-        skipped.subject === 'seedVarianceSeed'
-    );
+    const skippedConcepts = result.skipped.filter((skipped) => skipped.subject === 'concept');
+    const skippedRefiner = result.skipped.find((skipped) => skipped.subject === 'refiner');
+    const skippedSeedVarianceSeed = result.skipped.find((skipped) => skipped.subject === 'seedVarianceSeed');
     const skipMessages = [
       referenceLookupFailed ||
       readMetadataReferenceImages(metadata, referenceAssets, models, result.values.model).partial ||

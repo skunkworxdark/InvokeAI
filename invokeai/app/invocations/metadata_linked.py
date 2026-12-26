@@ -849,6 +849,15 @@ class MetadataToVAEInvocation(BaseInvocation, WithMetadata):
         return VAEOutput(vae=VAEField(vae=model))
 
 
+_WAN_LORA_TARGETS = ("high", "low", "both")
+_DENOISER_LORA_TARGETS = ("unet", "transformer")
+_COMPONENT_LORA_TARGETS = (*_DENOISER_LORA_TARGETS, "text_encoder")
+
+
+def _extract_lora_target(lora: Any) -> Optional[str]:
+    return lora.get("target") if isinstance(lora, dict) else getattr(lora, "target", None)
+
+
 @invocation_output("metadata_to_lora_collection_output")
 class MetadataToLorasCollectionOutput(BaseInvocationOutput):
     """Model loader output"""
@@ -861,7 +870,7 @@ class MetadataToLorasCollectionOutput(BaseInvocationOutput):
     title="Metadata To LoRA Collection",
     tags=["metadata"],
     category="metadata",
-    version="1.1.0",
+    version="1.2.0",
     classification=Classification.Beta,
 )
 class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
@@ -887,27 +896,79 @@ class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
         else:
             loras = []
 
-        input_loras = self.loras if isinstance(self.loras, list) else [self.loras]
+        if self.loras is None:
+            input_loras: list[LoRAField] = []
+        elif isinstance(self.loras, list):
+            input_loras = self.loras
+        else:
+            input_loras = [self.loras]
+
         output = MetadataToLorasCollectionOutput(lora=[])
         added_loras: list[str] = []
 
         for lora in input_loras:
-            assert lora is LoRAField
+            assert isinstance(lora, LoRAField)
             if lora.lora.key in added_loras:
                 continue
             output.lora.append(lora)
             added_loras.append(lora.lora.key)
 
+        resolved_entries: list[tuple[str, float]] = []
+        weights_by_key: dict[str, set[float]] = {}
         for lora in loras:
             model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
             if not model_key:
                 model_key = extract_model_key(lora, "lora", "", ModelType.LoRA, context)
-            if model_key:
-                model = get_model(model_key, context)
-                weight = float(lora["weight"])
-                if model.key in added_loras:
-                    continue
-                output.lora.append(LoRAField(lora=model, weight=weight))
+            if not model_key:
+                continue
+            target = _extract_lora_target(lora)
+            if target in _WAN_LORA_TARGETS:
+                context.logger.warning(
+                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRA Collection'
+                )
+                continue
+            if target in _COMPONENT_LORA_TARGETS:
+                context.logger.warning(
+                    f'Skipping component-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRA Collection'
+                )
+                continue
+            if target is not None:
+                context.logger.warning(
+                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRA Collection'
+                )
+                continue
+            raw_weight = lora.get("weight") if isinstance(lora, dict) else getattr(lora, "weight", None)
+            if raw_weight is None or isinstance(raw_weight, bool):
+                context.logger.warning(
+                    f'Skipping LoRA "{model_key}" with missing weight {raw_weight!r} in Metadata To LoRA Collection'
+                )
+                continue
+            try:
+                weight = float(raw_weight)
+            except (TypeError, ValueError):
+                context.logger.warning(
+                    f'Skipping LoRA "{model_key}" with invalid weight {raw_weight!r} in Metadata To LoRA Collection'
+                )
+                continue
+            resolved_entries.append((model_key, weight))
+            weights_by_key.setdefault(model_key, set()).add(weight)
+
+        warned_conflicts: set[str] = set()
+        for model_key, weight in resolved_entries:
+            if model_key in added_loras:
+                continue
+            key_weights = weights_by_key[model_key]
+            if len(key_weights) > 1:
+                if model_key not in warned_conflicts:
+                    context.logger.warning(
+                        f'Skipping LoRA "{model_key}" with conflicting weights {sorted(key_weights)} '
+                        "in Metadata To LoRA Collection"
+                    )
+                    warned_conflicts.add(model_key)
+                continue
+            model = get_model(model_key, context)
+            output.lora.append(LoRAField(lora=model, weight=weight))
+            added_loras.append(model.key)
 
         return output
 
@@ -917,7 +978,7 @@ class MetadataToLorasCollectionInvocation(BaseInvocation, WithMetadata):
     title="Metadata To LoRAs",
     tags=["metadata"],
     category="metadata",
-    version="1.1.1",
+    version="1.2.0",
     classification=Classification.Beta,
 )
 class MetadataToLorasInvocation(BaseInvocation, WithMetadata):
@@ -954,31 +1015,50 @@ class MetadataToLorasInvocation(BaseInvocation, WithMetadata):
 
         for lora in loras:
             model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
-            if model_key != "":
-                model = get_model(model_key, context)
-                weight = float(lora["weight"])
+            if model_key == "":
+                continue
 
-                if output.unet is not None:
-                    if any(lora.lora.key == model_key for lora in output.unet.loras):
-                        context.logger.info(f'LoRA "{model_key}" already applied to unet')
-                    else:
-                        output.unet.loras.append(
-                            LoRAField(
-                                lora=model,
-                                weight=weight,
-                            )
-                        )
+            target = _extract_lora_target(lora)
+            if target in _WAN_LORA_TARGETS:
+                context.logger.warning(
+                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To LoRAs'
+                )
+                continue
 
-                if output.clip is not None:
-                    if any(lora.lora.key == model_key for lora in output.clip.loras):
-                        context.logger.info(f'LoRA "{model_key}" already applied to clip')
-                    else:
-                        output.clip.loras.append(
-                            LoRAField(
-                                lora=model,
-                                weight=weight,
-                            )
+            apply_unet = target is None or target in _DENOISER_LORA_TARGETS
+            apply_clip = target is None or target == "text_encoder"
+            if not apply_unet and not apply_clip:
+                context.logger.warning(
+                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To LoRAs'
+                )
+                continue
+            if not ((apply_unet and output.unet is not None) or (apply_clip and output.clip is not None)):
+                continue
+
+            model = get_model(model_key, context)
+            weight = float(lora["weight"])
+
+            if apply_unet and output.unet is not None:
+                if any(existing.lora.key == model_key for existing in output.unet.loras):
+                    context.logger.info(f'LoRA "{model_key}" already applied to unet')
+                else:
+                    output.unet.loras.append(
+                        LoRAField(
+                            lora=model,
+                            weight=weight,
                         )
+                    )
+
+            if apply_clip and output.clip is not None:
+                if any(existing.lora.key == model_key for existing in output.clip.loras):
+                    context.logger.info(f'LoRA "{model_key}" already applied to clip')
+                else:
+                    output.clip.loras.append(
+                        LoRAField(
+                            lora=model,
+                            weight=weight,
+                        )
+                    )
 
         return output
 
@@ -988,7 +1068,7 @@ class MetadataToLorasInvocation(BaseInvocation, WithMetadata):
     title="Metadata To SDXL LoRAs",
     tags=["metadata"],
     category="metadata",
-    version="1.1.1",
+    version="1.2.0",
     classification=Classification.Beta,
 )
 class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
@@ -1034,42 +1114,65 @@ class MetadataToSDXLLorasInvocation(BaseInvocation, WithMetadata):
 
         for lora in loras:
             model_key = extract_model_key(lora, "model", "", ModelType.LoRA, context)
-            if model_key != "":
-                model = get_model(model_key, context)
-                weight = float(lora["weight"])
+            if model_key == "":
+                continue
 
-                if output.unet is not None:
-                    if any(lora.lora.key == model_key for lora in output.unet.loras):
-                        context.logger.info(f'LoRA "{model_key}" already applied to unet')
-                    else:
-                        output.unet.loras.append(
-                            LoRAField(
-                                lora=model,
-                                weight=weight,
-                            )
-                        )
+            target = _extract_lora_target(lora)
+            if target in _WAN_LORA_TARGETS:
+                context.logger.warning(
+                    f'Skipping Wan-targeted LoRA "{model_key}" (target={target!r}) in Metadata To SDXL LoRAs'
+                )
+                continue
 
-                if output.clip is not None:
-                    if any(lora.lora.key == model_key for lora in output.clip.loras):
-                        context.logger.info(f'LoRA "{model_key}" already applied to clip')
-                    else:
-                        output.clip.loras.append(
-                            LoRAField(
-                                lora=model,
-                                weight=weight,
-                            )
-                        )
+            apply_unet = target is None or target in _DENOISER_LORA_TARGETS
+            apply_clip = target is None or target == "text_encoder"
+            if not apply_unet and not apply_clip:
+                context.logger.warning(
+                    f'Skipping LoRA "{model_key}" with unsupported target={target!r} in Metadata To SDXL LoRAs'
+                )
+                continue
+            if not (
+                (apply_unet and output.unet is not None)
+                or (apply_clip and output.clip is not None)
+                or (apply_clip and output.clip2 is not None)
+            ):
+                continue
 
-                if output.clip2 is not None:
-                    if any(lora.lora.key == model_key for lora in output.clip2.loras):
-                        context.logger.info(f'LoRA "{model_key}" already applied to clip')
-                    else:
-                        output.clip2.loras.append(
-                            LoRAField(
-                                lora=model,
-                                weight=weight,
-                            )
+            model = get_model(model_key, context)
+            weight = float(lora["weight"])
+
+            if apply_unet and output.unet is not None:
+                if any(existing.lora.key == model_key for existing in output.unet.loras):
+                    context.logger.info(f'LoRA "{model_key}" already applied to unet')
+                else:
+                    output.unet.loras.append(
+                        LoRAField(
+                            lora=model,
+                            weight=weight,
                         )
+                    )
+
+            if apply_clip and output.clip is not None:
+                if any(existing.lora.key == model_key for existing in output.clip.loras):
+                    context.logger.info(f'LoRA "{model_key}" already applied to clip')
+                else:
+                    output.clip.loras.append(
+                        LoRAField(
+                            lora=model,
+                            weight=weight,
+                        )
+                    )
+
+            if apply_clip and output.clip2 is not None:
+                if any(existing.lora.key == model_key for existing in output.clip2.loras):
+                    context.logger.info(f'LoRA "{model_key}" already applied to clip2')
+                else:
+                    output.clip2.loras.append(
+                        LoRAField(
+                            lora=model,
+                            weight=weight,
+                        )
+                    )
 
         return output
 

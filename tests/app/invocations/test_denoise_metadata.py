@@ -283,6 +283,7 @@ def test_sd_and_tiled_denoise_build_metadata() -> None:
     assert md["seamless_y"] is False
     assert (md["freeu_s1"], md["freeu_s2"], md["freeu_b1"], md["freeu_b2"]) == (0.9, 0.2, 1.2, 1.4)
     assert len(md["loras"]) == 1 and md["loras"][0]["weight"] == 0.8
+    assert md["loras"][0]["target"] == "unet"
     assert len(md["controlnets"]) == 1
     assert len(md["ref_images"]) == 1
     assert "ipAdapters" not in md
@@ -377,6 +378,7 @@ def test_flux_and_flux2_denoise_build_metadata() -> None:
     assert flux_md["vae"] == flux_cn_vae_id
     assert len(flux_md["loras"]) == 1
     assert flux_md["loras"][0]["model"]["key"] == "flux-lora"
+    assert flux_md["loras"][0]["target"] == "transformer"
     assert len(flux_md["controlnets"]) == 1
     assert len(flux_md["ref_images"]) == 1
     assert "ipAdapters" not in flux_md
@@ -790,6 +792,7 @@ def test_ernie_ideogram4_krea2_qwen_denoise_build_metadata() -> None:
     assert qwen21_md["qwen_image_2_1_prefix_kv_cache"] is True
     assert "qwen_image_2_1_prefix_kv_cache" not in qwen21_node._build_metadata().root
     assert len(qwen21_md["loras"]) == 1
+    assert "target" not in qwen21_md["loras"][0]
 
     moss_node = MossImageDenoiseInvocation.model_construct(
         transformer=TransformerField(transformer=tf_id, loras=[LoRAField(lora=lora_1, weight=0.85)]),
@@ -4076,6 +4079,29 @@ def test_lora_component_targeting_preserves_encoder_only_and_collapses_both() ->
     assert encoder_loras[0].target == "text_encoder"
 
     pos = QwenImageConditioningField(conditioning_name="q-pos", prompt="cat", loras=encoder_loras)
+    plain_pos = QwenImageConditioningField(conditioning_name="q-pos-plain", prompt="cat")
+
+    tf_only_md = (
+        QwenImageDenoiseInvocation.model_construct(
+            transformer=TransformerField(transformer=tf_model, loras=[LoRAField(lora=lora_id, weight=0.8)]),
+            positive_conditioning=plain_pos,
+            vae=None,
+            control=None,
+            width=512,
+            height=512,
+            steps=8,
+            cfg_scale=4.0,
+            shift=None,
+            denoising_start=0.0,
+            denoising_end=1.0,
+            seed=1,
+        )
+        ._build_metadata()
+        .root
+    )
+    assert tf_only_md["loras"] == [
+        {"model": lora_id.model_dump(exclude_none=True), "weight": 0.8, "target": "transformer"}
+    ]
 
     enc_only_md = (
         QwenImageDenoiseInvocation.model_construct(
@@ -4118,7 +4144,9 @@ def test_lora_component_targeting_preserves_encoder_only_and_collapses_both() ->
         .root
     )
     assert both_md["loras"] == [{"model": lora_id.model_dump(exclude_none=True), "weight": 0.8}]
+    assert "target" not in both_md["loras"][0]
     assert enc_only_md["loras"] != both_md["loras"]
+    assert tf_only_md["loras"] != both_md["loras"]
 
     # Explicit transformer/unet target collapses with text_encoder without mutating caller dicts.
     enc_dict = {"model": lora_id.model_dump(exclude_none=True), "weight": 0.8, "target": "text_encoder"}
@@ -4642,3 +4670,102 @@ def test_build_denoise_metadata_clears_stale_compiled_captions() -> None:
     assert new_flux3_md["flux3_caption"] == "new flux3 caption"
     assert "moss_image_layout_prompt" not in new_flux3_md
     assert "ideogram4_caption" not in new_flux3_md
+
+
+def test_krea2_build_metadata_matches_negative_prompt_runs() -> None:
+    """Krea2 _build_metadata() reuses _negative_prompt_runs(steps) while staying safe under model_construct()."""
+    from invokeai.app.invocations.fields import Krea2ConditioningField
+
+    tf_id = _make_model_id(key="krea2-tf")
+    pos = Krea2ConditioningField(conditioning_name="kp", prompt="pos krea2")
+    neg = Krea2ConditioningField(conditioning_name="kn", prompt="neg krea2")
+    steps = 4
+    cfg_schedule = [1.0, 1.0, 4.0, 4.0]
+
+    for (start, end), expected in (((0.0, 0.5), False), ((0.5, 1.0), True), ((0.0, 1.0), True)):
+        node = Krea2DenoiseInvocation.model_construct(
+            transformer=TransformerField(transformer=tf_id, loras=[]),
+            positive_conditioning=pos,
+            negative_conditioning=neg,
+            cfg_scale=cfg_schedule,
+            width=512,
+            height=512,
+            steps=steps,
+            denoising_start=start,
+            denoising_end=end,
+            seed=7,
+            shift=None,
+            metadata=None,
+        )
+        md = node._build_metadata().root
+        assert node._negative_prompt_runs(steps) is expected
+        assert ("negative_prompt" in md) is expected
+
+    # Partial model_construct() nodes with steps=None or mismatched list length still build metadata safely.
+    missing_steps_md = (
+        Krea2DenoiseInvocation.model_construct(
+            transformer=TransformerField(transformer=tf_id, loras=[]),
+            positive_conditioning=pos,
+            negative_conditioning=neg,
+            cfg_scale=cfg_schedule,
+            width=512,
+            height=512,
+            steps=None,
+            denoising_start=0.0,
+            denoising_end=1.0,
+            seed=7,
+            shift=None,
+            metadata=None,
+        )
+        ._build_metadata()
+        .root
+    )
+    assert missing_steps_md["negative_prompt"] == "neg krea2"
+
+    mismatched_md = (
+        Krea2DenoiseInvocation.model_construct(
+            transformer=TransformerField(transformer=tf_id, loras=[]),
+            positive_conditioning=pos,
+            negative_conditioning=neg,
+            cfg_scale=[1.0, 1.0],
+            width=512,
+            height=512,
+            steps=steps,
+            denoising_start=0.0,
+            denoising_end=0.5,
+            seed=7,
+            shift=None,
+            metadata=None,
+        )
+        ._build_metadata()
+        .root
+    )
+    assert "negative_prompt" not in mismatched_md
+
+
+def test_transformer_only_denoisers_emit_untargeted_loras() -> None:
+    """Transformer-only families whose encoders accept no LoRAs emit untargeted LoRA entries for recall."""
+    from invokeai.app.invocations.fields import MiniMaxH3ImageConditioningField
+    from invokeai.app.invocations.minimax_h3_image.minimax_h3_image_denoise import MiniMaxH3ImageDenoiseInvocation
+
+    tf_id = _make_model_id(key="h3-img-tf", base=BaseModelType.MiniMaxH3)
+    lora_id = _make_model_id(key="h3-img-lora", base=BaseModelType.MiniMaxH3, model_type=ModelType.LoRA)
+    h3_img_md = (
+        MiniMaxH3ImageDenoiseInvocation.model_construct(
+            transformer=TransformerField(transformer=tf_id, loras=[LoRAField(lora=lora_id, weight=0.75)]),
+            positive_conditioning=MiniMaxH3ImageConditioningField(conditioning_name="h3p", prompt="a lighthouse"),
+            vae=None,
+            latents=None,
+            denoise_mask=None,
+            denoising_start=0.0,
+            denoising_end=1.0,
+            width=2048,
+            height=2048,
+            seed=11,
+            metadata=None,
+        )
+        ._build_metadata()
+        .root
+    )
+    assert h3_img_md["loras"] == [{"model": lora_id.model_dump(exclude_none=True), "weight": 0.75}]
+    assert "target" not in h3_img_md["loras"][0]

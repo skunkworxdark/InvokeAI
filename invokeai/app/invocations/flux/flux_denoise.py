@@ -245,7 +245,7 @@ class FluxDenoiseInvocation(BaseInvocation, WithMetadata):
         if self.dype_exponent is not None:
             updates["dype_exponent"] = self.dype_exponent
 
-        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
         updates["controlnets"] = serialize_adapter_metadata(self.control)
         existing = getattr(self, "metadata", None)
         if getattr(self, "controlnet_vae", None) is not None and (existing is None or "vae" not in existing.root):

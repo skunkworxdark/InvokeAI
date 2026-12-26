@@ -37,6 +37,7 @@ from invokeai.app.invocations.krea2.krea2_denoise import Krea2DenoiseInvocation
 from invokeai.app.invocations.krea2.krea2_seed_variance import Krea2SeedVarianceInvocation
 from invokeai.app.invocations.ltx2.ltx2_denoise import LTX2DenoiseInvocation
 from invokeai.app.invocations.metadata import (
+    build_denoise_metadata,
     extract_conditioning_metadata,
     extract_encoder_model,
     extract_loras_metadata,
@@ -1382,7 +1383,7 @@ def test_lora_deduplication_identical_text_encoder_and_transformer() -> None:
     pos_cond = FluxConditioningField(
         conditioning_name="c1",
         prompt="a beautiful landscape",
-        loras=[LoRAMetadataField(model=lora_a, weight=0.8)],
+        loras=[LoRAMetadataField(model=lora_a, weight=0.8, target="text_encoder")],
     )
 
     denoise_node = Krea2DenoiseInvocation.model_construct(
@@ -1395,6 +1396,7 @@ def test_lora_deduplication_identical_text_encoder_and_transformer() -> None:
     assert len(md["loras"]) == 1
     assert md["loras"][0]["model"]["key"] == "lora-shared"
     assert md["loras"][0]["weight"] == 0.8
+    assert "target" not in md["loras"][0]
 
 
 def test_lora_same_key_different_weight_preserved() -> None:
@@ -3113,3 +3115,104 @@ def test_independent_seed_variance_seed_recorded_when_differing_from_denoise_see
     assert "z_image_seed_variance_seed" not in _z_md(123, 123)
     assert _z_md(0, 123)["z_image_seed_variance_seed"] == 0
     assert "z_image_seed_variance_seed" not in _z_md(0, 0)
+
+
+def test_serialize_lora_metadata_keyword_target_does_not_mutate_or_override() -> None:
+    lora_id = _make_model_id(key="lora-kw", name="LoRA KW", model_type=ModelType.LoRA, submodel_type=None)
+    raw_dict = {"model": lora_id.model_dump(exclude_none=True), "weight": 0.6}
+    explicit_enc = {"model": lora_id.model_dump(exclude_none=True), "weight": 0.6, "target": "text_encoder"}
+    wan_high = {"model": lora_id.model_dump(exclude_none=True), "weight": 0.6, "target": "high"}
+
+    # Untargeted dict and LoRAField receive keyword target without mutating caller dict.
+    out_from_dict = serialize_lora_metadata([raw_dict], target="transformer")
+    assert out_from_dict == [{"model": lora_id.model_dump(exclude_none=True), "weight": 0.6, "target": "transformer"}]
+    assert "target" not in raw_dict
+
+    out_from_field = serialize_lora_metadata([LoRAField(lora=lora_id, weight=0.6)], target="unet")
+    assert out_from_field == [{"model": lora_id.model_dump(exclude_none=True), "weight": 0.6, "target": "unet"}]
+
+    # Explicit item target is preserved and collapses with keyword denoiser target when matching (key, weight).
+    assert serialize_lora_metadata([explicit_enc], target="transformer") == [explicit_enc]
+    assert serialize_lora_metadata([wan_high], target="transformer") == [wan_high]
+    assert serialize_lora_metadata([raw_dict], [explicit_enc], target="transformer") == [
+        {"model": lora_id.model_dump(exclude_none=True), "weight": 0.6}
+    ]
+    assert "target" not in raw_dict
+    assert explicit_enc["target"] == "text_encoder"
+
+
+@pytest.mark.parametrize("masked_first", [False, True])
+def test_regional_standalone_encoder_does_not_override_or_fill_global_encoder(masked_first: bool) -> None:
+    """Global standalone encoder selection must ignore masked regions in either collection order."""
+    region_mask = TensorField(tensor_name="region-enc-mask")
+    global_enc = _make_model_id(key="global-enc", name="Global Enc", model_type=ModelType.T5Encoder)
+    regional_enc = _make_model_id(key="regional-enc", name="Regional Enc", model_type=ModelType.T5Encoder)
+
+    # Case 1: Different encoders on unmasked global vs masked regional — always record global.
+    unmasked_global = Krea2ConditioningField(conditioning_name="c-global", prompt="global", qwen3_vl_encoder=global_enc)
+    masked_regional = Krea2ConditioningField(
+        conditioning_name="c-region", prompt="region", mask=region_mask, qwen3_vl_encoder=regional_enc
+    )
+    pos_list = [masked_regional, unmasked_global] if masked_first else [unmasked_global, masked_regional]
+    extracted = extract_conditioning_metadata(positive_conditioning=pos_list)
+    assert extracted["qwen3_vl_encoder"].key == "global-enc"
+
+    # Case 2: Bundled global (encoder=None) + standalone masked regional — global slot stays omitted.
+    bundled_global = Krea2ConditioningField(conditioning_name="c-bundled", prompt="global", qwen3_vl_encoder=None)
+    pos_list_bundled = [masked_regional, bundled_global] if masked_first else [bundled_global, masked_regional]
+    extracted_bundled = extract_conditioning_metadata(positive_conditioning=pos_list_bundled)
+    assert "qwen3_vl_encoder" not in extracted_bundled
+
+
+@pytest.mark.parametrize(
+    ("is_compiled_caption", "existing_pos_prompt", "expected_prompt", "expected_caption"),
+    [
+        (False, None, "plain upsampled text", None),
+        (False, "original prompt", "plain upsampled text", None),
+        (True, None, "plain upsampled text", "plain upsampled text"),
+        (True, "original prompt", "original prompt", "plain upsampled text"),
+    ],
+)
+def test_flux3_plain_upsampler_caption_preservation_matrix(
+    monkeypatch,
+    is_compiled_caption: bool,
+    existing_pos_prompt: str | None,
+    expected_prompt: str,
+    expected_caption: str | None,
+) -> None:
+    """Preserving both original positive_prompt and plain-text upsampler output requires both settings."""
+    ctx = _mock_context()
+    fake_encoder_model = MagicMock()
+    monkeypatch.setattr(
+        "invokeai.app.invocations.text_encoder.flux3_text_encoder.encode_flux3_prompt",
+        lambda prompt, tokenizer, text_encoder, device: torch.zeros(1, 4, 8),
+    )
+    monkeypatch.setattr(
+        "invokeai.app.invocations.text_encoder.flux3_text_encoder.peak_dequant_transient_bytes",
+        lambda model, dtype: 0,
+    )
+    ctx.models.load = MagicMock(
+        return_value=MagicMock(
+            __enter__=MagicMock(return_value=fake_encoder_model),
+            __exit__=MagicMock(return_value=False),
+            model=fake_encoder_model,
+            compute_device=torch.device("cpu"),
+            model_on_device=MagicMock(
+                return_value=MagicMock(
+                    __enter__=MagicMock(return_value=(None, fake_encoder_model)),
+                    __exit__=MagicMock(return_value=False),
+                )
+            ),
+        )
+    )
+    enc_id = _make_model_id(key="flux3-enc", base=BaseModelType.Any, model_type=ModelType.Qwen3VLEncoder)
+    node = Flux3TextEncoderInvocation(
+        prompt="plain upsampled text",
+        qwen3_vl_encoder=Qwen3VLEncoderField(tokenizer=enc_id, text_encoder=enc_id),
+        is_compiled_caption=is_compiled_caption,
+    )
+    cond = node.invoke(ctx).conditioning
+    existing = MetadataField.model_validate({"positive_prompt": existing_pos_prompt}) if existing_pos_prompt else None
+    md = build_denoise_metadata(existing, {}, positive_conditioning=cond).root
+    assert md["positive_prompt"] == expected_prompt
+    assert md.get("flux3_caption") == expected_caption

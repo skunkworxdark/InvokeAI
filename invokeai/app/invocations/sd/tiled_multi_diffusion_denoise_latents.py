@@ -200,7 +200,7 @@ class TiledMultiDiffusionDenoiseLatents(BaseInvocation, WithMetadata):
             updates["freeu_b1"] = self.unet.freeu_config.b1
             updates["freeu_b2"] = self.unet.freeu_config.b2
 
-        updates["loras"] = serialize_lora_metadata(getattr(self.unet, "loras", None))
+        updates["loras"] = serialize_lora_metadata(getattr(self.unet, "loras", None), target="unet")
         updates["controlnets"] = serialize_adapter_metadata(self.control)
         updates["ref_images"] = []
 

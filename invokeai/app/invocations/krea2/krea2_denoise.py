@@ -253,26 +253,35 @@ class Krea2DenoiseInvocation(BaseInvocation, WithMetadata):
         if getattr(self, "style_reference", None) is not None and self.style_reference.style_strength > 0:
             updates["krea2_style_strength"] = self.style_reference.style_strength
 
-        loras = serialize_lora_metadata(getattr(self.transformer, "loras", None))
+        loras = serialize_lora_metadata(getattr(self.transformer, "loras", None), target="transformer")
         updates["loras"] = loras
         if getattr(self, "reference_latents", None) is not None and self._reference_latent_fields() and loras:
             updates["krea2_reference_kv_cache"] = self.reference_kv_cache
 
+        negative_conditioning = getattr(self, "negative_conditioning", None)
         cfg_scale = getattr(self, "cfg_scale", 1.0)
-        if isinstance(cfg_scale, list):
-            steps = getattr(self, "steps", None)
-            if steps is not None and len(cfg_scale) == steps:
-                start_idx, end_idx = self._step_window(steps)
-                do_cfg = any(value > 1.0 for value in cfg_scale[start_idx:end_idx])
-            else:
-                do_cfg = any(value > 1.0 for value in cfg_scale)
+        steps = getattr(self, "steps", None)
+        has_window = (
+            steps is not None
+            and getattr(self, "denoising_start", None) is not None
+            and getattr(self, "denoising_end", None) is not None
+        )
+        can_use_active_cfg = has_window and (
+            isinstance(cfg_scale, float) or (isinstance(cfg_scale, list) and len(cfg_scale) == steps)
+        )
+        if negative_conditioning is None:
+            do_cfg = False
+        elif can_use_active_cfg:
+            do_cfg = self._negative_prompt_runs(steps)
+        elif isinstance(cfg_scale, list):
+            do_cfg = any(value > 1.0 for value in cfg_scale)
         else:
             do_cfg = cfg_scale > 1.0
         return build_denoise_metadata(
             getattr(self, "metadata", None),
             updates,
             positive_conditioning=self.positive_conditioning,
-            negative_conditioning=getattr(self, "negative_conditioning", None) if do_cfg else None,
+            negative_conditioning=negative_conditioning if do_cfg else None,
         )
 
     @torch.no_grad()

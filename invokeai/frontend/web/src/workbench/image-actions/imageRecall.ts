@@ -171,7 +171,12 @@ export type ImageRecallSkip =
   | {
       name: string | null;
       reason: ImageRecallSkipReason;
-      subject: 'concept' | 'refiner';
+      subject: 'concept';
+    }
+  | {
+      name: string | null;
+      reason: ImageRecallSkipReason;
+      subject: 'refiner';
     }
   | {
       name: string;
@@ -1299,10 +1304,14 @@ const getMetadataConcepts = (
       });
     } else if (!isLoraCompatibleWithModel(installed, model)) {
       skipped.push({ name: installed.name, reason: 'incompatible', subject: 'concept' });
-    } else if (isRecord(entry) && entry.target === 'text_encoder') {
-      // Generate wires every recalled LoRA to both denoiser and encoder, so an encoder-only entry cannot be
-      // reproduced without adding denoiser patches. Denoiser-only targets (`'transformer' | 'unet'`) stay recallable
-      // because encoder patching is a no-op for denoiser-only weights.
+    } else if (
+      isRecord(entry) &&
+      (entry.target === 'text_encoder' || entry.target === 'transformer' || entry.target === 'unet')
+    ) {
+      // On dual-component families (where both denoiser and text encoder accept LoRAs), Generate connects every
+      // recalled LoRA to both components and cannot tell whether a denoiser-only entry came from a mixed LoRA file
+      // containing encoder layers, so single-component targets are skipped. Transformer-only families (no encoder LoRA
+      // support) emit untargeted entries and remain recallable.
       skipped.push({ name: installed.name, reason: 'unsupportedTarget', subject: 'concept' });
     } else {
       const targetFields = isRecord(entry) ? readMetadataLoraTarget(entry, weight) : {};
